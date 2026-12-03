@@ -43,13 +43,13 @@ Create a configuration file at `/etc/pg-plansight-exporter/config.toml`:
 
 ```toml
 [server]
-bind_address = "0.0.0.0:9090"
+bind_address = "127.0.0.1:9090"
 metrics_path = "/metrics"
 
 [log_parsing]
 log_paths = ["/var/log/postgresql/*.log", "/var/log/postgresql/*.log.gz"]
 poll_interval = "30s"
-batch_size = 1000
+max_read_bytes_per_cycle = 67108864     # 64 MiB per file per cycle (0 = unlimited)
 log_line_prefix = "%m [%p] %q%u@%d "   # the server's setting; %d labels metrics by database
 
 [metrics]
@@ -63,6 +63,7 @@ backends = ["prometheus"]  # Can use multiple: ["prometheus", "opentelemetry"]
 histogram_buckets = [0.001, 0.01, 0.1, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0]
 slow_query_thresholds = ["1s", "5s", "10s", "30s"]
 retain_days = 7
+max_query_cardinality = 10000           # LRU eviction cap for normalized_query_hash series (0 = unlimited)
 
 [state]
 database_path = "/var/lib/pg-plansight-exporter/state.db"
@@ -70,6 +71,7 @@ database_path = "/var/lib/pg-plansight-exporter/state.db"
 # Optional: Filtering
 [filters]
 include_databases = ["production", "analytics"]   # needs %d in log_line_prefix
+exclude_databases = ["template1"]                 # needs %d in log_line_prefix
 exclude_query_patterns = ["^EXPLAIN", "^SET"]
 min_duration_ms = 100.0
 ```
@@ -94,10 +96,20 @@ from the extension's short recent window, `capture_*` counters, and `up`. Values
 are absolute and read from the database, so a restart does not reset them.
 `normalized_query_hash` is the same id as `plansight_fingerprint(sql)` and the CLI
 export's `query_hash`. `sslmode=require` verifies the server certificate against the
-system roots. `check-config` connects and reports `plansight_check()` as warnings.
+system roots. `check-config --check-db` connects and reports `plansight_check()` as warnings.
 Not supported with the OpenTelemetry-only backend.
 
 ## Usage
+
+### Config Validation
+
+```bash
+# Validate configuration offline (checks schema, thresholds, log_line_prefix)
+pg-plansight-exporter --config /etc/pg-plansight-exporter/config.toml check-config
+
+# Also connect to PostgreSQL and run plansight_check() when [postgres] is configured
+pg-plansight-exporter --config /etc/pg-plansight-exporter/config.toml check-config --check-db
+```
 
 ### Daemon Mode
 
@@ -139,6 +151,12 @@ pg-plansight-exporter --config config.toml state reset
 - `pg_plansight_query_duration_seconds` - Query execution duration histogram
 - `pg_plansight_query_executions_total` - Total query executions counter
 - `pg_plansight_slow_queries_total` - Slow queries counter by threshold
+- `pg_plansight_query_latency_cv` - Per-query latency coefficient of variation
+- `pg_plansight_query_total_time_share_pct` - Per-query percentage share of total execution time
+- `pg_plansight_query_latency_p95_ms` - Per-query p95 execution latency (ms)
+- `pg_plansight_query_latency_p99_ms` - Per-query p99 execution latency (ms)
+- `pg_plansight_query_first_seen_seconds` - Unix timestamp when each query group was first seen
+- `pg_plansight_query_last_seen_seconds` - Unix timestamp when each query group was last seen
 
 ### Query Complexity
 - `pg_plansight_query_plan_cost` - Query plan estimated cost histogram
@@ -180,7 +198,7 @@ endpoint = "http://otel-collector:4317"
 
 ### Prometheus
 
-When Prometheus is enabled, metrics are exposed via HTTP at the configured endpoint (default: `http://0.0.0.0:9090/metrics`).
+When Prometheus is enabled, metrics are exposed via HTTP at the configured endpoint (default: `http://127.0.0.1:9090/metrics`).
 
 Add to your Prometheus configuration:
 
@@ -265,8 +283,9 @@ cargo test
 # Run with debug logging
 RUST_LOG=debug cargo run -- --config config.toml daemon
 
-# Build all targets
-just build
+# Build the workspace or all release packages
+cargo build --workspace
+just build-all
 ```
 
 ## Troubleshooting
@@ -280,7 +299,8 @@ just build
 
 ### High memory usage
 
-- Reduce `batch_size` in configuration
+- Lower `log_parsing.max_read_bytes_per_cycle` to bound per-cycle ingestion when catching up on a backlog
+- Lower `metrics.max_query_cardinality` to cap live Prometheus series
 - Increase `poll_interval` to reduce frequency
 - Enable log rotation and compression
 

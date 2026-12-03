@@ -38,7 +38,7 @@ if [ "${WAS_ENABLED:-no}" = "yes" ]; then
 fi
 
 if [ "${WAS_ACTIVE:-no}" = "yes" ]; then
-    systemctl start pg-plansight-exporter.service || true
+    systemctl restart pg-plansight-exporter.service || true
     echo "Plansight Exporter restarted after the upgrade."
 elif [ "${WAS_ENABLED:-no}" != "yes" ]; then
     echo "Plansight Exporter upgraded. The unit is not enabled; start it with:"

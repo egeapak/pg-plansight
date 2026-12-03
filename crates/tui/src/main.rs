@@ -16,7 +16,10 @@ fn parse_date_arg(s: &str) -> Result<DateTime<Utc>, String> {
 #[command(about = "A TUI tool for analyzing PostgreSQL auto_explain logs")]
 #[command(version)]
 struct Cli {
-    #[arg(help = "Path(s) to the PostgreSQL log file(s)", required_unless_present_any = ["import", "export"])]
+    #[arg(
+        help = "Path(s) to the PostgreSQL log file(s)",
+        required_unless_present = "import"
+    )]
     log_files: Vec<PathBuf>,
 
     #[arg(long, value_parser = parse_date_arg, help = "Only include logs from this time onwards (e.g., 2h, 3d, 1w, 2024-01-01T10:30:00)")]
@@ -49,6 +52,7 @@ struct Cli {
 
     #[arg(
         long,
+        requires = "export",
         help = "Omit query text and plan text from the export. Query text and plan text both \
                 embed literal values (emails, tokens, IDs); use this when the export leaves \
                 the host. Statistics and fingerprints are retained."
@@ -160,9 +164,17 @@ async fn non_interactive_export(
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() -> io::Result<()> {
+async fn run() -> io::Result<()> {
     let cli = Cli::parse();
+
+    if let (Some(since), Some(until)) = (cli.since, cli.until)
+        && since > until
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--since ({since}) must be earlier than or equal to --until ({until})"),
+        ));
+    }
 
     let date_filter = DateFilter::new(cli.since, cli.until);
 
@@ -204,5 +216,16 @@ async fn main() -> io::Result<()> {
         app.start_from_import(import_path).await
     } else {
         app.start(cli.log_files, date_filter, log_line_prefix).await
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }

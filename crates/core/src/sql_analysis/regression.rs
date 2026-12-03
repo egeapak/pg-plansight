@@ -425,7 +425,7 @@ impl RegressionDetector {
 
     /// Analyze performance data for regressions
     pub fn analyze(&self, data: &[PerformanceDataPoint]) -> Result<RegressionAnalysis> {
-        if data.len() < self.config.min_data_points {
+        if data.len() < self.config.min_data_points.max(2) {
             return Ok(self.create_insufficient_data_analysis());
         }
 
@@ -491,12 +491,25 @@ impl RegressionDetector {
     /// Calculate overall trend direction
     fn calculate_trend(&self, data: &[PerformanceDataPoint]) -> TrendDirection {
         let mid_point = data.len() / 2;
+        if mid_point == 0 {
+            return TrendDirection::Stable;
+        }
         let first_half_avg = self.calculate_average_execution_time(&data[..mid_point]);
         let second_half_avg = self.calculate_average_execution_time(&data[mid_point..]);
 
-        let change_ratio = (second_half_avg - first_half_avg) / first_half_avg;
-        let variance = self.calculate_variance(data);
-        let cv = (variance.sqrt() / self.calculate_average_execution_time(data)).abs();
+        let change_ratio = if first_half_avg > 0.0 && first_half_avg.is_finite() {
+            let ratio = (second_half_avg - first_half_avg) / first_half_avg;
+            if ratio.is_finite() { ratio } else { 0.0 }
+        } else {
+            0.0
+        };
+        let overall_avg = self.calculate_average_execution_time(data);
+        let cv = if overall_avg > 0.0 && overall_avg.is_finite() {
+            let variance = self.calculate_variance(data);
+            (variance.sqrt() / overall_avg).abs()
+        } else {
+            0.0
+        };
 
         // High coefficient of variation indicates volatility
         if cv > 0.5 {
@@ -624,7 +637,7 @@ impl RegressionDetector {
         let mut change_points = Vec::new();
         let window_size = (data.len() / 10).clamp(5, 50); // Adaptive window size
 
-        for i in window_size..(data.len() - window_size) {
+        for i in window_size..data.len().saturating_sub(window_size) {
             let before = &data[(i - window_size)..i];
             let after = &data[i..(i + window_size)];
 
@@ -1122,46 +1135,51 @@ impl RegressionDetector {
 
     /// Create analysis result for insufficient data
     fn create_insufficient_data_analysis(&self) -> RegressionAnalysis {
-        RegressionAnalysis {
-            status: RegressionStatus::InsufficientData,
-            metric_regressions: Vec::new(),
-            temporal_analysis: TemporalAnalysis {
-                analysis_period: TimePeriod {
-                    start: Utc::now(),
-                    end: Utc::now(),
-                    duration_hours: 0,
-                },
-                trend: TrendDirection::Stable,
-                trend_strength: 0.0,
-                seasonality: None,
-                change_points: Vec::new(),
+        insufficient_data_analysis()
+    }
+}
+
+/// Create an analysis result representing insufficient data.
+fn insufficient_data_analysis() -> RegressionAnalysis {
+    RegressionAnalysis {
+        status: RegressionStatus::InsufficientData,
+        metric_regressions: Vec::new(),
+        temporal_analysis: TemporalAnalysis {
+            analysis_period: TimePeriod {
+                start: Utc::now(),
+                end: Utc::now(),
+                duration_hours: 0,
             },
-            statistical_analysis: StatisticalAnalysis {
-                tests_performed: Vec::new(),
-                distribution: DistributionAnalysis {
-                    distribution_type: DistributionType::Unknown,
-                    mean: 0.0,
-                    std_dev: 0.0,
-                    skewness: 0.0,
-                    kurtosis: 0.0,
-                    outlier_percentage: 0.0,
-                },
-                anomalies: Vec::new(),
-                correlations: Vec::new(),
+            trend: TrendDirection::Stable,
+            trend_strength: 0.0,
+            seasonality: None,
+            change_points: Vec::new(),
+        },
+        statistical_analysis: StatisticalAnalysis {
+            tests_performed: Vec::new(),
+            distribution: DistributionAnalysis {
+                distribution_type: DistributionType::Unknown,
+                mean: 0.0,
+                std_dev: 0.0,
+                skewness: 0.0,
+                kurtosis: 0.0,
+                outlier_percentage: 0.0,
             },
-            recommendations: vec![RegressionRecommendation {
-                recommendation_type: RecommendationType::Monitoring,
-                priority: Priority::Medium,
-                description: "Collect more performance data for analysis".to_string(),
-                expected_impact: ImpactLevel::Medium,
-                effort_level: EffortLevel::Low,
-                actions: vec![
-                    "Enable more detailed performance logging".to_string(),
-                    "Wait for more data points to accumulate".to_string(),
-                ],
-            }],
-            confidence_level: ConfidenceLevel::Low,
-        }
+            anomalies: Vec::new(),
+            correlations: Vec::new(),
+        },
+        recommendations: vec![RegressionRecommendation {
+            recommendation_type: RecommendationType::Monitoring,
+            priority: Priority::Medium,
+            description: "Collect more performance data for analysis".to_string(),
+            expected_impact: ImpactLevel::Medium,
+            effort_level: EffortLevel::Low,
+            actions: vec![
+                "Enable more detailed performance logging".to_string(),
+                "Wait for more data points to accumulate".to_string(),
+            ],
+        }],
+        confidence_level: ConfidenceLevel::Low,
     }
 }
 
@@ -1184,6 +1202,10 @@ pub fn basic_regression(
     data: &[PerformanceDataPoint],
     _thresholds: &RegressionThresholds,
 ) -> RegressionAnalysis {
+    if data.is_empty() {
+        return insufficient_data_analysis();
+    }
+
     // Sort data points by timestamp to analyze trend
     let mut sorted_points = data.to_vec();
     sorted_points.sort_by_key(|p| p.timestamp);
@@ -1194,9 +1216,14 @@ pub fn basic_regression(
 
     // Simple trend analysis: compare first half vs second half
     let mid_point = durations.len() / 2;
-    let first_half_avg = durations[..mid_point].iter().sum::<f64>() / mid_point as f64;
-    let second_half_avg =
-        durations[mid_point..].iter().sum::<f64>() / (durations.len() - mid_point) as f64;
+    let (first_half_avg, second_half_avg) = if mid_point == 0 {
+        (avg_duration, avg_duration)
+    } else {
+        (
+            durations[..mid_point].iter().sum::<f64>() / mid_point as f64,
+            durations[mid_point..].iter().sum::<f64>() / (durations.len() - mid_point) as f64,
+        )
+    };
 
     // A zero baseline yields ±inf, which then classifies as a Critical
     // regression with maximum "confidence" (f64::min propagates the non-NaN
@@ -1716,5 +1743,53 @@ mod tests {
         let analysis = basic_regression(&data, &RegressionThresholds::default());
         assert_eq!(analysis.status, RegressionStatus::None);
         assert_eq!(analysis.temporal_analysis.trend, TrendDirection::Stable);
+    }
+
+    #[test]
+    fn test_basic_regression_empty_input() {
+        let analysis = basic_regression(&[], &RegressionThresholds::default());
+        assert_eq!(analysis.status, RegressionStatus::InsufficientData);
+        assert!(analysis.metric_regressions.is_empty());
+        assert_eq!(analysis.confidence_level, ConfidenceLevel::Low);
+    }
+
+    #[test]
+    fn test_basic_regression_single_point() {
+        let data = vec![basic_point(0, 42.0)];
+        let analysis = basic_regression(&data, &RegressionThresholds::default());
+        assert_eq!(analysis.status, RegressionStatus::None);
+        assert!(analysis.metric_regressions.is_empty());
+        assert_eq!(analysis.temporal_analysis.trend, TrendDirection::Stable);
+        assert!(analysis.temporal_analysis.trend_strength.is_finite());
+        assert!(analysis.statistical_analysis.distribution.mean.is_finite());
+        assert!(
+            analysis
+                .statistical_analysis
+                .distribution
+                .std_dev
+                .is_finite()
+        );
+    }
+
+    #[cfg(feature = "regression-analysis")]
+    #[test]
+    fn test_detector_min_data_points_zero_does_not_panic() {
+        let mut config = RegressionDetectionConfig::for_workload(
+            &crate::analysis::consolidated_config::WorkloadContext::default(),
+        );
+        config.min_data_points = 0;
+        let detector = RegressionDetector::with_config(&config);
+
+        let empty_res = detector.analyze(&[]).unwrap();
+        assert_eq!(empty_res.status, RegressionStatus::InsufficientData);
+
+        let single_res = detector.analyze(&[basic_point(0, 10.0)]).unwrap();
+        assert_eq!(single_res.status, RegressionStatus::InsufficientData);
+
+        // Two zero-duration points should also run without NaN/Inf or panics.
+        let pair_res = detector
+            .analyze(&[basic_point(0, 0.0), basic_point(1, 0.0)])
+            .unwrap();
+        assert_eq!(pair_res.temporal_analysis.trend, TrendDirection::Stable);
     }
 }

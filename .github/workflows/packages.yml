@@ -51,11 +51,11 @@ jobs:
         run: cargo deny --all-features check
 
       - name: cargo-deny (pg_extension)
-        run: cargo deny --manifest-path crates/pg_extension/Cargo.toml check advisories sources
+        run: cargo deny --manifest-path crates/pg_extension/Cargo.toml check advisories licenses sources
 
       # PG12 has its own lockfile (pgrx 0.13.1 and its older dependency tree).
       - name: cargo-deny (pg_extension, PG12)
-        run: cargo deny --manifest-path crates/pg_extension/pg12/Cargo.toml check advisories sources
+        run: cargo deny --manifest-path crates/pg_extension/pg12/Cargo.toml check advisories licenses sources
 
   build-packages:
     name: Build Packages
@@ -79,30 +79,35 @@ jobs:
       # Packages are versioned from Cargo.toml, so a tag that doesn't match
       # would publish artifacts under the wrong version. (Runs after the
       # toolchain install: cargo metadata needs cargo.)
-      - name: Verify tag matches crate versions (CLI + extension, lockstep)
+      - name: Verify tag matches crate versions (workspace + extension, lockstep)
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           tag="${GITHUB_REF_NAME#v}"
-          cli_version=$(cargo metadata --no-deps --format-version 1 \
+          ws_meta=$(cargo metadata --no-deps --format-version 1)
+          cli_version=$(printf '%s' "$ws_meta" \
             | jq -r '.packages[] | select(.name == "pg-plansight") | .version')
+          core_version=$(printf '%s' "$ws_meta" \
+            | jq -r '.packages[] | select(.name == "pg-plansight-core") | .version')
+          exporter_version=$(printf '%s' "$ws_meta" \
+            | jq -r '.packages[] | select(.name == "pg-plansight-exporter") | .version')
           ext_version=$(cargo metadata --no-deps --format-version 1 \
             --manifest-path crates/pg_extension/Cargo.toml \
             | jq -r '.packages[] | select(.name == "pg_plansight") | .version')
-          if [ "$tag" != "$cli_version" ]; then
-            echo "Tag v$tag does not match pg-plansight version $cli_version" >&2
-            exit 1
-          fi
-          if [ "$tag" != "$ext_version" ]; then
-            echo "Tag v$tag does not match pg_plansight extension version $ext_version" >&2
-            exit 1
-          fi
           ext12_version=$(cargo metadata --no-deps --format-version 1 \
             --manifest-path crates/pg_extension/pg12/Cargo.toml \
             | jq -r '.packages[] | select(.name == "pg_plansight") | .version')
-          if [ "$tag" != "$ext12_version" ]; then
-            echo "Tag v$tag does not match the PG12 manifest version $ext12_version" >&2
-            exit 1
-          fi
+          for pair in \
+            "pg-plansight:$cli_version" \
+            "pg-plansight-core:$core_version" \
+            "pg-plansight-exporter:$exporter_version" \
+            "pg_plansight extension:$ext_version" \
+            "pg_plansight PG12 manifest:$ext12_version"; do
+            name=${pair%%:*}; ver=${pair#*:}
+            if [ "$tag" != "$ver" ]; then
+              echo "Tag v$tag does not match $name version $ver" >&2
+              exit 1
+            fi
+          done
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2

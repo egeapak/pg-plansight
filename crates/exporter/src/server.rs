@@ -39,7 +39,7 @@ pub struct HealthState {
     /// Process start, so readiness has a grace period before the first cycle.
     started_unix: i64,
     /// A last success older than this makes `/ready` return 503.
-    max_staleness_secs: i64,
+    max_staleness_secs: std::sync::atomic::AtomicI64,
 }
 
 impl HealthState {
@@ -47,8 +47,18 @@ impl HealthState {
         Self {
             last_success_unix: std::sync::atomic::AtomicI64::new(0),
             started_unix: chrono::Utc::now().timestamp(),
-            max_staleness_secs: max_staleness_secs as i64,
+            max_staleness_secs: std::sync::atomic::AtomicI64::new(
+                i64::try_from(max_staleness_secs).unwrap_or(i64::MAX),
+            ),
         }
+    }
+
+    /// Update the staleness threshold (e.g. after hot-reloading `poll_interval`).
+    pub fn set_max_staleness_secs(&self, max_staleness_secs: u64) {
+        self.max_staleness_secs.store(
+            i64::try_from(max_staleness_secs).unwrap_or(i64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Called after a collection cycle that had no per-file errors.
@@ -68,8 +78,11 @@ impl HealthState {
         let last = self
             .last_success_unix
             .load(std::sync::atomic::Ordering::Relaxed);
+        let max_staleness = self
+            .max_staleness_secs
+            .load(std::sync::atomic::Ordering::Relaxed);
         let reference = if last == 0 { self.started_unix } else { last };
-        now - reference < self.max_staleness_secs
+        now - reference < max_staleness
     }
 }
 
@@ -103,14 +116,17 @@ pub async fn start_metrics_server(
 #[cfg(feature = "prometheus")]
 pub async fn bind_metrics_listener(bind_address: &str) -> anyhow::Result<tokio::net::TcpListener> {
     tracing::info!("Starting metrics server on {}", bind_address);
-    if bind_address.starts_with("0.0.0.0") || bind_address.starts_with("[::]") {
+    let listener = tokio::net::TcpListener::bind(bind_address).await?;
+    if let Ok(local_addr) = listener.local_addr()
+        && !local_addr.ip().is_loopback()
+    {
         tracing::warn!(
-            "Metrics server is bound to all interfaces ({}); it has no authentication. \
+            "Metrics server is bound to non-loopback address ({}); it has no authentication. \
              Restrict it to a trusted network or place it behind a TLS reverse proxy.",
-            bind_address
+            local_addr
         );
     }
-    Ok(tokio::net::TcpListener::bind(bind_address).await?)
+    Ok(listener)
 }
 
 #[cfg(feature = "prometheus")]
@@ -120,6 +136,27 @@ pub async fn serve_metrics(
     registry: Option<Arc<Registry>>,
     health: Arc<HealthState>,
 ) -> anyhow::Result<()> {
+    serve_metrics_with_shutdown(
+        listener,
+        metrics_path,
+        registry,
+        health,
+        std::future::pending(),
+    )
+    .await
+}
+
+#[cfg(feature = "prometheus")]
+pub async fn serve_metrics_with_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    metrics_path: String,
+    registry: Option<Arc<Registry>>,
+    health: Arc<HealthState>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     // No CORS layer: the metrics endpoint is scraped server-to-server (e.g. by
     // Prometheus), never from a browser, so a permissive CORS policy would only
     // widen the attack surface. Add timeout + body-size limits to bound the
@@ -143,28 +180,42 @@ pub async fn serve_metrics(
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .with_state(AppState { registry, health });
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
 
     Ok(())
 }
 
 #[cfg(feature = "prometheus")]
 async fn metrics_handler(State(state): State<AppState>) -> Response {
-    let Some(registry) = state.registry.as_ref() else {
+    let Some(registry) = state.registry.clone() else {
         return (StatusCode::NOT_FOUND, "no Prometheus backend configured").into_response();
     };
-    let encoder = TextEncoder::new();
-    let metric_families = registry.gather();
+    let encoded = tokio::task::spawn_blocking(move || {
+        let encoder = TextEncoder::new();
+        let metric_families = registry.gather();
+        let content_type = encoder.format_type().to_string();
+        encoder
+            .encode_to_string(&metric_families)
+            .map(|output| (content_type, output))
+    })
+    .await;
 
-    match encoder.encode_to_string(&metric_families) {
-        Ok(output) => (
-            StatusCode::OK,
-            [("content-type", encoder.format_type())],
-            output,
-        )
-            .into_response(),
-        Err(e) => {
+    match encoded {
+        Ok(Ok((content_type, output))) => {
+            (StatusCode::OK, [("content-type", content_type)], output).into_response()
+        }
+        Ok(Err(e)) => {
             tracing::error!("Failed to encode metrics: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to encode metrics".to_string(),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!("Metrics encoding task panicked: {}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to encode metrics".to_string(),

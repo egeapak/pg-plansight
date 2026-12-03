@@ -47,6 +47,23 @@ jobs:
             fi
           done
 
+          # Path dependencies must carry the same version so crates.io publishing stays in lockstep.
+          for m in crates/tui/Cargo.toml crates/exporter/Cargo.toml; do
+            dep_ver=$(sed -n 's/^pg-plansight-core = .*version = "\([^"]*\)".*/\1/p' "$m" | head -1)
+            if [ -z "$dep_ver" ] || [ "$dep_ver" != "$cli" ]; then
+              echo "::error file=$m::pg-plansight-core dependency version '${dep_ver:-<none>}' != crate version '$cli'"
+              fail=1
+            fi
+          done
+
+          # Dockerfile.bionic's RUST_VERSION major.minor must match rust-toolchain.toml.
+          tc_channel=$(sed -n 's/^channel = "\([0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' rust-toolchain.toml | head -1)
+          bionic_rust=$(sed -n 's/^ARG RUST_VERSION=\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' crates/pg_extension/docker/Dockerfile.bionic | head -1)
+          if [ -z "$tc_channel" ] || [ -z "$bionic_rust" ] || [ "$bionic_rust" != "$tc_channel" ]; then
+            echo "::error file=crates/pg_extension/docker/Dockerfile.bionic::ARG RUST_VERSION major.minor '${bionic_rust:-<none>}' != rust-toolchain.toml channel '${tc_channel:-<none>}'"
+            fail=1
+          fi
+
           if ! grep -qE "^## \[${cli//./\\.}\]" CHANGELOG.md; then
             echo "::error::CHANGELOG.md has no '## [$cli]' section for the current crate version. Add the release section (generate it with git-cliff — see cliff.toml) before bumping the version."
             fail=1

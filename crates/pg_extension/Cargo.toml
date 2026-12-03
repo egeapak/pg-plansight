@@ -11,6 +11,7 @@ readme = "README.md"
 rust-version = "1.96"
 keywords = ["postgresql", "pgrx", "extension", "query-stats", "auto-explain"]
 categories = ["database"]
+publish = false
 
 [lib]
 crate-type = ["cdylib", "lib"]

@@ -66,10 +66,16 @@ enum Commands {
     },
     /// Load and validate the configuration file, then exit.
     ///
-    /// Exits non-zero with a diagnostic if the config is unparseable or
-    /// contains values that would fail later on the collection path. Intended
-    /// as the pre-flight check before `systemctl restart`.
-    CheckConfig,
+    /// Runs offline by default (safe for package installs and CI). Pass
+    /// `--check-db` to also connect to PostgreSQL and run `plansight_check()`
+    /// when `[postgres]` is configured.
+    CheckConfig {
+        #[arg(
+            long,
+            help = "Connect to PostgreSQL and run plansight_check() when [postgres] is configured"
+        )]
+        check_db: bool,
+    },
     /// Process remaining unread content from last checkpoint to end of files
     ProcessRest {
         #[arg(
@@ -123,7 +129,7 @@ async fn main() -> Result<()> {
     let state_manager = StateManager::new(&config.state.database_path);
 
     match cli.command {
-        Commands::CheckConfig => {
+        Commands::CheckConfig { check_db } => {
             // Reaching here means load_from_file (and Config::validate) already
             // succeeded, or we fell back to the built-in defaults.
             match &config_path {
@@ -146,9 +152,18 @@ async fn main() -> Result<()> {
             );
             #[cfg(feature = "postgres-source")]
             if let Some(postgres) = &config.postgres {
-                println!("  postgres:      {}", postgres.poll_interval);
-                findings.extend(pg_plansight_exporter::postgres_source::check(postgres).await);
+                if check_db {
+                    println!("  postgres:      {}", postgres.poll_interval);
+                    findings.extend(pg_plansight_exporter::postgres_source::check(postgres).await);
+                } else {
+                    println!(
+                        "  postgres:      {} (offline check; pass --check-db to verify connectivity)",
+                        postgres.poll_interval
+                    );
+                }
             }
+            #[cfg(not(feature = "postgres-source"))]
+            let _ = check_db;
             for finding in &findings {
                 println!("{}: {}", finding.severity.as_str(), finding.message);
             }
@@ -190,11 +205,13 @@ async fn run_daemon(
     let staleness = (poll_interval.as_secs().saturating_mul(3)).max(60);
     let health = Arc::new(pg_plansight_exporter::server::HealthState::new(staleness));
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
     // Start the HTTP server. This is no longer conditional on the Prometheus
     // backend being configured: /health and /ready must exist for a probe even
     // when metrics go to OTLP only.
     #[cfg(feature = "prometheus")]
-    let server_handle = {
+    let (mut server_handle, mut postgres_handle) = {
         use pg_plansight_exporter::metrics::{CompositeBackend, PrometheusBackend};
 
         // Locate a Prometheus registry if one exists; None just means /metrics
@@ -212,18 +229,25 @@ async fn run_daemon(
         };
 
         #[cfg(feature = "postgres-source")]
-        if let Some(postgres) = config.postgres.clone() {
+        let postgres_handle = if let Some(postgres) = config.postgres.clone() {
             match &registry {
-                Some(registry) => {
+                Some(registry) => Some(
                     pg_plansight_exporter::postgres_source::PostgresSource::spawn(
                         postgres,
                         &config.metrics.namespace,
                         registry,
-                    )?;
+                    )?,
+                ),
+                None => {
+                    error!("[postgres] needs the prometheus backend; the source is disabled");
+                    None
                 }
-                None => error!("[postgres] needs the prometheus backend; the source is disabled"),
             }
-        }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "postgres-source"))]
+        let postgres_handle: Option<tokio::task::JoinHandle<()>> = None;
 
         // Bind before spawning so a port conflict is reported here, not inside
         // a task whose failure used to be logged and then swallowed.
@@ -239,15 +263,24 @@ async fn run_daemon(
 
         let metrics_path = config.server.metrics_path.clone();
         let health_for_server = health.clone();
-        Some(tokio::spawn(async move {
-            pg_plansight_exporter::server::serve_metrics(
+        let mut server_shutdown_rx = shutdown_rx.clone();
+        let server_handle = Some(tokio::spawn(async move {
+            pg_plansight_exporter::server::serve_metrics_with_shutdown(
                 listener,
                 metrics_path,
                 registry,
                 health_for_server,
+                async move {
+                    while !*server_shutdown_rx.borrow() {
+                        if server_shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                },
             )
             .await
-        }))
+        }));
+        (server_handle, postgres_handle)
     };
 
     // Set up config reloader if config file is provided
@@ -288,24 +321,35 @@ async fn run_daemon(
         Scheduler::with_hot_reload(collector, poll_interval, rx)
     } else {
         Scheduler::new(collector, poll_interval)
-    };
+    }
+    .with_shutdown(shutdown_rx);
 
     // Start scheduler
     let mut scheduler_handle = tokio::spawn(async move { scheduler.start().await });
 
     // Wait for a shutdown signal or for a supervised task to die.
     #[cfg(feature = "prometheus")]
-    let exit = if let Some(mut server) = server_handle {
-        tokio::select! {
-            sig = shutdown_signal() => ExitReason::Signalled(sig),
-            res = &mut server => ExitReason::from_task("metrics server", res),
-            res = &mut scheduler_handle => ExitReason::from_task("scheduler", res),
+    let exit = tokio::select! {
+        sig = shutdown_signal() => ExitReason::Signalled(sig),
+        res = async {
+            match server_handle.as_mut() {
+                Some(h) => h.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            server_handle = None;
+            ExitReason::from_task("metrics server", res)
         }
-    } else {
-        tokio::select! {
-            sig = shutdown_signal() => ExitReason::Signalled(sig),
-            res = &mut scheduler_handle => ExitReason::from_task("scheduler", res),
+        res = async {
+            match postgres_handle.as_mut() {
+                Some(h) => h.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            postgres_handle = None;
+            ExitReason::from_task("postgres source", res.map(Ok))
         }
+        res = &mut scheduler_handle => ExitReason::from_task("scheduler", res),
     };
 
     #[cfg(not(feature = "prometheus"))]
@@ -315,6 +359,20 @@ async fn run_daemon(
     };
 
     info!("Shutting down");
+    let _ = shutdown_tx.send(true);
+    let drain_timeout = std::time::Duration::from_secs(5);
+    if matches!(exit, ExitReason::Signalled(_)) {
+        #[cfg(feature = "prometheus")]
+        if let Some(server) = server_handle {
+            let _ = tokio::time::timeout(drain_timeout, server).await;
+        }
+        #[cfg(feature = "prometheus")]
+        if let Some(pg) = postgres_handle {
+            pg.abort();
+        }
+        let _ = tokio::time::timeout(drain_timeout, scheduler_handle).await;
+    }
+
     // Flush metric pipelines: the OTel periodic reader buffers up to a full
     // export interval of samples that are lost unless shutdown() is called.
     // This runs on every exit path, including the failure ones below.
@@ -444,13 +502,19 @@ async fn run_process_command(
 
     // Initialize metrics backends
     let metrics = pg_plansight_exporter::metrics::from_config(&config.metrics)?;
+    let metrics_for_shutdown = metrics.clone();
 
     // Override log paths with provided patterns
     let mut process_config = config;
     process_config.log_parsing.log_paths = log_patterns;
 
     let mut collector = LogCollector::new(process_config, state_manager, metrics)?;
-    collector.collect_metrics().await?;
+    let result = collector.collect_metrics().await;
+
+    if let Err(e) = metrics_for_shutdown.shutdown() {
+        error!("Failed to shut down metrics backends cleanly: {}", e);
+    }
+    result?;
 
     info!("Processing completed successfully");
 
@@ -468,6 +532,7 @@ async fn run_process_rest_command(
 
     // Initialize metrics backends (same as other commands)
     let metrics = pg_plansight_exporter::metrics::from_config(&config.metrics)?;
+    let metrics_for_shutdown = metrics.clone();
 
     // Use provided patterns or fall back to config
     let mut process_config = config;
@@ -478,7 +543,12 @@ async fn run_process_rest_command(
     let mut collector = LogCollector::new(process_config, state_manager, metrics)?;
 
     // Process only the remaining content (from last checkpoint to end)
-    collector.collect_remaining_metrics().await?;
+    let result = collector.collect_remaining_metrics().await;
+
+    if let Err(e) = metrics_for_shutdown.shutdown() {
+        error!("Failed to shut down metrics backends cleanly: {}", e);
+    }
+    result?;
 
     info!("Processing remaining content completed successfully");
 
@@ -655,5 +725,33 @@ mod tests {
             "--state-db rejected after subcommand: {}",
             parsed.err().unwrap()
         );
+    }
+
+    #[test]
+    fn check_config_defaults_offline_and_accepts_check_db() {
+        let offline = Cli::try_parse_from([
+            "pg-plansight-exporter",
+            "--config",
+            "/tmp/c.toml",
+            "check-config",
+        ])
+        .expect("check-config without --check-db should parse");
+        assert!(matches!(
+            offline.command,
+            Commands::CheckConfig { check_db: false }
+        ));
+
+        let online = Cli::try_parse_from([
+            "pg-plansight-exporter",
+            "--config",
+            "/tmp/c.toml",
+            "check-config",
+            "--check-db",
+        ])
+        .expect("check-config --check-db should parse");
+        assert!(matches!(
+            online.command,
+            Commands::CheckConfig { check_db: true }
+        ));
     }
 }

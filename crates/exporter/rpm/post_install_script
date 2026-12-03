@@ -67,14 +67,22 @@ if [ ! -f "$CONFIG" ]; then
     echo "Installing default configuration from example.toml..."
     install_default_config
 elif [ -x "$EXPORTER_BIN" ] \
-     && ! "$EXPORTER_BIN" --config "$CONFIG" check-config >/dev/null 2>&1; then
-    # RUST_BACKTRACE is silenced explicitly: anyhow honours it from the
-    # ambient environment, and a package installer is no place for a
-    # 30-frame Rust backtrace. The head keeps a pathological error from
-    # scrolling the actionable advice below off the operator's screen.
-    detail=$(RUST_BACKTRACE=0 "$EXPORTER_BIN" --config "$CONFIG" \
-             check-config 2>&1 | head -20 || true)
+     && ! detail=$(RUST_BACKTRACE=0 "$EXPORTER_BIN" --config "$CONFIG" \
+                   check-config 2>&1); then
+    # One invocation, reusing its output. RUST_BACKTRACE is silenced explicitly:
+    # anyhow honours it from the ambient environment, and a package installer is
+    # no place for a 30-frame Rust backtrace. The head keeps a pathological
+    # error from scrolling the actionable advice below off the operator's screen.
+    detail=$(printf '%s\n' "$detail" | head -20)
+
+    # `date` has one-second granularity and `mv` overwrites, so two repairs in
+    # the same second would overwrite the earlier backup. Find a free name.
     backup="$CONFIG.unusable-$(date +%Y%m%d%H%M%S)"
+    n=0
+    while [ -e "$backup" ]; do
+        n=$((n + 1))
+        backup="$CONFIG.unusable-$(date +%Y%m%d%H%M%S).$n"
+    done
     echo "WARNING: $CONFIG is not accepted by this version:" >&2
     echo "$detail" | sed 's/^/           /' >&2
     echo "         Moving it to $backup" >&2

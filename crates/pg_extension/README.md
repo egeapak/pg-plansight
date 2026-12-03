@@ -25,7 +25,7 @@ double-counting one execution from two sources):
   Tuning GUCs (all superuser-settable per session; full reference in
   [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md), measured costs in
   [`docs/PGRX_BENCHMARKS.md`](../../docs/PGRX_BENCHMARKS.md)):
-  - `plansight.sample_rate` (0.0–1.0) — fraction of executions to capture.
+  - `plansight.sample_rate` (0.0–1.0, default `0.8`) — fraction of executions to capture.
     Decided in `ExecutorStart`, so **unsampled queries skip timing
     instrumentation entirely** — the primary *average*-overhead lever.
   - `plansight.sample_by` (`random` default / `query_id`) — `query_id` is
@@ -37,7 +37,7 @@ double-counting one execution from two sources):
   - `plansight.track_timing` (default `on`) — per-node `ANALYZE` timing. `off`
     drops the per-node `gettimeofday` loop (the dominant analytical overhead) and
     keeps actual row counts — the lever for OLAP.
-  - `plansight.min_duration_ms` — skip capturing executions faster than this.
+  - `plansight.min_duration_ms` (default `1.0`) — skip capturing executions faster than this.
   - `plansight.track_nested` (default `off`) — also capture queries nested in
     functions/triggers. Off captures top-level statements only, like
     `pg_stat_statements`' default, so `calls` doesn't double-count SPI-in-function.
@@ -68,8 +68,8 @@ double-counting one execution from two sources):
 # postgresql.conf
 shared_preload_libraries = 'pg_plansight'
 plansight.capture_mode = 'hook'
-plansight.sample_rate = 1.0       # capture every execution (lower for high QPS)
-plansight.min_duration_ms = 0     # also skip fast queries by raising this
+plansight.sample_rate = 0.8       # default 0.8 (set 1.0 for exhaustive capture, lower for high QPS)
+plansight.min_duration_ms = 1.0   # default 1.0 (set 0 to capture fast queries too)
 # Cost knobs (optional; see docs/CONFIGURATION.md):
 #plansight.track_timing = on      # off -> shed per-node timing (OLAP overhead)
 #plansight.capture_plan = on      # off -> stats-only (numbers, no plan; cheapest)
@@ -94,7 +94,7 @@ overflows between drains — lower `sample_rate` or flush more often.
   isn't draining" from "nothing matched".
 - **`query_id`** is PostgreSQL's `compute_query_id` value, stored so rows can join
   `pg_stat_statements` on `queryid`. It is enabled automatically on PG16+; on
-  PG14/15 set `compute_query_id = on`; PG13 has no core query id (falls back to
+  PG14/15 set `compute_query_id = on`; PG12 and PG13 have no core query id (falls back to
   the internal fingerprint, and `query_id` is `NULL`). Rows are keyed by
   `(fingerprint, database)`, and `query_id` embeds relation OIDs, so the stored
   `query_id` is meaningful only within the database that produced the
@@ -180,6 +180,10 @@ Every table, view, and column — with example rows — is documented in
   `stddev_time_ms`, and carries the rich analysis columns.
 - `plansight.top_by_total_time` — the summary ordered by cumulative time.
 - `plansight.query_timeline` — per-bucket view with derived mean.
+- `plansight.metrics`, `plansight.metrics_latency_buckets`,
+  `plansight.metrics_recent`, `plansight.metrics_capture` — label-safe
+  monitoring views readable by `pg_read_all_stats` (no query or plan text),
+  consumed by the exporter's `[postgres]` source or any SQL-based scraper.
 
 ### Parity with the TUI
 
@@ -241,6 +245,10 @@ without rebuilding, mount it over the baked-in copy:
 ```bash
 docker run --rm -v "$PWD:/home/pgrx/src" pg_plansight_test:pg16
 ```
+
+### Quick SQL smoke test
+
+Once installed into a database, you can test manual ingestion directly in `psql`:
 
 ```sql
 CREATE EXTENSION pg_plansight;

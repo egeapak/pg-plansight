@@ -7,7 +7,10 @@ behavior, so an upgrade changes nothing until you opt in.
 
 For the measured cost of each knob see [`PGRX_BENCHMARKS.md`](PGRX_BENCHMARKS.md);
 for the SQL tables/views/columns these feed (with example rows) see
-[`VIEWS_REFERENCE.md`](VIEWS_REFERENCE.md).
+[`VIEWS_REFERENCE.md`](VIEWS_REFERENCE.md). For the `pg-plansight-exporter`
+daemon's TOML configuration, see
+[`crates/exporter/config/example.toml`](../crates/exporter/config/example.toml)
+and [`crates/exporter/README.md`](../crates/exporter/README.md).
 
 ## Capture mode
 
@@ -30,9 +33,10 @@ The knobs below apply to **`hook`** mode.
 | `database` | string | `postgres` | Sighup | DB the worker writes to (must have the extension); read once at worker start |
 | `log_path` | string | — | Sighup | auto_explain log file to tail (`log` mode) |
 | `flush_interval` | int 1–3600 s | `10` | Sighup | seconds between worker drains |
-| `min_duration_ms` | float ≥ 0 | `0` | Suset | skip capturing executions faster than this |
+| `metrics_window_minutes` | int 1–1440 | `15` | Sighup | rolling window length for `plansight.metrics_recent` (backed by `plansight.metrics_window`) |
+| `min_duration_ms` | float ≥ 0 | `1.0` | Suset | skip capturing executions faster than this |
 | `slo_threshold_ms` | float ≥ 0 | `0` | Suset | count executions slower than this as SLO breaches (`statements.slo_breaches`); `0` disables |
-| `sample_rate` | float 0.0–1.0 | `1.0` | Suset | fraction of executions captured; **decided before instrumentation, so unsampled queries pay ~nothing** |
+| `sample_rate` | float 0.0–1.0 | `0.8` | Suset | fraction of executions captured; **decided before instrumentation, so unsampled queries pay ~nothing** |
 | `sample_by` | `random`/`query_id` | `random` | Suset | sampling strategy (see below) |
 | `capture_plan` | bool | `on` | Suset | render & store the plan; **off = stats-only** (numbers, no plan) |
 | `track_timing` | bool | `on` | Suset | per-node `EXPLAIN ANALYZE` timing; **off drops the per-node `gettimeofday` loop** (most OLAP overhead), keeps row counts |
@@ -53,7 +57,7 @@ The knobs below apply to **`hook`** mode.
 - **`query_id`** — *stratified*: the **first** execution of each `queryId` a
   backend sees is always captured, and the rest are sampled at `sample_rate`. A
   rarely-run query is therefore never starved by a very frequent one. Falls back
-  to `random` when the queryId is unavailable (PG13, or `compute_query_id` off).
+  to `random` when the queryId is unavailable (PG12/PG13, or `compute_query_id` off).
 
 ## Tuning recipes
 
@@ -96,18 +100,24 @@ After configuring, run the **doctor** to catch inconsistent settings:
 SELECT * FROM plansight_check();
 ```
 
-It returns `(severity, category, message)` rows — `error` (capture won't work),
+It returns `(severity, code, category, message)` rows — `error` (capture won't work),
 `warning` (works, but probably not as intended), `info`, or a single `ok` row
-when nothing is found. Examples it catches:
+when nothing is found (`code` is a stable identifier such as `database.mismatch`).
+Examples it catches:
 
 - `capture_mode` set but `pg_plansight` isn't in `shared_preload_libraries`
   (worker + hooks not running) — **error**.
+- `hook` mode with `auto_explain` preloaded *before* `pg_plansight`
+  (`hook.auto_explain_first`, silently disables hook capture) — **error**.
 - `log` mode without `auto_explain` loaded, or with `log_min_duration=-1`,
   `log_analyze=off`, or `log_format != text` — **error/warning**.
+- `log` mode with a `log_line_prefix` missing `%d` (every query is attributed to
+  `unknown`) — **warning**.
 - the extension installed in a different database than `plansight.database`
-  (captures won't be persisted) — **warning**.
+  (captures won't be persisted) — **error** in `hook` mode, **warning** otherwise.
 - `synchronous=on` (hot-path UPSERT) or `sample_rate=0` (captures nothing) —
-  **warning**; `sample_by=query_id` with no core queryId — **info**.
+  **warning**; `sample_by=query_id` with no core queryId (PG12/PG13 or
+  `compute_query_id=off`) — **info**.
 - the capture ring has overflowed (lifetime) — **warning**.
 
 To see how much latency capture actually adds, read the overhead columns of

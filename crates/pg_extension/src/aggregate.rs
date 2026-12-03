@@ -251,7 +251,8 @@ fn build_stat_row(
         entry.total_time_ms += execution.duration_ms;
         entry.latency_buckets[bucket] += 1;
     }
-    let window = minutes.into_values().collect();
+    let mut window: Vec<WindowBucket> = minutes.into_values().collect();
+    window.sort_unstable_by(|a, b| a.minute_epoch.total_cmp(&b.minute_epoch));
 
     let representative_sql = pq.representative_plan.query_text().to_string();
     let query_id = qid_by_norm

@@ -50,7 +50,7 @@ auto_explain.log_format = text         # 'text' or 'json' are both supported
 
 ```bash
 # Build the whole workspace
-cargo build --release
+cargo build --release --workspace
 
 # Run the TUI against a log file
 cargo run --release -- /path/to/postgresql.log
@@ -222,10 +222,6 @@ Issues and pull requests are welcome. Please run `cargo fmt` and the `clippy`
 command above before submitting; CI enforces both. See
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) to get started.
 
-## License
-
-Licensed under the [MIT License](LICENSE). © 2025 Ege Apak.
-
 ## Memory sizing
 
 Plansight streams log input and folds each plan into its query group as it is
@@ -233,7 +229,7 @@ parsed, keeping only the group's representative. Peak memory is therefore driven
 by the number of *distinct query shapes* in the log rather than by the number of
 executions times the size of a plan (~4.4 KB each).
 
-Measured with `cargo run --release --example mem_pipeline` on a 34 MiB synthetic
+Measured with `cargo run --release -p pg-plansight-core --example mem_pipeline` on a 34 MiB synthetic
 log of 50,000 plans:
 
 | distinct shapes | peak memory | vs. log bytes |
@@ -263,3 +259,9 @@ pg-plansight --since 2h /var/log/postgresql/postgresql.log
 
 The exporter reads incrementally and additionally caps each cycle with
 `log_parsing.max_read_bytes_per_cycle` (64 MiB by default).
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE). © 2025 Ege Apak.
