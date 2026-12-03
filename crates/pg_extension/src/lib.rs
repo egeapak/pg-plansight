@@ -745,10 +745,10 @@ fn plansight_check() -> TableIterator<
 
     // Read from the server variable: the GUC is superuser-only, and plansight_check()
     // must work for pg_read_all_stats roles.
-    let normalize_preload_entry = |entry: &str| {
+    fn normalize_preload_entry(entry: &str) -> &str {
         let trimmed = entry.trim().trim_matches('"');
         trimmed.strip_prefix("$libdir/").unwrap_or(trimmed)
-    };
+    }
     let preload_list = shared_preload_libraries();
     let preloaded = preload_list
         .split(',')

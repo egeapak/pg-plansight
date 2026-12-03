@@ -111,7 +111,7 @@ jobs:
       - name: Install cross toolchain and emulator
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
 
       # `simd_scan` dispatches through fearless_simd at its baseline level:
       # SSE2 on x86_64, NEON on aarch64, scalar everywhere else. An x86_64-only
@@ -121,7 +121,7 @@ jobs:
       - name: Test core on aarch64 under emulation (exercises NEON)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64-static
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
           QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
         # One invocation only: cross-building the dev-dependency tree
         # (testcontainers -> bollard -> rustls/ring) is the expensive part, and
