@@ -38,8 +38,8 @@ impl ConfigReloader {
     ///
     /// This runs in a background task and reloads config when SIGHUP is received.
     /// Usage:
-    ///   kill -HUP <pid>
-    ///   systemctl reload pg-plansight-exporter
+    ///   `kill -HUP <pid>`
+    ///   `systemctl reload pg-plansight-exporter`
     pub async fn run(self) -> Result<()> {
         let mut sighup =
             signal(SignalKind::hangup()).context("Failed to register SIGHUP handler")?;
@@ -125,6 +125,18 @@ impl ConfigReloader {
             }
             if current.metrics.histogram_buckets != new_config.metrics.histogram_buckets {
                 needs_restart.push("metrics.histogram_buckets");
+            }
+            if current.metrics.max_query_cardinality != new_config.metrics.max_query_cardinality {
+                needs_restart.push("metrics.max_query_cardinality");
+            }
+            if current.metrics.opentelemetry.as_ref().map(|o| &o.endpoint)
+                != new_config
+                    .metrics
+                    .opentelemetry
+                    .as_ref()
+                    .map(|o| &o.endpoint)
+            {
+                needs_restart.push("metrics.opentelemetry");
             }
             if current
                 .postgres

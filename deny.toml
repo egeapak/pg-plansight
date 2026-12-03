@@ -19,7 +19,11 @@ yanked = "deny"
 # ID list would also silence a *new* unmaintained crate appearing in the tree.
 unmaintained = "workspace"
 
-ignore = []
+ignore = [
+    # chrono was marked unmaintained (not a security vulnerability). Migrating
+    # core/tui/exporter to jiff is a separate larger refactor.
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 # The project is MIT and links into PostgreSQL (permissive). Copyleft in the

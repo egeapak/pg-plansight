@@ -1,7 +1,7 @@
 use crate::{PerformancePercentiles, ProcessedQuery, QueryGroupStatistics};
 #[cfg(feature = "file-io")]
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 #[cfg(feature = "file-io")]
@@ -135,10 +135,27 @@ pub struct SerializableHourlyMetrics {
 /// the safe direction to err in.
 fn looks_parameterised(normalized: &str) -> bool {
     let bytes = normalized.as_bytes();
-    bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+    let mut i = 0;
+    let mut in_single_quote = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single_quote {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    // Escaped '' inside a single-quoted literal.
+                    i += 2;
+                    continue;
+                }
+                in_single_quote = false;
+            }
+        } else if b == b'\'' {
+            in_single_quote = true;
+        } else if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 impl AnalysisExport {
@@ -233,7 +250,7 @@ impl AnalysisExport {
     /// plan, and a redaction that is 95% effective is worse than none because
     /// it invites trust.
     ///
-    /// Host and user metadata are cleared too; both identify the environment.
+    /// Environment metadata (host, user, source file paths, tags) is cleared too.
     pub fn redact(&mut self) {
         for query in &mut self.queries {
             query.original_query = String::new();
@@ -251,6 +268,8 @@ impl AnalysisExport {
 
         self.metadata.hostname = None;
         self.metadata.user = None;
+        self.metadata.source_files.clear();
+        self.metadata.tags.clear();
     }
 
     /// Export to JSON file
@@ -463,21 +482,39 @@ impl SerializableStatistics {
     }
 
     fn to_query_statistics(&self) -> QueryGroupStatistics {
-        // Convert hourly histogram back
-        let mut hourly_histogram = HashMap::new();
+        // Convert hourly histogram back, normalizing keys to hour boundaries
+        // and merging metrics if two imported keys collide after truncation.
+        let mut hourly_histogram: HashMap<DateTime<Utc>, crate::HourlyMetrics> = HashMap::new();
         for (hour_str, metrics) in &self.hourly_histogram {
             match DateTime::parse_from_rfc3339(hour_str) {
                 Ok(datetime) => {
-                    hourly_histogram.insert(
-                        datetime.with_timezone(&Utc),
-                        crate::HourlyMetrics {
+                    let dt = datetime.with_timezone(&Utc);
+                    let hour_key = dt
+                        .with_minute(0)
+                        .and_then(|d| d.with_second(0))
+                        .and_then(|d| d.with_nanosecond(0))
+                        .unwrap_or(dt);
+                    hourly_histogram
+                        .entry(hour_key)
+                        .and_modify(|existing| {
+                            existing.count += metrics.count;
+                            existing.total_duration_ms += metrics.total_duration_ms;
+                            existing.min_duration_ms =
+                                existing.min_duration_ms.min(metrics.min_duration_ms);
+                            existing.max_duration_ms =
+                                existing.max_duration_ms.max(metrics.max_duration_ms);
+                            if existing.count > 0 {
+                                existing.mean_duration_ms =
+                                    existing.total_duration_ms / existing.count as f64;
+                            }
+                        })
+                        .or_insert(crate::HourlyMetrics {
                             count: metrics.count,
                             total_duration_ms: metrics.total_duration_ms,
                             min_duration_ms: metrics.min_duration_ms,
                             max_duration_ms: metrics.max_duration_ms,
                             mean_duration_ms: metrics.mean_duration_ms,
-                        },
-                    );
+                        });
                 }
                 Err(e) => {
                     // Dropping the bucket silently would leave the histogram
@@ -696,12 +733,15 @@ mod tests {
     #[test]
     fn redact_clears_environment_metadata() {
         let mut export = export_with("SELECT 1", "SELECT 1", "Result");
+        export
+            .metadata
+            .tags
+            .insert("env".to_string(), "prod".to_string());
         export.redact();
         assert!(export.metadata.hostname.is_none());
         assert!(export.metadata.user.is_none());
-        // Source file names are retained: they are operator-chosen paths, not
-        // query data, and they are needed to interpret the export.
-        assert_eq!(export.metadata.source_files, vec!["pg.log".to_string()]);
+        assert!(export.metadata.source_files.is_empty());
+        assert!(export.metadata.tags.is_empty());
     }
 
     #[test]
@@ -714,6 +754,15 @@ mod tests {
             !looks_parameterised("cost $ estimate"),
             "bare $ is not a placeholder"
         );
+        assert!(
+            !looks_parameterised("SELECT '$100'"),
+            "$N inside a single-quoted literal is not a placeholder"
+        );
+        assert!(
+            !looks_parameterised("SELECT 'it''s $100'"),
+            "$N after an escaped quote inside a literal is not a placeholder"
+        );
+        assert!(looks_parameterised("SELECT '$100' WHERE id = $1"));
     }
 
     #[cfg(feature = "file-io")]

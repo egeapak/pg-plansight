@@ -531,11 +531,15 @@ pub(crate) fn persist_rows(
             ],
         )?;
 
-        for w in row
+        // Write this row's window buckets in deterministic minute order so
+        // concurrent writers never deadlock on metrics_window rows.
+        let mut window: Vec<&_> = row
             .window
             .iter()
             .filter(|w| w.minute_epoch >= window_cutoff)
-        {
+            .collect();
+        window.sort_unstable_by(|a, b| a.minute_epoch.total_cmp(&b.minute_epoch));
+        for w in window {
             client.update(
                 WINDOW_UPSERT_SQL,
                 None,
@@ -741,8 +745,14 @@ fn plansight_check() -> TableIterator<
 
     // Read from the server variable: the GUC is superuser-only, and plansight_check()
     // must work for pg_read_all_stats roles.
+    fn normalize_preload_entry(entry: &str) -> &str {
+        let trimmed = entry.trim().trim_matches('"');
+        trimmed.strip_prefix("$libdir/").unwrap_or(trimmed)
+    }
     let preload_list = shared_preload_libraries();
-    let preloaded = preload_list.split(',').any(|s| s.trim() == "pg_plansight");
+    let preloaded = preload_list
+        .split(',')
+        .any(|s| normalize_preload_entry(s) == "pg_plansight");
     let mode = capture_mode();
 
     if !preloaded {
@@ -868,7 +878,7 @@ fn plansight_check() -> TableIterator<
                 let position_of = |needle: &str| {
                     preload_list
                         .split(',')
-                        .map(str::trim)
+                        .map(normalize_preload_entry)
                         .position(|entry| entry == needle)
                 };
                 // Only an explicit "auto_explain before pg_plansight" ordering
@@ -912,9 +922,7 @@ fn plansight_check() -> TableIterator<
                 );
             }
             if sample_by() == SampleBy::QueryId {
-                let qid_ok = if cfg!(any(feature = "pg16", feature = "pg17", feature = "pg18")) {
-                    true
-                } else if cfg!(any(feature = "pg12", feature = "pg13")) {
+                let qid_ok = if cfg!(any(feature = "pg12", feature = "pg13")) {
                     false
                 } else {
                     get("compute_query_id").map(|v| v != "off").unwrap_or(false)

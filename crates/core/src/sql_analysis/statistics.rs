@@ -64,7 +64,7 @@ impl StatisticalCalculator {
         }
 
         let mut sorted = values.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted.sort_by(f64::total_cmp);
 
         // Use the R-6 quantile method (commonly used statistical method)
         let n = sorted.len() as f64;
@@ -294,14 +294,25 @@ impl StatisticalCalculator {
         }
 
         let df = (n - 2) as f64;
-        let t_stat = correlation * (df / (1.0 - correlation.powi(2))).sqrt();
+        let r = correlation.clamp(-1.0, 1.0);
+        if r.abs() >= 1.0 - 1e-12 {
+            return Ok(CorrelationTestResult {
+                correlation: r,
+                t_statistic: r.signum() * f64::MAX,
+                p_value: 0.0,
+                degrees_freedom: df,
+                is_significant: true,
+            });
+        }
+
+        let t_stat = r * (df / (1.0 - r.powi(2))).sqrt();
 
         let t_dist = StudentsT::new(0.0, 1.0, df)
             .map_err(|e| anyhow::anyhow!("Failed to create t-distribution: {}", e))?;
         let p_value = 2.0 * (1.0 - t_dist.cdf(t_stat.abs()));
 
         Ok(CorrelationTestResult {
-            correlation,
+            correlation: r,
             t_statistic: t_stat,
             p_value,
             degrees_freedom: df,

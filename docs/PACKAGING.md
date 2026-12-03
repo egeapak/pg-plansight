@@ -142,14 +142,19 @@ There are two distinct update paths — which one applies depends on whether the
    ```
 
    > **Status:** upgrade scripts start at 0.2.0
-   > (`sql/pg_plansight--0.1.0--0.2.0.sql`, empty because no SQL object changed
-   > between those versions). A script is required for *every* version bump,
-   > not only ones that change SQL: `default_version` tracks the crate version,
-   > so without a path PostgreSQL answers `ALTER EXTENSION … UPDATE` with "no
-   > update path from version X to version Y" and the only way forward is
-   > `DROP EXTENSION`, which discards every captured statistic.
-   > `version-check.yml` fails the build when a version has no script targeting
-   > it, so this cannot be forgotten again.
+   > (`sql/pg_plansight--0.1.0--0.2.0.sql`), which adds
+   > `plansight_fingerprint()`, updates `plansight_check()` to include `code`,
+   > adds `database` and `latency_buckets` columns, re-keys
+   > `plansight.statements` and `plansight.query_histogram` to
+   > `(fingerprint, database)` with xxh3 fingerprints, updates the summary and
+   > timeline views, creates `plansight.metrics_window` and the
+   > `plansight.metrics*` views, and runs the configuration check. A script is
+   > required for *every* version bump, not only ones that change SQL:
+   > `default_version` tracks the crate version, so without a path PostgreSQL
+   > answers `ALTER EXTENSION … UPDATE` with "no update path from version X to
+   > version Y" and the only way forward is `DROP EXTENSION`, which discards
+   > every captured statistic. `version-check.yml` fails the build when a
+   > version has no script targeting it, so this cannot be forgotten again.
 
 `pg_config`-reported paths are baked into the package per major, so a package
 built for PG 16 installs only into a PG 16 cluster.

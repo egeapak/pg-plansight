@@ -581,9 +581,7 @@ impl LogParsingState {
                 });
 
             // Send completion
-            if let Err(_) = tx.send(ProcessingProgress::AllComplete(processed_queries)) {
-                eprintln!("Failed to send completion");
-            }
+            let _ = tx.send(ProcessingProgress::AllComplete(processed_queries));
         });
 
         self.processing_task = Some(task);

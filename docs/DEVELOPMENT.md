@@ -164,7 +164,6 @@ maintainer = "Ege Apak <ege@apak.dev>"
 copyright = "2025, Ege Apak <ege@apak.dev>"
 license-file = ["../../LICENSE", "0"]
 extended-description = "..."
-depends = "$auto"
 section = "database"
 priority = "optional"
 assets = [
@@ -251,7 +250,7 @@ Wants=network.target
 Type=simple
 User=pg-plansight
 Group=pg-plansight
-ExecStart=/usr/bin/pg-plansight-exporter --config /etc/pg-plansight-exporter/config.toml
+ExecStart=/usr/bin/pg-plansight-exporter --config /etc/pg-plansight-exporter/config.toml daemon
 Restart=always
 RestartSec=10
 
@@ -445,12 +444,17 @@ When modifying package metadata:
    every bump, not only ones that change SQL — see
    [PACKAGING.md](PACKAGING.md). An empty, comment-only file is correct when no
    SQL object changed. `version-check.yml` fails the build without it.
-3. **Update the version** in all four published `Cargo.toml` files — they must
-   move in lockstep — and refresh both lockfiles:
+3. **Update the version** in all five crate `Cargo.toml` files (the workspace
+   crates, `crates/pg_extension/Cargo.toml`, and
+   `crates/pg_extension/pg12/Cargo.toml`, plus the `pg-plansight-core`
+   dependency versions in `crates/tui/Cargo.toml` and
+   `crates/exporter/Cargo.toml`) — they must move in lockstep — and refresh all
+   three lockfiles:
    `cargo update -p pg-plansight -p pg-plansight-core -p pg-plansight-exporter`
-   and the same for `pg_plansight`/`pg-plansight-core` inside
-   `crates/pg_extension`. `version-check.yml` enforces the lockstep and the
-   presence of a matching CHANGELOG section.
+   at the repo root, and the same for `pg_plansight`/`pg-plansight-core` inside
+   both `crates/pg_extension` (`Cargo.lock`) and `crates/pg_extension/pg12`
+   (`crates/pg_extension/pg12/Cargo.lock`). `version-check.yml` enforces the
+   lockstep and the presence of a matching CHANGELOG section.
 4. **Test thoroughly**: `just all-packages`, then `just validate-static` to
    confirm the shipped binaries are static, and `just validate-glibc-ext` for
    the extension's declared glibc floor. Both run in the release workflow, but finding out locally is

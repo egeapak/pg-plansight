@@ -56,7 +56,7 @@ pub enum FindingType {
 /// Path to a specific node in the plan tree
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePath {
-    /// Indices from root to target node (e.g., [0, 1, 2] = root.children[0].children[1].children[2])
+    /// Indices from root to target node (e.g., `[0, 1, 2] = root.children[0].children[1].children[2]`)
     pub path: Vec<usize>,
     /// Human-readable description of the node location
     pub description: String,

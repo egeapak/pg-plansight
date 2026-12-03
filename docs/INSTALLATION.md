@@ -145,7 +145,7 @@ so they need PostgreSQL from the PGDG yum repository; the distro's own
 
 ## Components
 
-The pg-plansight suite consists of two main components:
+The pg-plansight suite consists of three main components:
 
 ### 1. pg-plansight (TUI Application)
 - **Package**: `pg-plansight`

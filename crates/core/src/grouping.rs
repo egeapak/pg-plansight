@@ -1,6 +1,6 @@
 //! Streaming query grouping.
 //!
-//! The batch path ([`PostgreSQLLogParser::get_processed_queries`]) takes a fully
+//! The batch path ([`crate::log_parser::PostgreSQLLogParser::get_processed_queries`]) takes a fully
 //! materialized `&[QueryPlan]` and reduces it to one [`ProcessedQuery`] per
 //! fingerprint. That requires every plan of the run to be resident at once, and
 //! a `QueryPlan` is expensive: the raw plan text, a `PlanLine` copy of that same
@@ -27,7 +27,7 @@
 //!
 //! * The 24 bytes is `sizeof(ExecutionRecord)`, but the vector holding them
 //!   grows by doubling, so the real cost is 24 bytes per *capacity* slot — up to
-//!   2x the naive figure — and [`finalize_group`] transiently allocates a
+//!   2x the naive figure — and `finalize_group` transiently allocates a
 //!   further 8 bytes per execution for the duration sort. Budget ~1.7x the
 //!   formula's second term.
 //! * Parsing several files in parallel gives each file its own grouper, so the

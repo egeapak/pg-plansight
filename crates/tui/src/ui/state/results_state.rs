@@ -302,14 +302,12 @@ impl ResultsState {
                             query_a
                                 .statistics
                                 .mean_duration_ms
-                                .partial_cmp(&query_b.statistics.mean_duration_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&query_b.statistics.mean_duration_ms)
                         } else {
                             query_b
                                 .statistics
                                 .mean_duration_ms
-                                .partial_cmp(&query_a.statistics.mean_duration_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&query_a.statistics.mean_duration_ms)
                         };
                         primary.then_with(|| {
                             query_a.normalized_query().cmp(query_b.normalized_query())
@@ -325,14 +323,12 @@ impl ResultsState {
                             query_a
                                 .statistics
                                 .min_duration_ms
-                                .partial_cmp(&query_b.statistics.min_duration_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&query_b.statistics.min_duration_ms)
                         } else {
                             query_b
                                 .statistics
                                 .min_duration_ms
-                                .partial_cmp(&query_a.statistics.min_duration_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&query_a.statistics.min_duration_ms)
                         };
                         primary.then_with(|| {
                             query_a.normalized_query().cmp(query_b.normalized_query())
@@ -348,14 +344,12 @@ impl ResultsState {
                             query_a
                                 .statistics
                                 .max_duration_ms
-                                .partial_cmp(&query_b.statistics.max_duration_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&query_b.statistics.max_duration_ms)
                         } else {
                             query_b
                                 .statistics
                                 .max_duration_ms
-                                .partial_cmp(&query_a.statistics.max_duration_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&query_a.statistics.max_duration_ms)
                         };
                         primary.then_with(|| {
                             query_a.normalized_query().cmp(query_b.normalized_query())
@@ -371,14 +365,12 @@ impl ResultsState {
                             query_a
                                 .statistics
                                 .std_dev_ms
-                                .partial_cmp(&query_b.statistics.std_dev_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&query_b.statistics.std_dev_ms)
                         } else {
                             query_b
                                 .statistics
                                 .std_dev_ms
-                                .partial_cmp(&query_a.statistics.std_dev_ms)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&query_a.statistics.std_dev_ms)
                         };
                         primary.then_with(|| {
                             query_a.normalized_query().cmp(query_b.normalized_query())
@@ -1978,21 +1970,37 @@ impl ResultsState {
         let first_hour = sorted_hours[0].0;
         let last_hour = sorted_hours[sorted_hours.len() - 1].0;
 
-        // Generate all hours between first and last
-        let mut complete_timeline = Vec::new();
-        let mut current_hour = *first_hour;
+        // Cap the gap-filled timeline span so a log or imported export with
+        // extreme timestamps cannot cause unbounded allocation or chrono overflow.
+        const MAX_TIMELINE_HOURS: i64 = 10_000;
+        let span_hours = (*last_hour - *first_hour).num_hours();
 
-        while current_hour <= *last_hour {
-            let count = stats
-                .hourly_histogram
-                .get(&current_hour)
-                .map(|metrics| metrics.count)
-                .unwrap_or(0);
-            complete_timeline.push((current_hour, count));
+        let complete_timeline = if !(0..=MAX_TIMELINE_HOURS).contains(&span_hours) {
+            sorted_hours
+                .iter()
+                .map(|(dt, metrics)| (**dt, metrics.count))
+                .collect()
+        } else {
+            // Generate all hours between first and last
+            let mut timeline = Vec::with_capacity((span_hours + 1) as usize);
+            let mut current_hour = *first_hour;
 
-            // Move to next hour
-            current_hour += chrono::Duration::hours(1);
-        }
+            while current_hour <= *last_hour {
+                let count = stats
+                    .hourly_histogram
+                    .get(&current_hour)
+                    .map(|metrics| metrics.count)
+                    .unwrap_or(0);
+                timeline.push((current_hour, count));
+
+                // Move to next hour
+                match current_hour.checked_add_signed(chrono::Duration::hours(1)) {
+                    Some(next) => current_hour = next,
+                    None => break,
+                }
+            }
+            timeline
+        };
 
         // Determine if we should show date context
         let show_date_context = if complete_timeline.len() > 1 {

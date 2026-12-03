@@ -24,8 +24,8 @@ below derive from it.
 | Column | Type | Description |
 |--------|------|-------------|
 | `fingerprint` | `text` **PK** part | Stable fingerprint of the normalized query: xxh3 of the normalized text from the core normalizer, the same id as `plansight_fingerprint(sql)`, the CLI export's `query_hash` and the exporter's `normalized_query_hash`. |
-| `database` | `text` **PK** part | Database the statement ran in: `current_database()` for hook capture; for log ingest the `%d` of the server's `log_line_prefix`, or `unknown` when the prefix has no `%d`. Rows upgraded from 0.1.0 get `current_database()`, or `unknown` when `capture_mode` is `log`. Appears last in the column list. |
-| `query_id` | `bigint` | Core `compute_query_id` of the representative execution, to join `pg_stat_statements`. `NULL` on PG13, when `compute_query_id` is off, or for log-mode ingest. Meaningful only within the DB that produced the representative plan (queryId embeds relation OIDs). |
+| `database` | `text` **PK** part | Database the statement ran in: `current_database()` for hook capture; for log ingest the `%d` of the server's `log_line_prefix`, or `unknown` when the prefix has no `%d`. Rows upgraded from 0.1.0 get `current_database()`, or `unknown` when `capture_mode` is `log`. Appears second-to-last in the column list (before `latency_buckets`). |
+| `query_id` | `bigint` | Core `compute_query_id` of the representative execution, to join `pg_stat_statements`. `NULL` on PG12/PG13, when `compute_query_id` is off, or for log-mode ingest. Meaningful only within the DB that produced the representative plan (queryId embeds relation OIDs). |
 | `normalized_query` | `text` | Query with literals parameterized (`id = $1`). |
 | `representative_sql` | `text` | The slowest-seen example query, raw. Pretty form is derived on demand via `plansight_format()`. |
 | `representative_plan` | `text` | Raw `EXPLAIN` text of the slowest-seen execution. Empty for stats-only (`capture_plan=off`) captures. |
@@ -40,6 +40,7 @@ below derive from it.
 | `complexity` | `jsonb` | Core complexity analysis of the representative plan (see [JSONB columns](#jsonb-columns)). `NULL` for stats-only captures. |
 | `metadata` | `jsonb` | Query metadata (operation, table/column/function references, hints). `NULL` for stats-only. |
 | `plan_analysis` | `jsonb` | Combined analyzer findings (the data the TUI shows). `NULL` for stats-only. |
+| `latency_buckets` | `bigint[]` | Non-cumulative latency bucket counts (one per bound in `plansight.latency_bucket_bounds()` plus an overflow bucket). `NULL` for rows captured before 0.2.0. |
 
 Example (scalar columns):
 
@@ -101,7 +102,7 @@ restarts never double-count.
 ### `plansight.statements_summary`
 
 The primary human-facing view: every `statements` column **except**
-`sum_sq_time_ms`, plus derived **`mean_time_ms`** and population
+`sum_sq_time_ms` (and `latency_buckets`), plus derived **`mean_time_ms`** and population
 **`stddev_time_ms`** = `sqrt(max(0, E[X²] − E[X]²))`.
 
 | Added column | Type | Formula |
@@ -118,7 +119,7 @@ The primary human-facing view: every `statements` column **except**
  a1b2c3d4    | SELECT * FROM orders WHERE id=$1  |     2 |          31.0 |        15.50 |        10.5 |        20.5 |           5.00
  e5f6a7b8    | SELECT customer_id, count(*) ...  |  1500 |       30000.0 |        20.00 |        16.0 |        42.0 |           3.20
 ```
-(plus `query_id`, `representative_sql`, `representative_plan`, `first_seen`, `last_seen`, `complexity`, `metadata`, `plan_analysis`.)
+(plus `query_id`, `representative_sql`, `representative_plan`, `cv`, `slo_breaches`, `slo_breach_pct`, `first_seen`, `last_seen`, `complexity`, `metadata`, `plan_analysis`, `database`.)
 
 ### `plansight.top_by_total_time`
 
@@ -369,6 +370,7 @@ Every check it performs:
 | category | severity | fires when | what it tells you |
 |----------|----------|------------|-------------------|
 | `preload` | **error** | `capture_mode` ≠ `off` but `pg_plansight` is not in `shared_preload_libraries` | the background worker and executor hooks aren't running; add it and restart |
+| `preload` | **error** | `pg_plansight` is in `shared_preload_libraries` but the capture ring is not initialised (`preload.ring_unavailable`) | restart PostgreSQL so the shared-memory ring is allocated |
 | `preload` | info | `capture_mode=off` and not preloaded | only manual `plansight_ingest()` works |
 | `database` | **warning** (error in `hook` mode) | `plansight.database` ≠ `current_database()` | the worker writes elsewhere, so captures here aren't persisted |
 | `log` | **error** | `log` mode and `plansight.log_path` is empty | nothing is tailed |
@@ -378,8 +380,10 @@ Every check it performs:
 | `log` | warning | `auto_explain.log_analyze = off` | logged plans lack actual times |
 | `log` | warning | `auto_explain.log_format ≠ text` | plansight parses text plans |
 | `hook` | warning | `sample_rate = 0` | hook mode captures nothing |
+| `hook` | **error** | `hook` mode and `auto_explain` is preloaded *before* `pg_plansight` with `auto_explain.log_min_duration >= 0` (`hook.auto_explain_first`) | `auto_explain` claims `queryDesc->totaltime` first, silently disabling hook capture; list `pg_plansight` before `auto_explain` and restart, or set `auto_explain.log_min_duration = -1` |
+| `hook` | info | `hook` mode and `auto_explain` is also active after `pg_plansight` (`hook.auto_explain_also`) | both are instrumenting every matching execution; consider disabling one to halve the overhead |
 | `hook` | warning | `synchronous = on` | inline hot-path UPSERT (tests/debug only) |
-| `hook` | info | `sample_by=query_id` but no core queryId (PG13, or `compute_query_id=off`) | sampling falls back to `random` |
+| `hook` | info | `sample_by=query_id` but no core queryId (PG12/PG13, or `compute_query_id=off`) | sampling falls back to `random` |
 | `hook` | info | `capture_plan=off` and any of `track_io`/`track_settings`/`track_verbose` is on | those render toggles have no effect (no plan is rendered) |
 | `capture` | info | `capture_mode = off` | no automatic capture; only manual ingest |
 | `ring` | **warning** | lifetime `dropped_total > 0` | the capture ring has overflowed; lower `sample_rate`, raise `min_duration_ms`, or shorten `flush_interval` |
@@ -388,27 +392,27 @@ Every check it performs:
 **Example — a clean hook setup** (preloaded, `capture_mode=hook`, in the worker's database):
 
 ```
- severity | category |                 message
-----------+----------+------------------------------------------
- ok       | config   | no configuration inconsistencies detected.
+ severity |   code    | category |                 message
+----------+-----------+----------+------------------------------------------
+ ok       | config.ok | config   | no configuration inconsistencies detected.
 ```
 
 **Example — `log` mode with no `auto_explain` and an empty `log_path`:**
 
 ```
- severity | category |                          message
-----------+----------+-----------------------------------------------------------
- error    | log      | capture_mode=log but plansight.log_path is empty — …
- error    | log      | capture_mode=log needs auto_explain loaded (shared_preload…)
+ severity |           code           | category |                          message
+----------+--------------------------+----------+-----------------------------------------------------------
+ error    | log.path_empty           | log      | capture_mode=log but plansight.log_path is empty — …
+ error    | log.auto_explain_missing | log      | capture_mode=log needs auto_explain loaded (shared_preload…)
 ```
 
 **Example — `hook` mode with `synchronous=on` and `sample_rate=0`:**
 
 ```
- severity | category |                          message
-----------+----------+-----------------------------------------------------------
- warning  | hook     | sample_rate=0 — hook mode captures nothing.
- warning  | hook     | synchronous=on UPSERTs inline on the query hot path — …
+ severity |         code          | category |                          message
+----------+-----------------------+----------+-----------------------------------------------------------
+ warning  | hook.sample_rate_zero | hook     | sample_rate=0 — hook mode captures nothing.
+ warning  | hook.synchronous      | hook     | synchronous=on UPSERTs inline on the query hot path — …
 ```
 
 ### `plansight_capture_stats()` — config, ring counters & self-overhead

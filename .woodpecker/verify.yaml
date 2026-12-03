@@ -14,5 +14,5 @@ steps:
       - cargo test --workspace --all-features --locked
       - cargo install cargo-deny --locked
       - cargo deny --all-features check
-      - cargo deny --manifest-path crates/pg_extension/Cargo.toml check advisories sources
-      - cargo deny --manifest-path crates/pg_extension/pg12/Cargo.toml check advisories sources
+      - cargo deny --manifest-path crates/pg_extension/Cargo.toml check advisories licenses sources
+      - cargo deny --manifest-path crates/pg_extension/pg12/Cargo.toml check advisories licenses sources

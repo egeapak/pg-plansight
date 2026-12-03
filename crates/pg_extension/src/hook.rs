@@ -724,9 +724,13 @@ unsafe fn with_rendered_plan(
     .execute();
     pg_sys::MemoryContextSwitchTo(outer_context);
     pg_sys::CurrentResourceOwner = outer_owner;
-    // Reset the scratch context by looking it up again rather than capturing
-    // it above: on the failure path it may never have been created.
-    pg_sys::MemoryContextReset(render_context());
+    // Reset the scratch context only if it was already created: calling
+    // `render_context()` here would allocate outside `PgTryBuilder` and could
+    // let an OOM error escape if context creation failed on the error path.
+    let scratch = RENDER_CTX.with(Cell::get);
+    if !scratch.is_null() {
+        pg_sys::MemoryContextReset(scratch);
+    }
 }
 
 fn persist_capture(cap: Capture) {
@@ -772,11 +776,14 @@ unsafe fn render_plan(
     }
     (*es).format = pg_sys::ExplainFormat::EXPLAIN_FORMAT_TEXT;
 
-    // Pre-size the StringInfo to the last plan's length (+25%, ≥4 KiB) in one
-    // shot, so a large plan doesn't repalloc-double (and memcpy) mid-render.
+    // Pre-size the StringInfo to the last plan's length (+25%, 4 KiB..=4 MiB)
+    // in one shot, so a large plan doesn't repalloc-double (and memcpy)
+    // mid-render, while staying well below MaxAllocSize / i32::MAX so a single
+    // huge plan can never permanently break rendering for this backend.
+    const MAX_PRESIZE: usize = 4 * 1024 * 1024;
     let target = {
         let last = LAST_PLAN_LEN.with(Cell::get);
-        (last + last / 4).max(4096)
+        last.saturating_add(last / 4).clamp(4096, MAX_PRESIZE)
     };
     pg_sys::enlargeStringInfo((*es).str_, target as i32);
 

@@ -922,7 +922,7 @@ mod tests {
             r"\(cost=(?<min>[\d.]+)\.\.(?<max>[\d.]+)\s+rows=(?<rows>\d+)\s+width=(?<width>\d+)\)",
         )
         .unwrap();
-        let alphabet = [b'0', b'5', b'.'];
+        let alphabet = *b"05.";
         let mut run = Vec::new();
         let mut checked = 0usize;
         for len in 0..=8 {
@@ -1054,7 +1054,7 @@ mod sweep_tests {
         for run in 0..140 {
             for terminator in terminators {
                 for suffix in suffixes {
-                    for filler in [b' ', b'\t', b'\r'] {
+                    for filler in *b" \t\r" {
                         let mut line = vec![filler; run];
                         line.extend_from_slice(terminator);
                         line.extend_from_slice(suffix);

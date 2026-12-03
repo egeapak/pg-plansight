@@ -114,7 +114,8 @@ jobs:
   # in pg12/ (pgrx 0.13.1) with the same sources.
   build-and-test-pg12:
     name: Build & test (PG 12)
-    runs-on: ubuntu-latest
+    # pgrx 0.13.1's bindgen fails on Ubuntu 26.04's clang/system headers.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 

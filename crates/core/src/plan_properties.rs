@@ -114,7 +114,7 @@ impl PlanProperty {
         }
     }
 
-    /// Get the property value as a Cow<str> (avoids cloning for string variants)
+    /// Get the property value as a `Cow<str>` (avoids cloning for string variants)
     ///
     /// This method returns a borrowed reference for string variants and only
     /// allocates for numeric types that need to be formatted.
@@ -179,7 +179,7 @@ impl PlanProperty {
 
     /// Parse a string key-value pair into a typed property.
     ///
-    /// `key` is first normalised through [`canonical_key`] so that the names
+    /// `key` is first normalised through `canonical_key` so that the names
     /// PostgreSQL uses in its JSON output map onto the same properties the text
     /// parser produces.
     pub fn from_key_value(key: &str, value: &str) -> Self {

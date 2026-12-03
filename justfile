@@ -96,7 +96,7 @@ test-deb target=default_target:
     # Check if packages exist
     deb_dir="target/{{target}}/debian"
     if [ ! -d "$deb_dir" ]; then
-        echo "❌ No packages found for {{target}}. Run 'just build {{target}}' first."
+        echo "❌ No packages found for {{target}}. Run 'just build-deb {{target}}' first."
         exit 1
     fi
     
@@ -138,7 +138,7 @@ validate-deb target=default_target:
     
     deb_dir="target/{{target}}/debian"
     if [ ! -d "$deb_dir" ]; then
-        echo "❌ No packages found for {{target}}. Run 'just build {{target}}' first."
+        echo "❌ No packages found for {{target}}. Run 'just build-deb {{target}}' first."
         exit 1
     fi
     
@@ -383,7 +383,7 @@ install-deb target=default_target:
     
     deb_dir="target/{{target}}/debian"
     if [ ! -d "$deb_dir" ]; then
-        echo "❌ No packages found for {{target}}. Run 'just build {{target}}' first."
+        echo "❌ No packages found for {{target}}. Run 'just build-deb {{target}}' first."
         exit 1
     fi
     
@@ -565,7 +565,7 @@ ext-package-all:
     #!/usr/bin/env bash
     set -euo pipefail
     for pg in {{ext_majors}}; do just ext-package "$pg"; done
-    echo "🎯 all majors packaged in crates/pg_extension/target/{debian,generate-rpm}/"
+    echo "🎯 all majors packaged in crates/pg_extension/target/{debian,generate-rpm}/ (and crates/pg_extension/pg12/target/{debian,generate-rpm}/ for PG12)"
 
 # Release-grade build in an ubuntu:18.04 container, zig-linked for a glibc 2.17 floor, the way CI
 # builds the shipped packages. PostgreSQL is compiled from source inside the

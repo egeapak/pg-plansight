@@ -57,9 +57,9 @@ tokio-postgres-rustls = { version = "0.13", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 
-# State persistence. rusqlite 0.40's bundled libsqlite3-sys 0.38 uses the
-# `cfg_select` macro, which is part of why the workspace MSRV is 1.96.
-rusqlite = { version = "0.40", features = ["bundled", "chrono"] }
+# State persistence. rusqlite 0.41's bundled libsqlite3-sys 0.39 pulls in
+# SQLite 3.54+ (RUSTSEC-2026-0459).
+rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
 
 # Configuration and CLI
 serde = { workspace = true }

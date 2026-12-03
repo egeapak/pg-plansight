@@ -35,8 +35,13 @@ const BUCKETS_SQL: &str = "\
     ORDER BY b.database, b.fingerprint, b.le";
 
 const RECENT_SQL: &str = "\
-    SELECT database, fingerprint, calls_per_second, p95_le_seconds, p99_le_seconds \
-    FROM plansight.metrics_recent";
+    WITH top AS ( \
+        SELECT database, fingerprint FROM plansight.metrics \
+        ORDER BY total_seconds DESC LIMIT $1 \
+    ) \
+    SELECT r.database, r.fingerprint, r.calls_per_second, r.p95_le_seconds, r.p99_le_seconds \
+    FROM plansight.metrics_recent r \
+    JOIN top USING (database, fingerprint)";
 
 const CAPTURE_SQL: &str = "\
     SELECT captured_total, dropped_total, ring_pending FROM plansight.metrics_capture";
@@ -156,7 +161,7 @@ fn mark_down(state: &RwLock<Snapshot>) {
 
 async fn connect(dsn: &str) -> Result<Client> {
     let config = connection_config(dsn)?;
-    if socket_only(&config) {
+    if socket_only(&config) || config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
         // tokio-postgres builds the TLS connector for every host before it looks
         // at sslmode, and rustls rejects the empty server name of a socket.
         let (client, connection) = config
@@ -166,24 +171,17 @@ async fn connect(dsn: &str) -> Result<Client> {
         tokio::spawn(async move { report_connection_end(connection.await) });
         return Ok(client);
     }
-    match config.connect(tls_connector()?).await {
-        Ok((client, connection)) => {
-            tokio::spawn(async move { report_connection_end(connection.await) });
-            Ok(client)
-        }
-        // libpq's default `prefer` connects without TLS when it cannot be
-        // established, for example to a server with a self-signed certificate.
-        Err(e) if config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer => {
-            warn!("pg_plansight extension source: TLS failed ({e}); connecting without TLS");
-            let (client, connection) = config
-                .connect(tokio_postgres::NoTls)
-                .await
-                .context("cannot connect to PostgreSQL")?;
-            tokio::spawn(async move { report_connection_end(connection.await) });
-            Ok(client)
-        }
-        Err(e) => Err(anyhow::Error::new(e).context("cannot connect to PostgreSQL")),
-    }
+    // Under SslMode::Prefer, tokio-postgres itself falls back to plaintext when
+    // the server replies 'N' to SSLRequest. We deliberately do NOT retry with
+    // NoTls when TLS handshake/certificate verification or authentication fails,
+    // as that would downgrade MITM/cert failures or retransmit passwords in
+    // cleartext. Operators wanting unencrypted TCP can set sslmode=disable.
+    let (client, connection) = config
+        .connect(tls_connector()?)
+        .await
+        .context("cannot connect to PostgreSQL")?;
+    tokio::spawn(async move { report_connection_end(connection.await) });
+    Ok(client)
 }
 
 fn report_connection_end(result: Result<(), tokio_postgres::Error>) {
@@ -206,10 +204,24 @@ fn connection_config(dsn: &str) -> Result<tokio_postgres::Config> {
 }
 
 fn tls_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect> {
+    let native = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_native_certs::load_native_certs().certs {
+    for certificate in native.certs {
         // A malformed system certificate must not stop the connection.
         let _ = roots.add(certificate);
+    }
+    if roots.is_empty() && !native.errors.is_empty() {
+        let msgs: Vec<String> = native.errors.iter().map(|e| e.to_string()).collect();
+        anyhow::bail!(
+            "failed to load system root certificates for TLS: {}",
+            msgs.join("; ")
+        );
+    } else if !native.errors.is_empty() {
+        warn!(
+            count = native.errors.len(),
+            "Some system root certificates could not be loaded; continuing with {} loaded roots",
+            roots.len()
+        );
     }
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -225,7 +237,7 @@ async fn fetch(client: &Client, max_series: usize) -> Result<Snapshot> {
     let limit: i64 = if max_series == 0 {
         i64::MAX
     } else {
-        max_series as i64
+        i64::try_from(max_series).unwrap_or(i64::MAX)
     };
     // One snapshot, so buckets never run ahead of the counters they belong to.
     client
@@ -238,13 +250,15 @@ async fn fetch(client: &Client, max_series: usize) -> Result<Snapshot> {
 }
 
 async fn fetch_in_transaction(client: &Client, limit: i64) -> Result<Snapshot> {
-    let mut series: Vec<Series> = client
+    let series_rows = client
         .query(SERIES_SQL, &[&limit])
         .await
-        .context("reading plansight.metrics")?
+        .context("reading plansight.metrics")?;
+    let mut series: Vec<Series> = series_rows
         .iter()
         .map(series_from_row)
-        .collect();
+        .collect::<Result<Vec<_>>>()
+        .context("decoding plansight.metrics row")?;
 
     let mut buckets: HashMap<(String, String), Vec<(f64, i64)>> = HashMap::new();
     for row in client
@@ -252,10 +266,11 @@ async fn fetch_in_transaction(client: &Client, limit: i64) -> Result<Snapshot> {
         .await
         .context("reading plansight.metrics_latency_buckets")?
     {
-        buckets
-            .entry((row.get(0), row.get(1)))
-            .or_default()
-            .push((row.get(2), row.get(3)));
+        let db: String = row.try_get(0).context("decoding bucket database")?;
+        let fp: String = row.try_get(1).context("decoding bucket fingerprint")?;
+        let le: f64 = row.try_get(2).context("decoding bucket le")?;
+        let count: i64 = row.try_get(3).context("decoding bucket count")?;
+        buckets.entry((db, fp)).or_default().push((le, count));
     }
     for entry in &mut series {
         if let Some(found) = buckets.remove(&(entry.database.clone(), entry.hash.clone())) {
@@ -265,16 +280,27 @@ async fn fetch_in_transaction(client: &Client, limit: i64) -> Result<Snapshot> {
 
     let mut recent: HashMap<(String, String), Recent> = HashMap::new();
     for row in client
-        .query(RECENT_SQL, &[])
+        .query(RECENT_SQL, &[&limit])
         .await
         .context("reading plansight.metrics_recent")?
     {
+        let db: String = row.try_get(0).context("decoding recent database")?;
+        let fp: String = row.try_get(1).context("decoding recent fingerprint")?;
+        let calls_per_second: f64 = row.try_get(2).context("decoding calls_per_second")?;
+        let p95_le_seconds: f64 = row
+            .try_get::<_, Option<f64>>(3)
+            .context("decoding p95_le_seconds")?
+            .unwrap_or(0.0);
+        let p99_le_seconds: f64 = row
+            .try_get::<_, Option<f64>>(4)
+            .context("decoding p99_le_seconds")?
+            .unwrap_or(0.0);
         recent.insert(
-            (row.get(0), row.get(1)),
+            (db, fp),
             Recent {
-                calls_per_second: row.get(2),
-                p95_le_seconds: row.get(3),
-                p99_le_seconds: row.get(4),
+                calls_per_second,
+                p95_le_seconds,
+                p99_le_seconds,
             },
         );
     }
@@ -282,15 +308,18 @@ async fn fetch_in_transaction(client: &Client, limit: i64) -> Result<Snapshot> {
         entry.recent = recent.remove(&(entry.database.clone(), entry.hash.clone()));
     }
 
-    let capture = client
+    let capture = match client
         .query_opt(CAPTURE_SQL, &[])
         .await
         .context("reading plansight.metrics_capture")?
-        .map(|row| Capture {
-            captured_total: row.get(0),
-            dropped_total: row.get(1),
-            ring_pending: row.get(2),
-        });
+    {
+        Some(row) => Some(Capture {
+            captured_total: row.try_get(0).context("decoding captured_total")?,
+            dropped_total: row.try_get(1).context("decoding dropped_total")?,
+            ring_pending: row.try_get(2).context("decoding ring_pending")?,
+        }),
+        None => None,
+    };
 
     Ok(Snapshot {
         up: true,
@@ -300,15 +329,15 @@ async fn fetch_in_transaction(client: &Client, limit: i64) -> Result<Snapshot> {
     })
 }
 
-fn series_from_row(row: &Row) -> Series {
-    Series {
-        database: row.get(0),
-        hash: row.get(1),
-        calls: row.get(2),
-        total_seconds: row.get(3),
+fn series_from_row(row: &Row) -> Result<Series> {
+    Ok(Series {
+        database: row.try_get(0)?,
+        hash: row.try_get(1)?,
+        calls: row.try_get(2)?,
+        total_seconds: row.try_get(3)?,
         buckets: Vec::new(),
         recent: None,
-    }
+    })
 }
 
 fn now_seconds() -> f64 {
@@ -318,10 +347,28 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Connect once and report what `plansight_check()` finds, for `check-config`.
-/// A connection failure is an error; the extension's own findings are capped at
-/// a warning, since the exporter can still run against a misconfigured server.
+/// Timeout for the one-shot `check-config --check-db` probe.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connect once and report what `plansight_check()` finds, for `check-config --check-db`.
+/// A connection failure or timeout is an error; the extension's own findings are
+/// capped at a warning, since the exporter can still run against a misconfigured server.
 pub async fn check(config: &PostgresConfig) -> Vec<Finding> {
+    match tokio::time::timeout(CHECK_TIMEOUT, check_inner(config)).await {
+        Ok(findings) => findings,
+        Err(_) => vec![Finding::new(
+            Severity::Error,
+            "postgres.timeout",
+            "postgres",
+            format!(
+                "timed out after {}s connecting to PostgreSQL or running plansight_check()",
+                CHECK_TIMEOUT.as_secs()
+            ),
+        )],
+    }
+}
+
+async fn check_inner(config: &PostgresConfig) -> Vec<Finding> {
     let client = match connect(&config.dsn).await {
         Ok(client) => client,
         Err(e) => {
@@ -354,8 +401,10 @@ pub async fn check(config: &PostgresConfig) -> Vec<Finding> {
     };
     rows.iter()
         .filter_map(|row| {
-            let (severity, code, category, message): (String, String, String, String) =
-                (row.get(0), row.get(1), row.get(2), row.get(3));
+            let severity: String = row.try_get(0).ok()?;
+            let code: String = row.try_get(1).ok()?;
+            let category: String = row.try_get(2).ok()?;
+            let message: String = row.try_get(3).ok()?;
             let severity = match severity.as_str() {
                 "ok" => return None,
                 "info" => Severity::Info,

@@ -922,7 +922,7 @@ impl PostgreSQLLogParser {
 
     /// Analyze performance regression for one query group.
     ///
-    /// Takes the group's [`ExecutionRecord`]s rather than the plans they came
+    /// Takes the group's [`crate::models::ExecutionRecord`]s rather than the plans they came
     /// from: timestamp and duration are the only fields the regression engine
     /// reads, and requiring plans forced every execution's plan to be kept alive
     /// purely so this could be called later.

@@ -53,30 +53,31 @@ INFO Configuration reloaded successfully
 
 ## What Can Be Reloaded
 
-All configuration settings except `[postgres]` can be hot-reloaded:
-
-### Server Settings
-- `server.bind_address` - **Note**: Requires restart to rebind
-- `server.metrics_path` - Updates endpoint path
-
 ### Log Parsing
 - `log_parsing.log_paths` - Watch new files
 - `log_parsing.poll_interval` - Change collection frequency
-- `log_parsing.batch_size` - Tune batch processing
+- `log_parsing.max_read_bytes_per_cycle` - Tune per-cycle read budget
+- `log_parsing.log_line_prefix` - Rebuilds the log parser
 
 ### Metrics
-- `metrics.namespace` - **Note**: Changes metric names
-- `metrics.histogram_buckets` - **Note**: Affects existing metrics
 - `metrics.slow_query_thresholds` - Update threshold tracking
 - `metrics.retain_days` - Change retention policy
-
-Not hot-reloadable (a change is logged and needs a restart): `[postgres]`.
-- `log_parsing.log_line_prefix` - Rebuilds the log parser
 
 ### Filters
 - `filters.include_databases` / `filters.exclude_databases` - Filter by database (needs `%d` in `log_parsing.log_line_prefix`)
 - `filters.exclude_query_patterns` - Exclude query patterns
 - `filters.min_duration_ms` - Filter by duration
+
+### Requires Restart
+Changes to these settings are not applied on SIGHUP and require a full restart:
+- `server.bind_address` - Socket binding happens once at startup
+- `server.metrics_path` - HTTP routes are registered once at startup
+- `metrics.namespace` - Prometheus/OTel metric families are registered once at startup
+- `metrics.histogram_buckets` - Histogram buckets are fixed at startup
+- `metrics.max_query_cardinality` - Cardinality tracker is initialized once at startup
+- `metrics.opentelemetry` - OpenTelemetry exporter pipeline is initialized once at startup
+- `state.database_path` - State DB path is fixed at startup
+- `[postgres]` - Extension source connection/poller is initialized once at startup
 
 ## Validation
 
@@ -123,10 +124,7 @@ cp /etc/pg-plansight-exporter/config.toml /tmp/config.toml.new
 vim /tmp/config.toml.new
 
 # Test new config before reloading
-pg-plansight-exporter daemon --config /tmp/config.toml.new &
-PID=$!
-sleep 2
-kill $PID
+pg-plansight-exporter --config /tmp/config.toml.new check-config
 
 # If OK, replace and reload
 mv /tmp/config.toml.new /etc/pg-plansight-exporter/config.toml
@@ -171,13 +169,7 @@ systemctl reload pg-plansight-exporter
 
 ## Limitations
 
-Some settings require a full restart:
-
-### Requires Restart
-- `state.database_path` - State DB path is fixed at startup
-- `server.bind_address` - Socket binding happens once
-
-For these changes:
+For settings listed under [Requires Restart](#requires-restart) above, restart the service instead of reloading:
 
 ```bash
 systemctl restart pg-plansight-exporter
@@ -195,7 +187,7 @@ set -e
 
 CONFIG="/etc/pg-plansight-exporter/config.toml"
 
-# Validate config (would need --config-test flag)
+# Validate config before sending SIGHUP
 if pg-plansight-exporter --config "$CONFIG" check-config >/dev/null 2>&1; then
     echo "Config valid, reloading..."
     systemctl reload pg-plansight-exporter
@@ -204,20 +196,6 @@ else
     echo "Config validation failed, not reloading"
     exit 1
 fi
-```
-
-### Monitoring Integration
-
-```bash
-# Prometheus alert for failed reloads
-ALERT ConfigReloadFailed
-  IF increase(pg_plansight_config_reload_errors_total[5m]) > 0
-  FOR 5m
-  LABELS { severity = "warning" }
-  ANNOTATIONS {
-    summary = "pg-plansight-exporter config reload failed",
-    description = "Config reload failed in the last 5 minutes"
-  }
 ```
 
 ## Troubleshooting

@@ -138,7 +138,7 @@ impl TimezoneResolver {
 
 /// Split a log line into its leading timestamp (capture group 1) and the
 /// remaining message (group 2), equivalent to capturing with
-/// [`RegexPatterns::log_line_regex`] ([`LOG_LINE_PATTERN`]) but skipping the
+/// [`RegexPatterns::log_line_regex`] (`LOG_LINE_PATTERN`) but skipping the
 /// regex entirely for the overwhelmingly common continuation lines.
 ///
 /// The timestamp is variable-length — fractional seconds are optional (`%t`
@@ -388,7 +388,12 @@ pub fn parse_relative_date(date_str: &str) -> anyhow::Result<DateTime<Utc>> {
 }
 
 fn parse_absolute_timestamp(date_str: &str) -> anyhow::Result<DateTime<Utc>> {
-    // Try various timestamp formats
+    // Try RFC 3339 first (handles trailing Z and explicit offsets like +02:00)
+    if let Ok(dt) = DateTime::parse_from_rfc3339(date_str) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+
+    // Try various naive timestamp formats (interpreted as UTC)
     let formats = [
         "%Y-%m-%dT%H:%M:%S",
         "%Y-%m-%dT%H:%M:%S%.f",

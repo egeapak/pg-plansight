@@ -11,6 +11,7 @@ pub struct Scheduler {
     collector: LogCollector,
     poll_interval: Duration,
     config_rx: Option<watch::Receiver<Arc<Config>>>,
+    shutdown_rx: Option<watch::Receiver<bool>>,
 }
 
 impl Scheduler {
@@ -19,6 +20,7 @@ impl Scheduler {
             collector,
             poll_interval,
             config_rx: None,
+            shutdown_rx: None,
         }
     }
 
@@ -32,7 +34,15 @@ impl Scheduler {
             collector,
             poll_interval,
             config_rx: Some(config_rx),
+            shutdown_rx: None,
         }
+    }
+
+    /// Attach a shutdown channel; when the value becomes `true` (or the sender
+    /// is dropped), the scheduler stops cleanly after any in-flight cycle.
+    pub fn with_shutdown(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
     }
 
     pub async fn start(&mut self) -> Result<()> {
@@ -56,7 +66,27 @@ impl Scheduler {
         cleanup_interval.tick().await; // consume the immediate first tick
 
         loop {
+            if self.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                info!("Scheduler received shutdown signal");
+                return Ok(());
+            }
+
             tokio::select! {
+                _ = async {
+                    if let Some(ref mut rx) = self.shutdown_rx {
+                        while !*rx.borrow() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("Scheduler stopping cleanly");
+                    return Ok(());
+                }
+
                 // Check for config updates
                 changed = async {
                     if let Some(ref mut rx) = self.config_rx {
@@ -88,6 +118,8 @@ impl Scheduler {
                                     self.poll_interval = new_interval;
                                     interval = time::interval(self.poll_interval);
                                     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                                    let staleness = (new_interval.as_secs().saturating_mul(3)).max(60);
+                                    self.collector.update_health_staleness(staleness);
                                 }
                         }
                     }

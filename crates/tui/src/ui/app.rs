@@ -36,8 +36,9 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
+        let guard = Self;
         execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
-        Ok(Self)
+        Ok(guard)
     }
 
     fn restore() {
@@ -57,11 +58,14 @@ impl Drop for TerminalGuard {
 /// prints the message, so the report is readable instead of being smeared
 /// across a raw-mode alternate screen.
 fn install_panic_hook() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        TerminalGuard::restore();
-        default_hook(info);
-    }));
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            TerminalGuard::restore();
+            default_hook(info);
+        }));
+    });
 }
 
 pub struct App {

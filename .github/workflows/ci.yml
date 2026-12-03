@@ -18,6 +18,8 @@ jobs:
   check:
     name: Check, Lint & Test
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
 
@@ -88,6 +90,8 @@ jobs:
   cross-arch:
     name: Cross-arch (aarch64 NEON + scalar fallbacks)
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
 
@@ -99,19 +103,15 @@ jobs:
         with:
           cache-on-failure: true
 
-      # `rust-toolchain.toml` pins the channel to the MSRV, which outranks the
-      # rustup *default* the action sets — so a `targets:` input on the action
-      # would install them into `stable` while the build ran under the pinned
-      # toolchain and failed with "can't find crate for `core`". Adding the
-      # targets explicitly applies them to whichever toolchain is active, and
-      # keeps working when the MSRV moves.
+      # Adding the targets explicitly applies them to whichever toolchain is
+      # active (`RUSTUP_TOOLCHAIN: stable` here, overriding `rust-toolchain.toml`).
       - name: Add cross targets to the active toolchain
         run: rustup target add aarch64-unknown-linux-gnu i686-unknown-linux-gnu
 
       - name: Install cross toolchain and emulator
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
 
       # `simd_scan` dispatches through fearless_simd at its baseline level:
       # SSE2 on x86_64, NEON on aarch64, scalar everywhere else. An x86_64-only
@@ -121,7 +121,7 @@ jobs:
       - name: Test core on aarch64 under emulation (exercises NEON)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64-static
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
           QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
         # One invocation only: cross-building the dev-dependency tree
         # (testcontainers -> bollard -> rustls/ring) is the expensive part, and
@@ -144,6 +144,7 @@ jobs:
     name: Static musl build (x86_64)
     runs-on: ubuntu-latest
     env:
+      RUSTUP_TOOLCHAIN: stable
       # Keep in step with CROSS_REV in packages.yml (matches Cross.toml's images).
       CROSS_REV: 846d469b1f08d49429d4ca834ee5a60f5d055e19
     steps:
@@ -179,6 +180,8 @@ jobs:
   integration:
     name: Integration (real PostgreSQL via testcontainers)
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
 
@@ -198,6 +201,8 @@ jobs:
   supply-chain:
     name: Supply chain (advisories, licenses, sources)
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
 
@@ -219,7 +224,7 @@ jobs:
       # The extension is its own workspace with its own lockfile, so it is not
       # covered by the run above.
       - name: cargo-deny (pg_extension)
-        run: cargo deny --manifest-path crates/pg_extension/Cargo.toml check advisories sources
+        run: cargo deny --manifest-path crates/pg_extension/Cargo.toml check advisories licenses sources
 
       - name: cargo-deny (pg_extension, PG12)
-        run: cargo deny --manifest-path crates/pg_extension/pg12/Cargo.toml check advisories sources
+        run: cargo deny --manifest-path crates/pg_extension/pg12/Cargo.toml check advisories licenses sources

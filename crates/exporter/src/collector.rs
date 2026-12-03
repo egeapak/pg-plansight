@@ -203,6 +203,29 @@ impl LogCollector {
         self
     }
 
+    /// Update the readiness staleness window (called when `poll_interval` reloads).
+    pub fn update_health_staleness(&self, max_staleness_secs: u64) {
+        if let Some(ref health) = self.health {
+            health.set_max_staleness_secs(max_staleness_secs);
+        }
+    }
+
+    async fn get_file_state_async(&self, log_path: &Path) -> Result<Option<FileState>> {
+        let sm = self.state_manager.clone();
+        let path = log_path.to_path_buf();
+        tokio::task::spawn_blocking(move || sm.get_file_state(&path))
+            .await
+            .context("SQLite get_file_state task panicked")?
+    }
+
+    async fn update_file_state_async(&self, state: &FileState) -> Result<()> {
+        let sm = self.state_manager.clone();
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || sm.update_file_state(&state))
+            .await
+            .context("SQLite update_file_state task panicked")?
+    }
+
     pub async fn collect_metrics(&mut self) -> Result<()> {
         let start = std::time::Instant::now();
 
@@ -365,7 +388,11 @@ impl LogCollector {
         let current_size = metadata.len();
 
         // Check file size limit (0 = unlimited)
-        let max_size_bytes = self.config.log_parsing.max_file_size_mb * 1024 * 1024;
+        let max_size_bytes = self
+            .config
+            .log_parsing
+            .max_file_size_mb
+            .saturating_mul(1024 * 1024);
         if max_size_bytes > 0 && current_size > max_size_bytes {
             warn!(
                 file = %log_path.display(),
@@ -378,8 +405,8 @@ impl LogCollector {
 
         // Get previous state for this file
         let mut file_state = self
-            .state_manager
-            .get_file_state(log_path)?
+            .get_file_state_async(log_path)
+            .await?
             .unwrap_or_else(|| FileState {
                 file_path: log_path.to_path_buf(),
                 last_position: 0,
@@ -511,7 +538,9 @@ impl LogCollector {
                     file_state.file_size = current_size;
                     file_state.last_modified_time = current_mtime;
                     file_state.last_processed_at = Utc::now();
-                    self.state_manager.update_file_state(&file_state)?;
+                    file_state.dev = current_dev;
+                    file_state.ino = current_ino;
+                    self.update_file_state_async(&file_state).await?;
                     if let Some(runtime) = self.file_runtime.get_mut(log_path) {
                         runtime.parse_failures = 0;
                     }
@@ -563,7 +592,7 @@ impl LogCollector {
         file_state.dev = current_dev;
         file_state.ino = current_ino;
 
-        self.state_manager.update_file_state(&file_state)?;
+        self.update_file_state_async(&file_state).await?;
 
         Ok(plan_count)
     }
@@ -574,7 +603,7 @@ impl LogCollector {
         let current_size = metadata.len();
 
         // Get previous state for this file
-        let file_state = self.state_manager.get_file_state(log_path)?;
+        let file_state = self.get_file_state_async(log_path).await?;
 
         let start_position = match file_state {
             Some(state) => {
@@ -655,7 +684,7 @@ impl LogCollector {
             ino,
         };
 
-        self.state_manager.update_file_state(&new_state)?;
+        self.update_file_state_async(&new_state).await?;
 
         Ok(plan_count)
     }
@@ -750,15 +779,16 @@ impl LogCollector {
         let ((parser_back, grouper_back), result) = match joined {
             Ok(v) => v,
             Err(join_error) => {
-                // `mem::take` left `QueryGrouper::default()` in place, which is
-                // uncapped — so a panic here would silently disable
-                // `max_queries_per_file` for the rest of the process, right
-                // after the failure that may well have been memory-related.
-                // The parser's Default is configuration-identical, so only the
-                // grouper needs restoring (its fingerprint cache is lost, which
-                // costs a little re-normalization and nothing else).
+                // `mem::take` left `QueryGrouper::default()` and
+                // `PostgreSQLLogParser::default()` in place. Restore both the
+                // grouper's plan cap and the parser's configured
+                // `log_line_prefix` so database attribution and caps keep
+                // working after a parse panic.
                 self.grouper
                     .set_max_plans(self.config.log_parsing.max_queries_per_file);
+                if let Ok(prefix) = LogLinePrefix::parse(&self.config.log_parsing.log_line_prefix) {
+                    self.log_parser = PostgreSQLLogParser::new().with_log_line_prefix(prefix);
+                }
                 return Err(anyhow::Error::new(join_error).context("Log parsing task panicked"));
             }
         };
@@ -1158,6 +1188,17 @@ impl LogCollector {
             );
         }
 
+        let new_slow_thresholds = new_config
+            .metrics
+            .slow_query_thresholds
+            .iter()
+            .map(|label| {
+                crate::config::parse_threshold_to_ms(label)
+                    .map(|ms| (label.clone(), ms))
+                    .with_context(|| format!("invalid slow_query_thresholds entry {label:?}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         if self.config.metrics.slow_query_thresholds != new_config.metrics.slow_query_thresholds {
             info!(
                 "Slow query thresholds updated: {:?} -> {:?}",
@@ -1179,6 +1220,7 @@ impl LogCollector {
         // Apply new configuration
         self.config = new_config;
         self.filter_patterns = new_filter_patterns;
+        self.slow_thresholds = new_slow_thresholds;
         // The cap lives on the grouper, which outlives a reload. Setting it in
         // place rather than rebuilding keeps the fingerprint cache warm; not
         // setting it at all left the startup value enforced forever while the

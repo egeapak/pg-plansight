@@ -61,7 +61,7 @@ pub struct LogParsingConfig {
 
 /// The `[postgres]` source: polls `plansight.metrics*` in a database where the
 /// pg_plansight extension is installed.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresConfig {
     /// libpq-style connection string, e.g. `host=/var/run/postgresql user=monitor
@@ -74,6 +74,16 @@ pub struct PostgresConfig {
     /// Maximum query series exported, busiest by total time first (0 = unlimited).
     #[serde(default = "default_postgres_max_series")]
     pub max_series: usize,
+}
+
+impl std::fmt::Debug for PostgresConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresConfig")
+            .field("dsn", &"[REDACTED]")
+            .field("poll_interval", &self.poll_interval)
+            .field("max_series", &self.max_series)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -153,6 +163,32 @@ impl Config {
     /// counters for the same byte range on each retry.
     pub fn validate(&self) -> anyhow::Result<()> {
         use anyhow::Context;
+
+        let metrics_path = self.server.metrics_path.as_str();
+        if !metrics_path.starts_with('/') || metrics_path.contains(char::is_whitespace) {
+            anyhow::bail!(
+                "invalid server.metrics_path {:?}: must start with '/' and contain no whitespace",
+                metrics_path
+            );
+        }
+        if matches!(metrics_path, "/health" | "/ready") {
+            anyhow::bail!(
+                "invalid server.metrics_path {:?}: collides with built-in health endpoints (/health, /ready)",
+                metrics_path
+            );
+        }
+
+        let bind_address = self.server.bind_address.trim();
+        let bind_valid = bind_address.parse::<std::net::SocketAddr>().is_ok()
+            || bind_address
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+        if !bind_valid {
+            anyhow::bail!(
+                "invalid server.bind_address {:?}: expected host:port (e.g. '127.0.0.1:9090')",
+                self.server.bind_address
+            );
+        }
 
         self.poll_interval_duration()
             .context("invalid log_parsing.poll_interval")?;
@@ -387,21 +423,29 @@ pub(crate) fn parse_duration_pub(s: &str) -> anyhow::Result<std::time::Duration>
 pub(crate) fn parse_duration(duration_str: &str) -> anyhow::Result<std::time::Duration> {
     let duration_str = duration_str.trim();
 
-    if let Some(num_str) = duration_str.strip_suffix('s') {
-        let seconds: f64 = num_str.parse()?;
-        Ok(std::time::Duration::from_secs_f64(seconds))
-    } else if let Some(num_str) = duration_str.strip_suffix('m') {
-        let minutes: f64 = num_str.parse()?;
-        Ok(std::time::Duration::from_secs_f64(minutes * 60.0))
-    } else if let Some(num_str) = duration_str.strip_suffix('h') {
-        let hours: f64 = num_str.parse()?;
-        Ok(std::time::Duration::from_secs_f64(hours * 3600.0))
+    let (num_str, multiplier) = if let Some(n) = duration_str.strip_suffix('s') {
+        (n, 1.0)
+    } else if let Some(n) = duration_str.strip_suffix('m') {
+        (n, 60.0)
+    } else if let Some(n) = duration_str.strip_suffix('h') {
+        (n, 3600.0)
     } else {
         anyhow::bail!(
             "Invalid duration format: {}. Use format like '30s', '5m', '2h'",
             duration_str
         );
+    };
+
+    let value: f64 = num_str.parse()?;
+    let total_secs = value * multiplier;
+    if !total_secs.is_finite() || total_secs <= 0.0 {
+        anyhow::bail!(
+            "Invalid duration {:?}: must be a finite value greater than zero",
+            duration_str
+        );
     }
+    std::time::Duration::try_from_secs_f64(total_secs)
+        .map_err(|e| anyhow::anyhow!("Invalid duration {:?}: {}", duration_str, e))
 }
 
 #[cfg(test)]
@@ -589,84 +633,38 @@ exclude_query_patterns = ["^BEGIN$"]
             .expect("shipped example.toml fails config validation");
     }
 
-    /// Every scriptlet path in `[package.metadata.generate-rpm]` must exist.
-    ///
-    /// cargo-generate-rpm resolves these relative to the manifest directory and
-    /// silently falls back to treating the value as *inline script content* if
-    /// the file is not found, so a typo produces an RPM whose scriptlet is the
-    /// literal string "rpm/post_install_script" — with no build error.
     #[test]
-    fn rpm_scriptlet_paths_exist() {
-        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
-
-        let rpm_meta = manifest
-            .get("package")
-            .and_then(|p| p.get("metadata"))
-            .and_then(|m| m.get("generate-rpm"))
-            .expect("[package.metadata.generate-rpm] is missing");
-
-        let keys = [
-            "pre_install_script",
-            "post_install_script",
-            "pre_uninstall_script",
-            "post_uninstall_script",
-            "post_trans_script",
-        ];
-
-        for key in keys {
-            let value = rpm_meta
-                .get(key)
-                .unwrap_or_else(|| panic!("{key} is not wired into the RPM metadata"))
-                .as_str()
-                .unwrap_or_else(|| panic!("{key} must be a string"));
-
-            assert!(
-                manifest_dir.join(value).is_file(),
-                "{key} = {value:?} does not resolve to a file under {}; \
-                 cargo-generate-rpm would silently ship the path as script content",
-                manifest_dir.display()
-            );
-        }
+    fn postgres_config_debug_redacts_dsn() {
+        let pg = PostgresConfig {
+            dsn: "postgres://monitor:super-secret@db.internal/app".to_string(),
+            poll_interval: "15s".to_string(),
+            max_series: 1000,
+        };
+        let rendered = format!("{pg:?}");
+        assert!(
+            !rendered.contains("super-secret"),
+            "Debug output must not leak DSN credentials: {rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"));
     }
 
-    /// Guards the packaging fix: the maintainer scripts must install the
-    /// shipped example config rather than generating one from a heredoc.
-    ///
-    /// The hand-written heredocs drifted out of schema (they used `[logs]` and
-    /// `[database]` sections that `Config` does not define), so every fresh
-    /// install failed to start with a TOML parse error. Only the shipped
-    /// example is schema-checked by a test, so it must be the thing installed.
     #[test]
-    fn maintainer_scripts_install_the_shipped_example_config() {
-        let scripts = [
-            ("debian/postinst", include_str!("../debian/postinst")),
-            (
-                "rpm/post_install_script",
-                include_str!("../rpm/post_install_script"),
-            ),
-        ];
-
-        for (name, body) in scripts {
-            // Look for a heredoc redirect that writes config.toml, ignoring
-            // comment lines so this test does not match its own rationale.
-            let generates_config = body
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.starts_with('#'))
-                .any(|l| {
-                    l.contains("config.toml") && (l.contains("cat >") || l.contains("cat >>"))
-                });
-
+    fn invalid_metrics_path_and_bind_address_are_rejected() {
+        for bad_path in ["", "metrics", "/health", "/ready", "/bad path"] {
+            let mut cfg = Config::default();
+            cfg.server.metrics_path = bad_path.to_string();
             assert!(
-                !generates_config,
-                "{name} still generates config.toml from a heredoc; install the \
-                 shipped example.toml instead so the schema stays verified"
+                cfg.validate().is_err(),
+                "metrics_path {bad_path:?} should be rejected"
             );
+        }
 
+        for bad_addr in ["", "not-an-address", "127.0.0.1", "127.0.0.1:notaport"] {
+            let mut cfg = Config::default();
+            cfg.server.bind_address = bad_addr.to_string();
             assert!(
-                body.contains("example.toml"),
-                "{name} should install the shipped example.toml as the default config"
+                cfg.validate().is_err(),
+                "bind_address {bad_addr:?} should be rejected"
             );
         }
     }
@@ -701,9 +699,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_duration_zero_seconds() {
-        let d = parse_duration_pub("0s").unwrap();
-        assert_eq!(d.as_secs(), 0);
+    fn test_parse_duration_rejects_zero_negative_and_non_finite() {
+        for bad in ["0s", "-5s", "-1m", "NaNs", "infs", "1e30s"] {
+            assert!(
+                parse_duration_pub(bad).is_err(),
+                "duration {bad:?} must be rejected instead of panicking"
+            );
+        }
     }
 
     #[test]

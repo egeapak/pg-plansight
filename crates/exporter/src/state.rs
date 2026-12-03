@@ -91,8 +91,9 @@ impl StateManager {
     }
 
     pub fn initialize(&self) -> Result<()> {
-        // Create parent directory if it doesn't exist
-        if let Some(parent) = self.db_path.parent() {
+        // Create parent directory if it doesn't exist (bare filenames like
+        // "state.db" have parent `""`, which makes create_dir_all fail with ENOENT).
+        if let Some(parent) = self.db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("Failed to create state directory: {}", parent.display())
             })?;

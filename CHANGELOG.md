@@ -18,7 +18,7 @@ comparison link at the bottom of this file when you promote a section.
 
 ## [0.2.0] - 2026-10-18
 
-### Added (database label, metrics, install checks)
+### Added
 
 - **Database label.** The CLI (`--log-line-prefix`), the exporter
   (`log_parsing.log_line_prefix`) and the extension read the database from `%d` in
@@ -44,22 +44,6 @@ comparison link at the bottom of this file when you promote a section.
 - Run `ALTER EXTENSION pg_plansight UPDATE` right after restarting onto 0.2.0: until then
   the new module's writes fail against the 0.1.0 columns. The update rewrites both
   tables under an exclusive lock.
-
-### Changed
-
-- **The CLI and exporter are static musl binaries.** Packages for all four
-  architectures carry no libc dependency and run on any Linux, including old
-  glibc releases and Alpine. On musl the binaries use mimalloc, which parses
-  logs about 25% faster than the previous glibc build (musl's own allocator is
-  about 30% slower). The static exporter resolves hostnames through
-  `/etc/hosts` and `/etc/resolv.conf` only, ignoring `/etc/nsswitch.conf`.
-  The extension still needs glibc, because it runs inside PostgreSQL's process
-  and must use PostgreSQL's C library.
-- The grouping fingerprint is now an xxh3 hash of the normalized text instead of Rust's `DefaultHasher`, whose algorithm is not guaranteed stable across toolchains. `ALTER EXTENSION pg_plansight UPDATE` re-keys existing `plansight.statements` and `query_histogram` rows, merging rows that now share a fingerprint. `pg-plansight --export` files from earlier versions keep their old `query_hash` values.
-- The exporter's `normalized_query_hash` label is now that same fingerprint, matching the CLI export's `query_hash` and the extension's `plansight.statements.fingerprint`, so the three can be joined. The exporter's label values are unchanged from 0.1.0 (it already hashed the normalized text with xxh3); the CLI export and the extension now match them.
-
-### Added
-
 - `plansight_pgss_view()` now adds `plansight.statements_with_pgss` to the extension, so a plain `DROP EXTENSION pg_plansight` removes it.
 - `plansight_fingerprint(sql)` SQL function returning the grouping fingerprint of a statement.
 - **PostgreSQL 12 support for the extension.** pgrx 0.19 dropped PG12, so it
@@ -75,6 +59,69 @@ comparison link at the bottom of this file when you promote a section.
   tests on CentOS 7, Ubuntu 16.04 and Debian 9. Local equivalent:
   `just ext-package-bionic <pg>`.
 - **Woodpecker pipelines** (`.woodpecker/`) mirroring the release workflow.
+- **Export format version 3.** Exports now carry a `format_version` field, a
+  per-query `plan_format`, and `database` (when `%d` is present in
+  `log_line_prefix`). Import rejects a file whose `format_version` is newer
+  than the reader understands; format versions 1 and 2 (including 0.1.0 exports
+  written before `format_version` existed) still load unchanged.
+- **Streaming query grouping** (`QueryGrouper`). Each plan is folded into its
+  query group as it is parsed and then dropped, so peak memory is driven by the
+  number of distinct query shapes plus 24 bytes per execution instead of the
+  execution count times the size of a plan (~4.4 KB each). On a 34 MiB synthetic
+  log of 50,000 plans across 500 shapes, peak falls from 265 MiB to 7.6 MiB
+  (35x); at 20 shapes, 98x. It is also ~13-15% faster on such a log, from the
+  reduced allocator traffic (the gain holds with the benchmark's arm order
+  reversed). A log in which nothing groups — every query a distinct fingerprint
+  — is the case this cannot help: memory falls only 1.4x and the run is no
+  faster, so a warning is logged once 50,000 distinct fingerprints are retained.
+  `cargo run --release -p pg-plansight-core --example mem_pipeline` reproduces the measurement.
+  The threshold is overridable per grouper (`with_group_warn_threshold`) for
+  embedders under tighter limits than a CLI.
+- **`--since`/`--until` now bound memory, not just results.** The window is
+  applied while folding, so an out-of-window plan is never retained. Previously
+  every plan of every file was materialized and *then* filtered, which made the
+  documented advice to narrow the window useless against an out-of-memory abort.
+- **`GET /ready`** reports whether a collection cycle has succeeded within three
+  poll intervals (503 otherwise), and the HTTP listener now starts regardless of
+  which metrics backend is configured. Previously it only started when
+  `"prometheus"` was in `metrics.backends`, so an OpenTelemetry-only deployment
+  had no HTTP surface at all and nothing for a probe to hit. `/health` remains
+  an unconditional liveness check.
+- `log_parsing.max_read_bytes_per_cycle` (default 64 MiB) caps how much unread
+  content one poll cycle ingests from a file. The hold-back read allocated the
+  entire unread range in a single `Vec`, so a restart against a log that grew
+  while the daemon was down allocated the whole backlog at once — and an
+  allocation failure in Rust aborts the process, repeating on every restart.
+  The remainder is deferred to the next cycle, so nothing is skipped; 0 restores
+  the old unbounded behaviour.
+- `pg-plansight --redact` omits query text, formatted text, plan text, and
+  host/user metadata from a JSON export, keeping fingerprints and statistics.
+  Use it when an export leaves the host: query and plan text both embed literal
+  values.
+- `pg-plansight-exporter check-config` validates a config file and exits
+  non-zero with a diagnostic. Replaces the `--dry-run` / `--check-config` flags
+  the docs referenced but which never existed.
+- `pg-plansight-core` ships a README (also its crate-level docs, with a tested
+  example). The published crates carry the `LICENSE` and leave tests and
+  packaging inputs out of their crates.io source.
+- `plansight_check()` reports `auto_explain` preloaded *before* `pg_plansight`,
+  which silently disables hook capture entirely.
+- Documented extension rollback in `docs/INSTALLATION.md`, including the
+  ordering hazard: removing the package while the library is still in
+  `shared_preload_libraries` prevents PostgreSQL from starting.
+
+### Changed
+
+- **The CLI and exporter are static musl binaries.** Packages for all four
+  architectures carry no libc dependency and run on any Linux, including old
+  glibc releases and Alpine. On musl the binaries use mimalloc, which parses
+  logs about 25% faster than the previous glibc build (musl's own allocator is
+  about 30% slower). The static exporter resolves hostnames through
+  `/etc/hosts` and `/etc/resolv.conf` only, ignoring `/etc/nsswitch.conf`.
+  The extension still needs glibc, because it runs inside PostgreSQL's process
+  and must use PostgreSQL's C library.
+- The grouping fingerprint is now an xxh3 hash of the normalized text instead of Rust's `DefaultHasher`, whose algorithm is not guaranteed stable across toolchains. `ALTER EXTENSION pg_plansight UPDATE` re-keys existing `plansight.statements` and `query_histogram` rows, merging rows that now share a fingerprint. `pg-plansight --export` files from earlier versions keep their old `query_hash` values.
+- The exporter's `normalized_query_hash` label is now that same fingerprint, matching the CLI export's `query_hash` and the extension's `plansight.statements.fingerprint`, so the three can be joined. The exporter's label values are unchanged from 0.1.0 (it already hashed the normalized text with xxh3); the CLI export and the extension now match them.
 
 ### Breaking
 
@@ -118,58 +165,6 @@ comparison link at the bottom of this file when you promote a section.
   `&[ExecutionRecord]` rather than `&[&QueryPlan]`. `parse_*_with_progress` and
   `get_processed_queries` are unchanged for callers that genuinely want the
   individual plans.
-
-### Added
-
-- **Export format version 2.** Exports now carry a `format_version` field and a
-  per-query `plan_format`. Import rejects a file whose `format_version` is newer
-  than the reader understands; files written before the field existed are still
-  read as version 1, so 0.1.0 exports load unchanged.
-- **Streaming query grouping** (`QueryGrouper`). Each plan is folded into its
-  query group as it is parsed and then dropped, so peak memory is driven by the
-  number of distinct query shapes plus 24 bytes per execution instead of the
-  execution count times the size of a plan (~4.4 KB each). On a 34 MiB synthetic
-  log of 50,000 plans across 500 shapes, peak falls from 265 MiB to 7.6 MiB
-  (35x); at 20 shapes, 98x. It is also ~13-15% faster on such a log, from the
-  reduced allocator traffic (the gain holds with the benchmark's arm order
-  reversed). A log in which nothing groups — every query a distinct fingerprint
-  — is the case this cannot help: memory falls only 1.4x and the run is no
-  faster, so a warning is logged once 50,000 distinct fingerprints are retained.
-  `cargo run --release --example mem_pipeline` reproduces the measurement.
-  The threshold is overridable per grouper (`with_group_warn_threshold`) for
-  embedders under tighter limits than a CLI.
-- **`--since`/`--until` now bound memory, not just results.** The window is
-  applied while folding, so an out-of-window plan is never retained. Previously
-  every plan of every file was materialized and *then* filtered, which made the
-  documented advice to narrow the window useless against an out-of-memory abort.
-- **`GET /ready`** reports whether a collection cycle has succeeded within three
-  poll intervals (503 otherwise), and the HTTP listener now starts regardless of
-  which metrics backend is configured. Previously it only started when
-  `"prometheus"` was in `metrics.backends`, so an OpenTelemetry-only deployment
-  had no HTTP surface at all and nothing for a probe to hit. `/health` remains
-  an unconditional liveness check.
-- `log_parsing.max_read_bytes_per_cycle` (default 64 MiB) caps how much unread
-  content one poll cycle ingests from a file. The hold-back read allocated the
-  entire unread range in a single `Vec`, so a restart against a log that grew
-  while the daemon was down allocated the whole backlog at once — and an
-  allocation failure in Rust aborts the process, repeating on every restart.
-  The remainder is deferred to the next cycle, so nothing is skipped; 0 restores
-  the old unbounded behaviour.
-- `pg-plansight --redact` omits query text, formatted text, plan text, and
-  host/user metadata from a JSON export, keeping fingerprints and statistics.
-  Use it when an export leaves the host: query and plan text both embed literal
-  values.
-- `pg-plansight-exporter check-config` validates a config file and exits
-  non-zero with a diagnostic. Replaces the `--dry-run` / `--check-config` flags
-  the docs referenced but which never existed.
-- `pg-plansight-core` ships a README (also its crate-level docs, with a tested
-  example). The published crates carry the `LICENSE` and leave tests and
-  packaging inputs out of their crates.io source.
-- `plansight_check()` reports `auto_explain` preloaded *before* `pg_plansight`,
-  which silently disables hook capture entirely.
-- Documented extension rollback in `docs/INSTALLATION.md`, including the
-  ordering hazard: removing the package while the library is still in
-  `shared_preload_libraries` prevents PostgreSQL from starting.
 
 ### Performance
 
@@ -293,9 +288,11 @@ comparison link at the bottom of this file when you promote a section.
   tracks the crate version, so bumping it without an upgrade script strands
   every installed cluster on "no update path from version 0.1.0 to version
   0.2.0", recoverable only by `DROP EXTENSION` — which discards all captured
-  statistics. `sql/pg_plansight--0.1.0--0.2.0.sql` ships (empty: no SQL object
-  changed), and `version-check.yml` now fails a build whose version has no
-  script targeting it.
+  statistics. `sql/pg_plansight--0.1.0--0.2.0.sql` now ships (migrating the
+  schema to `(fingerprint, database)` with xxh3 fingerprints, adding
+  `plansight_fingerprint()`, updating `plansight_check()`, and adding
+  `latency_buckets` and the `plansight.metrics*` views), and `version-check.yml`
+  now fails a build whose version has no script targeting it.
 - **Upgrading left the exporter unable to start.** v0.1.0's post-install script
   wrote a `config.toml` using `[logs]`/`[database]` sections that are not in the
   schema, and both `dpkg` and `rpm` preserve an existing config across an
@@ -343,13 +340,13 @@ comparison link at the bottom of this file when you promote a section.
   proves both on real systemd. `postrm` also stopped announcing "Plansight
   Exporter removed" in the middle of a successful upgrade.
 - **The extension's container builds installed the wrong cargo-pgrx.**
-  `Dockerfile.package` (which backs `just ext-package-cross`, the documented way
-  to build arm64 extension packages locally) and `Dockerfile.bench` were pinned
-  to 0.18.1 while the crate requires `pgrx = "=0.19.1"`; cargo-pgrx refuses to
-  build a crate pinned to a different pgrx. Nothing in CI builds those files, so
-  `version-check.yml` now fails when any cargo-pgrx pin disagrees with the
-  crate — including the two documentation pages, which additionally used a
-  caret requirement that would break the moment 0.19.2 is published.
+  `Dockerfile.bionic` (which backs `just ext-package-bionic`, the documented way
+  to build extension packages locally) and `Dockerfile.bench` were previously
+  out of sync with the crate's `pgrx = "=0.19.1"` pin; cargo-pgrx refuses to
+  build a crate pinned to a different pgrx. `version-check.yml` now fails when
+  any cargo-pgrx pin disagrees with the crate — including the two documentation
+  pages, which additionally used a caret requirement that would break the moment
+  0.19.2 is published.
 - Package installation is tested on arm64 as well as x86_64, for the DEB, RPM
   and extension packages alike. Testing only x86_64 is how the dependency
   problems above shipped unnoticed. RPM automatic requirement discovery is now

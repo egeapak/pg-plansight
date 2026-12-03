@@ -3,7 +3,7 @@ Description=Plansight Prometheus Exporter
 Documentation=https://github.com/egeapak/pg-plansight
 Wants=network-online.target
 # `Wants=` alone does not order the unit; without `After=` the daemon can start
-# before the network is configured and fail its first OTLP/pushgateway resolve.
+# before the network is configured and fail its first OTLP or PostgreSQL resolve.
 After=network.target network-online.target
 
 # Crash-loop brake. These belong in [Unit]: systemd moved them out of [Service]
@@ -33,9 +33,10 @@ RestartSec=5
 TimeoutStopSec=30
 KillSignal=SIGTERM
 
-# Environment
+# Environment (do not set PG_EXPORTER_STATE_DB here; it overrides
+# state.database_path in config.toml, whose default is already
+# /var/lib/pg-plansight-exporter/state.db).
 Environment=RUST_LOG=info
-Environment=PG_EXPORTER_STATE_DB=/var/lib/pg-plansight-exporter/state.db
 
 # Resource ceilings. A catch-up read over a log that grew while the daemon was
 # down can allocate a large buffer; without a cap that becomes a host-level OOM
@@ -62,10 +63,9 @@ PrivateDevices=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-# AF_UNIX is required for hostname resolution via nss-resolve/nscd (a local
-# socket) and for journald logging; AF_NETLINK is used by glibc's resolver to
-# enumerate interfaces. Without them, resolving an OTLP or pushgateway endpoint
-# fails on hosts using systemd-resolved.
+# AF_UNIX is required for PostgreSQL local Unix-socket connections, journald
+# logging, and glibc NSS/systemd-resolved when built dynamically; AF_NETLINK is
+# retained for interface enumeration on glibc builds.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 
 # File system access

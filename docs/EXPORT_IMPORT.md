@@ -438,6 +438,10 @@ OPTIONS:
     --export <FILE>     Parse logs and export to JSON file without opening TUI
                         (non-interactive mode for automation)
 
+    --redact            Strip raw query text and plan text from the --export
+                        output (keeps statistics and fingerprints; use when
+                        sharing exports outside the host)
+
     --import <FILE>     Import analysis from JSON file instead of parsing logs
 
     --log-line-prefix <FORMAT>
@@ -501,7 +505,7 @@ Planned features for export/import:
 
 - [ ] Export to multiple formats (CSV, SQLite)
 - [ ] Incremental exports (delta updates)
-- [ ] Export filtering (by time range, duration threshold)
+- [ ] Export filtering (by duration threshold)
 - [ ] Compression support (automatic .gz handling)
 - [ ] Custom export locations via CLI flag
 - [ ] Export templates for specific use cases
