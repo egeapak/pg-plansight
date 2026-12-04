@@ -167,7 +167,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [12, 13, 14, 15, 16, 17, 18]
+        pg: [12, 13, 14, 15, 16, 17, 18, 19]
         arch: [x86_64, arm64]
         include:
           - arch: x86_64
@@ -213,7 +213,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [12, 13, 14, 15, 16, 17, 18]
+        pg: [12, 13, 14, 15, 16, 17, 18, 19]
         # Both published architectures are installed into a real cluster. The
         # arm64 extension packages were previously built and released without
         # anything ever loading them.

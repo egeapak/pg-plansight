@@ -80,7 +80,7 @@ steps:
       - /var/run/docker.sock:/var/run/docker.sock
     commands:
       - apk add --no-cache just bash binutils dpkg coreutils findutils
-      - printf '%s\n' 12 13 14 15 16 17 18 | xargs -P2 -I{} just ext-package-bionic {}
+      - printf '%s\n' 12 13 14 15 16 17 18 19 | xargs -P2 -I{} just ext-package-bionic {}
 
   # Native-architecture packages in the layout scripts/pkgtest/matrix.sh expects,
   # plus every package for the release upload.
@@ -136,7 +136,7 @@ steps:
     commands:
       - apk add --no-cache bash coreutils
       - |
-        for pg in 12 13 14 15 16 17 18; do
+        for pg in 12 13 14 15 16 17 18 19; do
           scripts/test-ext-deb-official.sh $pg root/deb/postgresql-$pg-plansight_*.deb
         done
 

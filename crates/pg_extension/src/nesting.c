@@ -44,6 +44,7 @@
 
 #include "postgres.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 
 static int plansight_nesting_level = 0;
 
@@ -150,3 +151,19 @@ plansight_nesting_level_reset(void)
 {
 	plansight_nesting_level = 0;
 }
+
+#if PG_VERSION_NUM >= 190000
+/*
+ * PostgreSQL 19 replaced QueryDesc->totaltime (double seconds) with
+ * QueryDesc->query_instr->total (instr_time platform ticks). Convert via the
+ * server's own INSTR_TIME_GET_MILLISEC macro so platform tick scaling (e.g.
+ * TSC on x86_64) is always exact.
+ */
+double
+plansight_query_instr_ms(const QueryDesc *queryDesc)
+{
+	if (queryDesc == NULL || queryDesc->query_instr == NULL)
+		return 0.0;
+	return INSTR_TIME_GET_MILLISEC(queryDesc->query_instr->total);
+}
+#endif
