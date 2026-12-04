@@ -521,7 +521,7 @@ all-packages target=default_target: check (build-all target) (validate-deb targe
 # ===========================================================================
 
 # Supported PostgreSQL majors.
-ext_majors := "12 13 14 15 16 17 18"
+ext_majors := "12 13 14 15 16 17 18 19"
 
 # PG12 builds from the sibling manifest (pgrx 0.13.1); every other major from
 # crates/pg_extension. Prints the crate directory for a major.

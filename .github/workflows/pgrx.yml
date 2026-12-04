@@ -38,15 +38,13 @@ jobs:
       fail-fast: false
       matrix:
         # Range supported by pgrx 0.19 (PG13 is the oldest; PG12 is the job below; the hook code is
-        # cfg-gated for InstrAlloc's PG13 two-arg form, EnableQueryId on PG16+).
-        # PG19 is omitted until PGDG ships an installable postgresql-19 package
-        # (not yet GA); re-add `19` to this list once it is released.
-        pg: [13, 14, 15, 16, 17, 18]
+        # cfg-gated for InstrAlloc's PG12/13 two-arg, PG14–18 three-arg, and PG19+ one-arg + query_instr forms).
+        pg: [13, 14, 15, 16, 17, 18, 19]
     steps:
       - uses: actions/checkout@v7
 
       - name: Add the PGDG apt repository
-        # Ensures every major (13-18) is installable, not just the one shipped
+        # Ensures every major (13-19) is installable, not just the one shipped
         # with the runner image.
         run: |
           sudo apt-get update
