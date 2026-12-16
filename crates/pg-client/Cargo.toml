@@ -1,0 +1,19 @@
+[package]
+name = "pg-plansight-pg-client"
+version = "0.2.0"
+edition = "2024"
+description = "Shared PostgreSQL client with rustls TLS for pg-plansight"
+license = "MIT"
+authors = ["Ege Apak <ege@apak.dev>"]
+homepage = "https://github.com/egeapak/pg-plansight"
+repository = "https://github.com/egeapak/pg-plansight"
+rust-version = "1.96"
+
+[dependencies]
+anyhow = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
+tracing = { workspace = true }

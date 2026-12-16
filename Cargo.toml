@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/tui", "crates/exporter", "crates/bench-harness"]
+members = ["crates/core", "crates/storage", "crates/pg-client", "crates/tui", "crates/exporter", "crates/bench-harness"]
 default-members = ["crates/tui"]
 # The pgrx extension is its own independent workspace: it requires the pgrx
 # toolchain and a pgNN feature to build, so it must not be pulled into plain
@@ -33,6 +33,19 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # log parsing about 30% slower than glibc.
 mimalloc = { version = "0.1", default-features = false }
 
+# Columnar archive & searchable index dependencies (never pulled into pg_extension)
+arrow-array = { version = "55", default-features = false }
+arrow-schema = { version = "55", default-features = false }
+parquet = { version = "55", default-features = false, features = ["arrow", "zstd"] }
+# rusqlite 0.41's bundled libsqlite3-sys 0.39 pulls in SQLite 3.54+ with FTS5.
+rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
+
+# PostgreSQL client with rustls (ring provider, no libssl — preserves static musl)
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+
 # TUI dependencies
 arboard = "3.7"
 clap = { version = "4.6", features = ["derive"] }
@@ -57,7 +70,6 @@ criterion = { package = "codspeed-criterion-compat", version = "5.0.3", features
 ] }
 tempfile = "3.27"
 testcontainers = "0.28"
-tokio-postgres = "0.7"
 
 
 # Line tables keep file:line in panic backtraces and test failures at a fraction

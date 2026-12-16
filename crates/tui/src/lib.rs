@@ -1,3 +1,4 @@
+pub mod pg_bridge;
 pub mod plan_renderer;
 pub mod renderable;
 pub mod ui;

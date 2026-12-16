@@ -2,6 +2,7 @@ use super::{
     AnalysisContext, AnalysisReport, Analyzer, CombinedAnalysisResult, ConfigurableAnalyzer,
 };
 use crate::ParsedPlan;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ impl Default for EngineConfig {
 }
 
 /// Result of running a single analyzer
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzerResult {
     /// Name of the analyzer
     pub analyzer_name: String,
@@ -310,7 +311,7 @@ pub struct AnalyzerStats {
 }
 
 /// Complete result from the analysis engine
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineResult {
     /// Combined analysis result from successful analyzers
     pub combined_result: CombinedAnalysisResult,

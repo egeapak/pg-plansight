@@ -51,16 +51,41 @@ fn syntect_segment_to_span(style: &syntect::highlighting::Style, text: &str) -> 
 
 use crate::ui::app::{App, AppState, StateChange};
 use crate::ui::state::query_detail_view::{AnalysisStatus, AnalysisTab, QueryDetailView};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use pg_plansight_core::{ProcessedQuery, UNKNOWN_DATABASE};
+use pg_plansight_storage::{
+    BundleWriteOptions, ExportFormat, InMemoryQueryStore, QueryFilter, QueryListItem, QueryPage,
+    QueryStore, SortColumn, SortSpec, StoreMetadata,
+};
+use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
     Count,
     Mean,
     Min,
     Max,
     StdDev,
+    P99,
+    TotalTime,
+    SloBreaches,
+    RegressionDelta,
+}
+
+impl SortOrder {
+    fn to_sort_column(self) -> SortColumn {
+        match self {
+            SortOrder::Count => SortColumn::Count,
+            SortOrder::Mean => SortColumn::Mean,
+            SortOrder::Min => SortColumn::Min,
+            SortOrder::Max => SortColumn::Max,
+            SortOrder::StdDev => SortColumn::StdDev,
+            SortOrder::P99 => SortColumn::P99,
+            SortOrder::TotalTime => SortColumn::TotalTime,
+            SortOrder::SloBreaches => SortColumn::SloBreaches,
+            SortOrder::RegressionDelta => SortColumn::RegressionDelta,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,12 +138,28 @@ fn borrow_text<'a>(text: &'a Text<'a>) -> Text<'a> {
     }
 }
 
+const DEFAULT_PAGE_SIZE: usize = 200;
+const MAX_DETAIL_CACHE_ENTRIES: usize = 32;
+
 pub struct ResultsState {
-    // Core data - owned by this state. Plans arrive already grouped: the
-    // parser folds each one into its group and drops it, so there is no raw
-    // `Vec<QueryPlan>` to hold on to here.
-    processed_queries: HashMap<String, ProcessedQuery>,
+    // Storage-backed query engine (InMemoryQueryStore, IndexedParquetStore, or DiffQueryStore)
+    store: Box<dyn QueryStore>,
+    store_meta: StoreMetadata,
+    /// Current viewport page of lightweight list items (never holds full plans/executions).
+    current_page: QueryPage,
+    window_offset: usize,
+    page_size: usize,
+    /// Keys of the current page (kept in sync with `current_page.items`).
     sorted_query_fingerprints: Vec<String>,
+    /// Bounded cache of lazily hydrated full [`ProcessedQuery`] details.
+    detail_cache: HashMap<String, Arc<ProcessedQuery>>,
+    /// Cached database column width (computed once from `store_meta`, not per frame).
+    cached_database_width: Option<u16>,
+
+    // Search & filter state
+    active_filter: QueryFilter,
+    search_input: String,
+    search_mode: bool,
 
     // List view state
     selected_query_index: usize,
@@ -199,21 +240,51 @@ impl ResultsState {
         Line::from(spans)
     }
 
-    /// Create a new ResultsState from imported processed queries
-    pub fn from_imported_data(
-        processed_queries: HashMap<String, ProcessedQuery>,
-        date_range_start: Option<DateTime<Utc>>,
-        date_range_end: Option<DateTime<Utc>>,
-    ) -> Self {
-        let sorted_query_fingerprints: Vec<String> = processed_queries.keys().cloned().collect();
+    /// Create a [`ResultsState`] backed by any [`QueryStore`] (Parquet+SQLite,
+    /// DiffQueryStore, or InMemoryQueryStore).
+    pub fn from_store(store: Box<dyn QueryStore>) -> Self {
+        let store_meta = store.metadata();
+        let cached_database_width = if store_meta.distinct_databases.is_empty() {
+            None
+        } else {
+            let widest = store_meta
+                .distinct_databases
+                .iter()
+                .map(|d| d.chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(UNKNOWN_DATABASE.len())
+                .max("Database".len())
+                .min(20);
+            Some(widest as u16)
+        };
+        let default_sort = if store_meta.is_diff_mode {
+            SortOrder::RegressionDelta
+        } else {
+            SortOrder::Count
+        };
+        let date_range_start = store_meta.date_range_start;
+        let date_range_end = store_meta.date_range_end;
 
         let mut instance = Self {
-            processed_queries,
-            sorted_query_fingerprints,
+            store,
+            store_meta,
+            current_page: QueryPage {
+                total_matches: 0,
+                items: Vec::new(),
+            },
+            window_offset: 0,
+            page_size: DEFAULT_PAGE_SIZE,
+            sorted_query_fingerprints: Vec::new(),
+            detail_cache: HashMap::new(),
+            cached_database_width,
+            active_filter: QueryFilter::default(),
+            search_input: String::new(),
+            search_mode: false,
             selected_query_index: 0,
             query_table_state: TableState::default(),
             sort_state: SortState {
-                order: SortOrder::Count,
+                order: default_sort,
                 ascending: false,
             },
             query_scroll: 0,
@@ -232,9 +303,18 @@ impl ResultsState {
             view_mode: ViewMode::List,
         };
 
-        // Sort the imported queries
-        instance.sort_processed_queries();
+        instance.refresh_page();
         instance
+    }
+
+    /// Create a new ResultsState from imported processed queries
+    pub fn from_imported_data(
+        processed_queries: HashMap<String, ProcessedQuery>,
+        date_range_start: Option<DateTime<Utc>>,
+        date_range_end: Option<DateTime<Utc>>,
+    ) -> Self {
+        let store = InMemoryQueryStore::new(processed_queries, date_range_start, date_range_end);
+        Self::from_store(Box::new(store))
     }
 
     pub fn new_with_processed_queries(
@@ -242,163 +322,174 @@ impl ResultsState {
         date_range_start: Option<DateTime<Utc>>,
         date_range_end: Option<DateTime<Utc>>,
     ) -> Self {
-        let sorted_query_fingerprints: Vec<String> = processed_queries.keys().cloned().collect();
-
-        let mut instance = Self {
-            processed_queries,
-            sorted_query_fingerprints,
-            selected_query_index: 0,
-            query_table_state: TableState::default(),
-            sort_state: SortState {
-                order: SortOrder::Count,
-                ascending: false,
-            },
-            query_scroll: 0,
-            plan_scroll: 0,
-            plan_horizontal_scroll: 0,
-            focused_pane: FocusedPane::QueryList,
-            last_selected_query: None,
-            notification: None,
-            plan_render_cache: None,
-            clipboard: None,
-            syntax_set: SyntaxSet::load_defaults_newlines(),
-            theme_set: ThemeSet::load_defaults(),
-            highlighted_sql_cache: HashMap::new(),
-            date_range_start,
-            date_range_end,
-            view_mode: ViewMode::List,
-        };
-
-        // Sort the already processed queries
-        instance.sort_processed_queries();
-        instance
+        let store = InMemoryQueryStore::new(processed_queries, date_range_start, date_range_end);
+        Self::from_store(Box::new(store))
     }
 
     fn sort_processed_queries(&mut self) {
-        let processed_queries = &self.processed_queries;
-        // Sort based on current sort state
-        match self.sort_state.order {
-            SortOrder::Count => {
-                self.sorted_query_fingerprints
-                    .sort_by(|fingerprint_a, fingerprint_b| {
-                        let query_a = &processed_queries[fingerprint_a];
-                        let query_b = &processed_queries[fingerprint_b];
-                        let primary = if self.sort_state.ascending {
-                            query_a.statistics.count.cmp(&query_b.statistics.count)
-                        } else {
-                            query_b.statistics.count.cmp(&query_a.statistics.count)
-                        };
-                        primary.then_with(|| {
-                            query_a.normalized_query().cmp(query_b.normalized_query())
-                        })
-                    });
+        self.window_offset = 0;
+        self.refresh_page();
+    }
+
+    fn refresh_page(&mut self) {
+        let spec = SortSpec {
+            column: self.sort_state.order.to_sort_column(),
+            ascending: self.sort_state.ascending,
+        };
+        match self
+            .store
+            .query_page(&self.active_filter, &spec, self.window_offset, self.page_size)
+        {
+            Ok(page) => {
+                self.sorted_query_fingerprints =
+                    page.items.iter().map(|i| i.group_key.clone()).collect();
+                self.current_page = page;
+                if self.current_page.total_matches == 0 {
+                    self.selected_query_index = 0;
+                    self.window_offset = 0;
+                } else if self.selected_query_index >= self.current_page.total_matches {
+                    self.selected_query_index = self.current_page.total_matches - 1;
+                }
             }
-            SortOrder::Mean => {
-                self.sorted_query_fingerprints
-                    .sort_by(|fingerprint_a, fingerprint_b| {
-                        let query_a = &processed_queries[fingerprint_a];
-                        let query_b = &processed_queries[fingerprint_b];
-                        let primary = if self.sort_state.ascending {
-                            query_a
-                                .statistics
-                                .mean_duration_ms
-                                .total_cmp(&query_b.statistics.mean_duration_ms)
-                        } else {
-                            query_b
-                                .statistics
-                                .mean_duration_ms
-                                .total_cmp(&query_a.statistics.mean_duration_ms)
-                        };
-                        primary.then_with(|| {
-                            query_a.normalized_query().cmp(query_b.normalized_query())
-                        })
-                    });
-            }
-            SortOrder::Min => {
-                self.sorted_query_fingerprints
-                    .sort_by(|fingerprint_a, fingerprint_b| {
-                        let query_a = &processed_queries[fingerprint_a];
-                        let query_b = &processed_queries[fingerprint_b];
-                        let primary = if self.sort_state.ascending {
-                            query_a
-                                .statistics
-                                .min_duration_ms
-                                .total_cmp(&query_b.statistics.min_duration_ms)
-                        } else {
-                            query_b
-                                .statistics
-                                .min_duration_ms
-                                .total_cmp(&query_a.statistics.min_duration_ms)
-                        };
-                        primary.then_with(|| {
-                            query_a.normalized_query().cmp(query_b.normalized_query())
-                        })
-                    });
-            }
-            SortOrder::Max => {
-                self.sorted_query_fingerprints
-                    .sort_by(|fingerprint_a, fingerprint_b| {
-                        let query_a = &processed_queries[fingerprint_a];
-                        let query_b = &processed_queries[fingerprint_b];
-                        let primary = if self.sort_state.ascending {
-                            query_a
-                                .statistics
-                                .max_duration_ms
-                                .total_cmp(&query_b.statistics.max_duration_ms)
-                        } else {
-                            query_b
-                                .statistics
-                                .max_duration_ms
-                                .total_cmp(&query_a.statistics.max_duration_ms)
-                        };
-                        primary.then_with(|| {
-                            query_a.normalized_query().cmp(query_b.normalized_query())
-                        })
-                    });
-            }
-            SortOrder::StdDev => {
-                self.sorted_query_fingerprints
-                    .sort_by(|fingerprint_a, fingerprint_b| {
-                        let query_a = &processed_queries[fingerprint_a];
-                        let query_b = &processed_queries[fingerprint_b];
-                        let primary = if self.sort_state.ascending {
-                            query_a
-                                .statistics
-                                .std_dev_ms
-                                .total_cmp(&query_b.statistics.std_dev_ms)
-                        } else {
-                            query_b
-                                .statistics
-                                .std_dev_ms
-                                .total_cmp(&query_a.statistics.std_dev_ms)
-                        };
-                        primary.then_with(|| {
-                            query_a.normalized_query().cmp(query_b.normalized_query())
-                        })
-                    });
+            Err(e) => {
+                self.notify_error(format!("Query failed: {e}"));
             }
         }
     }
 
-    fn render_results_screen(&mut self, f: &mut Frame, area: Rect) {
-        // Create vertical layout: header + main content + status
-        let main_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(0),
-                Constraint::Length(3),
-            ])
-            .split(area);
+    fn ensure_selection_in_window(&mut self) {
+        let total = self.current_page.total_matches;
+        if total == 0 {
+            self.selected_query_index = 0;
+            return;
+        }
+        if self.selected_query_index >= total {
+            self.selected_query_index = total - 1;
+        }
+        if self.selected_query_index < self.window_offset
+            || self.selected_query_index >= self.window_offset + self.current_page.items.len()
+        {
+            self.window_offset = (self.selected_query_index / self.page_size) * self.page_size;
+            self.refresh_page();
+        }
+    }
 
-        // Date range header
+    fn selected_item(&self) -> Option<&QueryListItem> {
+        let local = self.selected_query_index.checked_sub(self.window_offset)?;
+        self.current_page.items.get(local)
+    }
+
+    fn selected_group_key(&self) -> Option<String> {
+        self.selected_item().map(|i| i.group_key.clone())
+    }
+
+    /// Lazily hydrate full [`ProcessedQuery`] details from the backing store
+    /// with a bounded cache so list browsing keeps RAM tiny.
+    fn hydrate_query(&mut self, group_key: &str) -> Option<Arc<ProcessedQuery>> {
+        if let Some(cached) = self.detail_cache.get(group_key) {
+            return Some(Arc::clone(cached));
+        }
+        match self
+            .store
+            .hydrate_detail(group_key, self.active_filter.time_window)
+        {
+            Ok(pq) => {
+                if self.detail_cache.len() >= MAX_DETAIL_CACHE_ENTRIES {
+                    self.detail_cache.clear();
+                }
+                self.detail_cache
+                    .insert(group_key.to_string(), Arc::clone(&pq));
+                Some(pq)
+            }
+            Err(e) => {
+                self.notify_error(format!("Failed to load query detail: {e}"));
+                None
+            }
+        }
+    }
+
+    fn apply_search_input(&mut self) {
+        let prev_window = self.active_filter.time_window;
+        let mut parsed = QueryFilter::parse_search_bar(&self.search_input);
+        parsed.time_window = prev_window;
+        self.active_filter = parsed;
+        self.selected_query_index = 0;
+        self.window_offset = 0;
+        self.query_scroll = 0;
+        self.plan_scroll = 0;
+        self.plan_horizontal_scroll = 0;
+        self.refresh_page();
+    }
+
+    fn shift_time_window(&mut self, forward: bool) {
+        let (Some(min_ts), Some(max_ts)) = (self.date_range_start, self.date_range_end) else {
+            return;
+        };
+        let step = ChronoDuration::hours(1);
+        let new_window = match self.active_filter.time_window {
+            None => {
+                let end = (min_ts + step).min(max_ts);
+                Some((min_ts, end))
+            }
+            Some((start, end)) => {
+                let width = (end - start).max(step);
+                if forward {
+                    let ne = (end + step).min(max_ts);
+                    let ns = (ne - width).max(min_ts);
+                    Some((ns, ne))
+                } else {
+                    let ns = (start - step).max(min_ts);
+                    let ne = (ns + width).min(max_ts);
+                    Some((ns, ne))
+                }
+            }
+        };
+        self.active_filter.time_window = new_window;
+        self.detail_cache.clear();
+        self.selected_query_index = 0;
+        self.window_offset = 0;
+        self.refresh_page();
+    }
+
+    fn render_results_screen(&mut self, f: &mut Frame, area: Rect) {
+        // Create vertical layout: header + optional search bar + main content + status
+        let show_search = self.search_mode || !self.search_input.is_empty();
+        let main_chunks = if show_search {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Length(3),
+                    Constraint::Min(0),
+                    Constraint::Length(3),
+                ])
+                .split(area)
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(0),
+                    Constraint::Length(3),
+                ])
+                .split(area)
+        };
+
+        // Date range + filter summary header
         self.render_date_range_header(f, main_chunks[0]);
+
+        let (content_area, status_area) = if show_search {
+            self.render_search_bar(f, main_chunks[1]);
+            (main_chunks[2], main_chunks[3])
+        } else {
+            (main_chunks[1], main_chunks[2])
+        };
 
         // Create horizontal split pane layout for main content
         let content_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-            .split(main_chunks[1]);
+            .split(content_area);
 
         // Left pane: Table with count and mean time columns
         self.render_queries_table(f, content_chunks[0]);
@@ -409,30 +500,32 @@ impl ResultsState {
         // Status bar at the bottom with improved hotkey styling
         let status_line = Self::create_hotkey_line(vec![
             (
-                "Navigate",
+                "Nav",
                 Color::Yellow,
                 vec![("Up/Down", ""), ("Tab", "focus"), ("Enter", "detail")],
+            ),
+            (
+                "Filter",
+                Color::LightBlue,
+                vec![("/", "search"), ("[/]", "hour"), ("r", "eset")],
             ),
             (
                 "Sort",
                 Color::Cyan,
                 vec![
-                    ("c", "ount"),
+                    ("c", "nt"),
                     ("m", "ean"),
                     ("n", "min"),
                     ("x", "max"),
-                    ("s", "tddev"),
+                    ("s", "td"),
+                    ("p", "99"),
+                    ("t", "ot"),
                 ],
             ),
             (
-                "Scroll",
-                Color::Magenta,
-                vec![("PgUp/PgDn", ""), ("Left/Right", "")],
-            ),
-            (
-                "Copy",
+                "Act",
                 Color::Green,
-                vec![("Ctrl+S", "ql"), ("Ctrl+E", "xec")],
+                vec![("Ctrl+S", "ql"), ("Ctrl+E", "plan"), ("Ctrl+X", "export")],
             ),
             ("Quit", Color::Red, vec![("q", "")]),
         ]);
@@ -449,11 +542,42 @@ impl ResultsState {
             Paragraph::new(vec![status_line])
                 .block(Block::default().borders(Borders::ALL).title("Controls"))
         };
-        f.render_widget(status, main_chunks[2]);
+        f.render_widget(status, status_area);
+    }
+
+    fn render_search_bar(&self, f: &mut Frame, area: Rect) {
+        let title = if self.search_mode {
+            "Search (FTS + tokens: db: table: idx: node: sev: mean> p99> calls> slo:true | Enter=apply Esc=clear)"
+        } else {
+            "Active Filter (/ to edit, r to reset)"
+        };
+        let border_style = if self.search_mode {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let display = if self.search_mode {
+            format!("/ {}_", self.search_input)
+        } else {
+            format!("/ {}", self.search_input)
+        };
+        let widget = Paragraph::new(Line::from(Span::styled(
+            display,
+            Style::default().fg(Color::White),
+        )))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(border_style),
+        );
+        f.render_widget(widget, area);
     }
 
     fn render_date_range_header(&self, f: &mut Frame, area: Rect) {
-        let header_text = match (self.date_range_start, self.date_range_end) {
+        let mut header_text = match (self.date_range_start, self.date_range_end) {
             (Some(start), Some(end)) => {
                 if start.date_naive() == end.date_naive() {
                     format!("Log Date: {}", start.format("%Y-%m-%d"))
@@ -468,6 +592,25 @@ impl ResultsState {
             _ => "No date range available".to_string(),
         };
 
+        if let Some((w_start, w_end)) = self.active_filter.time_window {
+            header_text.push_str(&format!(
+                "  |  Window: {} - {}",
+                w_start.format("%H:%M"),
+                w_end.format("%H:%M UTC")
+            ));
+        }
+
+        if !self.active_filter.is_empty() {
+            header_text.push_str(&format!(
+                "  |  Showing {} / {} queries",
+                self.current_page.total_matches, self.store_meta.total_queries
+            ));
+        }
+
+        if self.store_meta.is_diff_mode {
+            header_text.push_str("  |  DIFF MODE");
+        }
+
         let header_paragraph = Paragraph::new(Line::from(Span::styled(
             header_text,
             Style::default()
@@ -481,51 +624,52 @@ impl ResultsState {
     }
 
     fn render_queries_table(&mut self, f: &mut Frame, area: Rect) {
-        // Drive the table's internal offset from the selection so ratatui
-        // keeps the selected row inside the viewport (scrolling).
-        self.query_table_state
-            .select(if self.sorted_query_fingerprints.is_empty() {
-                None
-            } else {
-                Some(
-                    self.selected_query_index
-                        .min(self.sorted_query_fingerprints.len() - 1),
-                )
-            });
+        self.ensure_selection_in_window();
+        let local_selected = self
+            .selected_query_index
+            .checked_sub(self.window_offset)
+            .filter(|&i| i < self.current_page.items.len());
+        self.query_table_state.select(local_selected);
+
         let database_width = self.database_column_width();
-        // Create table rows using cached processed queries
+        let is_diff = self.store_meta.is_diff_mode;
+
+        // Materialize Row structs ONLY for the current page (bounded memory & frame time).
         let rows: Vec<Row> = self
-            .sorted_query_fingerprints
+            .current_page
+            .items
             .iter()
             .enumerate()
-            .map(|(index, fingerprint)| {
-                let processed_query = &self.processed_queries[fingerprint];
-                let stats = &processed_query.statistics;
-
-                let query_preview = processed_query
-                    .representative_plan
-                    .normalized_query
-                    .as_str();
-
-                let style = if index == self.selected_query_index {
+            .map(|(local_idx, item)| {
+                let style = if Some(local_idx) == local_selected {
                     Style::default().bg(Color::Blue).fg(Color::White)
                 } else {
                     Style::default()
                 };
 
                 let mut cells = vec![
-                    Cell::from(stats.count.to_string()),
-                    Cell::from(format!("{:.2}", stats.mean_duration_ms)),
-                    Cell::from(format!("{:.2}", stats.min_duration_ms)),
-                    Cell::from(format!("{:.2}", stats.max_duration_ms)),
-                    Cell::from(format!("{:.2}", stats.std_dev_ms)),
+                    Cell::from(item.count.to_string()),
+                    Cell::from(format!("{:.2}", item.mean_ms)),
+                    Cell::from(format!("{:.2}", item.min_ms)),
+                    Cell::from(format!("{:.2}", item.max_ms)),
+                    Cell::from(format!("{:.2}", item.std_dev_ms)),
                 ];
+                if is_diff {
+                    let delta_str = match item.diff_delta_mean_pct {
+                        Some(pct) => {
+                            let mark = if item.plan_changed { "!" } else { "" };
+                            format!("{pct:+.1}%{mark}")
+                        }
+                        None => "NEW".to_string(),
+                    };
+                    cells.push(Cell::from(delta_str));
+                }
                 if database_width.is_some() {
                     cells.push(Cell::from(
-                        processed_query.database().unwrap_or(UNKNOWN_DATABASE),
+                        item.database.as_deref().unwrap_or(UNKNOWN_DATABASE),
                     ));
                 }
-                cells.push(Cell::from(query_preview));
+                cells.push(Cell::from(item.normalized_preview.as_str()));
                 Row::new(cells).style(style)
             })
             .collect();
@@ -550,6 +694,13 @@ impl ResultsState {
                 .style(self.get_header_style(&SortOrder::StdDev)),
         ];
         let bold = Style::default().add_modifier(Modifier::BOLD);
+        if is_diff {
+            widths.push(Constraint::Length(10));
+            header_cells.push(
+                Cell::from(self.get_header_text("Δ Mean", &SortOrder::RegressionDelta))
+                    .style(self.get_header_style(&SortOrder::RegressionDelta)),
+            );
+        }
         if let Some(width) = database_width {
             widths.push(Constraint::Length(width));
             header_cells.push(Cell::from("Database").style(bold));
@@ -590,14 +741,10 @@ impl ResultsState {
             self.last_selected_query = Some(self.selected_query_index);
         }
 
-        if let Some(selected_fingerprint) = self
-            .sorted_query_fingerprints
-            .get(self.selected_query_index)
+        if let Some(selected_fingerprint) = self.selected_group_key()
+            && let Some(selected_processed_query) = self.hydrate_query(&selected_fingerprint)
         {
-            // Borrow only what the panes need — cloning the whole
-            // ProcessedQuery copied every execution record on every frame.
             use crate::plan_renderer::PlanRenderer;
-            let selected_processed_query = &self.processed_queries[selected_fingerprint];
             let formatted_query = selected_processed_query
                 .representative_plan
                 .formatted_query
@@ -614,7 +761,7 @@ impl ResultsState {
             if self
                 .plan_render_cache
                 .as_ref()
-                .is_none_or(|(cached_for, _)| cached_for != selected_fingerprint)
+                .is_none_or(|(cached_for, _)| cached_for != &selected_fingerprint)
             {
                 let renderer = PlanRenderer::new();
                 let rendered = renderer
@@ -744,19 +891,11 @@ impl ResultsState {
     /// database (the log_line_prefix has no `%d`), so the column would only
     /// ever say "unknown".
     fn database_column_width(&self) -> Option<u16> {
-        const MAX_WIDTH: usize = 20;
-        let widest = self
-            .processed_queries
-            .values()
-            .filter_map(|query| query.database())
-            .map(|name| name.chars().count())
-            .max()?;
-        let widest = widest.max(UNKNOWN_DATABASE.len()).max("Database".len());
-        Some(widest.min(MAX_WIDTH) as u16)
+        self.cached_database_width
     }
 
     fn get_unique_query_count(&self) -> usize {
-        self.sorted_query_fingerprints.len()
+        self.current_page.total_matches
     }
 
     fn highlight_sql(&mut self, sql: &str) -> Text<'static> {
@@ -883,69 +1022,35 @@ impl ResultsState {
         }
     }
 
-    fn get_current_sql(&self) -> Option<&str> {
-        if let Some(selected_fingerprint) = self
-            .sorted_query_fingerprints
-            .get(self.selected_query_index)
-        {
-            Some(
-                &self.processed_queries[selected_fingerprint]
-                    .representative_plan
-                    .formatted_query,
-            )
-        } else {
-            None
-        }
+    fn get_current_sql(&mut self) -> Option<String> {
+        let key = self.selected_group_key()?;
+        self.hydrate_query(&key)
+            .map(|q| q.representative_plan.formatted_query.clone())
     }
 
-    fn get_current_execution_plan(&self) -> Option<&str> {
-        if let Some(selected_fingerprint) = self
-            .sorted_query_fingerprints
-            .get(self.selected_query_index)
-        {
-            Some(
-                self.processed_queries[selected_fingerprint]
-                    .representative_plan
-                    .raw_plan(),
-            )
-        } else {
-            None
-        }
+    fn get_current_execution_plan(&mut self) -> Option<String> {
+        let key = self.selected_group_key()?;
+        self.hydrate_query(&key)
+            .map(|q| q.representative_plan.raw_plan().to_string())
     }
 
-    fn export_to_json(&self) -> Result<String, String> {
+    fn export_analysis(&self) -> Result<String, String> {
         use chrono::Local;
-        use pg_plansight_core::AnalysisExport;
 
-        // Generate filename with timestamp
+        // Default interactive export format: compressed Parquet bundle with FTS5 index.
         let timestamp = Local::now().format("%Y%m%d_%H%M%S");
-        let filename = format!("pg_analysis_{}.json", timestamp);
+        let filename = format!("pg_analysis_{}.plansight", timestamp);
+        let path = std::path::Path::new(&filename);
 
-        // Convert hashbrown::HashMap to std::HashMap for serialization
-        let std_map: std::collections::HashMap<_, _> =
-            self.processed_queries.clone().into_iter().collect();
-
-        // Create export
-        let export = AnalysisExport::from_processed_queries(
-            std_map,
-            vec![], // We don't have source files info in ResultsState
-        );
-
-        // Export to file
-        export
-            .to_file(&filename)
+        self.store
+            .export_all(path, ExportFormat::Parquet, &BundleWriteOptions::default())
             .map_err(|e| format!("Failed to export: {}", e))?;
 
         Ok(filename)
     }
 
     fn switch_to_detail_view(&mut self) {
-        if let Some(selected_fingerprint) = self
-            .sorted_query_fingerprints
-            .get(self.selected_query_index)
-            .cloned()
-        {
-            // Create detail view (no lazy analysis needed - all done in post-processing)
+        if let Some(selected_fingerprint) = self.selected_group_key() {
             let mut detail_view = QueryDetailView::new();
             detail_view.start_analysis_delay();
 
@@ -960,26 +1065,68 @@ impl ResultsState {
         self.view_mode = ViewMode::List;
     }
 
+    fn toggle_sort(&mut self, order: SortOrder) {
+        if self.sort_state.order == order {
+            self.sort_state.ascending = !self.sort_state.ascending;
+        } else {
+            self.sort_state.order = order;
+            self.sort_state.ascending = false;
+        }
+        self.sort_processed_queries();
+        self.selected_query_index = 0;
+        self.query_scroll = 0;
+        self.plan_scroll = 0;
+        self.plan_horizontal_scroll = 0;
+    }
+
     fn process_list_key(&mut self, key_event: KeyEvent) -> StateChange {
-        // Handle Ctrl+S, Ctrl+E, and Ctrl+X for clipboard operations
+        // When typing in the `/` search bar, capture plain text keys directly.
+        if self.search_mode {
+            match key_event.code {
+                KeyCode::Enter => {
+                    self.search_mode = false;
+                    self.apply_search_input();
+                }
+                KeyCode::Esc => {
+                    self.search_mode = false;
+                    self.search_input.clear();
+                    self.apply_search_input();
+                }
+                KeyCode::Backspace => {
+                    self.search_input.pop();
+                    self.apply_search_input();
+                }
+                KeyCode::Char(c)
+                    if !key_event
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.search_input.push(c);
+                    self.apply_search_input();
+                }
+                _ => {}
+            }
+            return StateChange::Keep;
+        }
+
+        // Handle Ctrl+S, Ctrl+E, and Ctrl+X for clipboard / export operations
         if key_event.modifiers.contains(KeyModifiers::CONTROL) {
             match key_event.code {
                 KeyCode::Char('s') => {
-                    if let Some(sql) = self.get_current_sql().map(str::to_string) {
+                    if let Some(sql) = self.get_current_sql() {
                         self.copy_with_feedback(sql, "SQL");
                     }
                     return StateChange::Keep;
                 }
                 KeyCode::Char('e') => {
-                    if let Some(plan) = self.get_current_execution_plan().map(str::to_string) {
+                    if let Some(plan) = self.get_current_execution_plan() {
                         self.copy_with_feedback(plan, "Execution plan");
                     }
                     return StateChange::Keep;
                 }
                 KeyCode::Char('x') => {
-                    // Export analysis to JSON
-                    match self.export_to_json() {
-                        Ok(filename) => self.notify(format!("Exported to: {filename}")),
+                    match self.export_analysis() {
+                        Ok(filename) => self.notify(format!("Exported Parquet bundle: {filename}")),
                         Err(e) => self.notify_error(e),
                     }
                     return StateChange::Keep;
@@ -990,6 +1137,28 @@ impl ResultsState {
 
         match key_event.code {
             KeyCode::Char('q') => StateChange::Exit,
+            KeyCode::Char('/') => {
+                self.search_mode = true;
+                StateChange::Keep
+            }
+            KeyCode::Char('r') => {
+                self.search_input.clear();
+                self.active_filter = QueryFilter::default();
+                self.detail_cache.clear();
+                self.selected_query_index = 0;
+                self.window_offset = 0;
+                self.refresh_page();
+                self.notify("Filters reset");
+                StateChange::Keep
+            }
+            KeyCode::Char('[') => {
+                self.shift_time_window(false);
+                StateChange::Keep
+            }
+            KeyCode::Char(']') => {
+                self.shift_time_window(true);
+                StateChange::Keep
+            }
             KeyCode::Enter => {
                 // Switch to detail view
                 self.switch_to_detail_view();
@@ -1004,73 +1173,39 @@ impl ResultsState {
                 StateChange::Keep
             }
             KeyCode::Char('c') => {
-                if self.sort_state.order == SortOrder::Count {
-                    self.sort_state.ascending = !self.sort_state.ascending;
-                } else {
-                    self.sort_state.order = SortOrder::Count;
-                    self.sort_state.ascending = false;
-                }
-                self.sort_processed_queries();
-                self.selected_query_index = 0;
-                self.query_scroll = 0;
-                self.plan_scroll = 0;
-                self.plan_horizontal_scroll = 0;
+                self.toggle_sort(SortOrder::Count);
+                StateChange::Keep
+            }
+            KeyCode::Char('p') => {
+                self.toggle_sort(SortOrder::P99);
+                StateChange::Keep
+            }
+            KeyCode::Char('t') => {
+                self.toggle_sort(SortOrder::TotalTime);
+                StateChange::Keep
+            }
+            KeyCode::Char('b') => {
+                self.toggle_sort(SortOrder::SloBreaches);
+                StateChange::Keep
+            }
+            KeyCode::Char('d') if self.store_meta.is_diff_mode => {
+                self.toggle_sort(SortOrder::RegressionDelta);
                 StateChange::Keep
             }
             KeyCode::Char('m') => {
-                if self.sort_state.order == SortOrder::Mean {
-                    self.sort_state.ascending = !self.sort_state.ascending;
-                } else {
-                    self.sort_state.order = SortOrder::Mean;
-                    self.sort_state.ascending = false;
-                }
-                self.sort_processed_queries();
-                self.selected_query_index = 0;
-                self.query_scroll = 0;
-                self.plan_scroll = 0;
-                self.plan_horizontal_scroll = 0;
+                self.toggle_sort(SortOrder::Mean);
                 StateChange::Keep
             }
             KeyCode::Char('n') => {
-                if self.sort_state.order == SortOrder::Min {
-                    self.sort_state.ascending = !self.sort_state.ascending;
-                } else {
-                    self.sort_state.order = SortOrder::Min;
-                    self.sort_state.ascending = false;
-                }
-                self.sort_processed_queries();
-                self.selected_query_index = 0;
-                self.query_scroll = 0;
-                self.plan_scroll = 0;
-                self.plan_horizontal_scroll = 0;
+                self.toggle_sort(SortOrder::Min);
                 StateChange::Keep
             }
             KeyCode::Char('x') => {
-                if self.sort_state.order == SortOrder::Max {
-                    self.sort_state.ascending = !self.sort_state.ascending;
-                } else {
-                    self.sort_state.order = SortOrder::Max;
-                    self.sort_state.ascending = false;
-                }
-                self.sort_processed_queries();
-                self.selected_query_index = 0;
-                self.query_scroll = 0;
-                self.plan_scroll = 0;
-                self.plan_horizontal_scroll = 0;
+                self.toggle_sort(SortOrder::Max);
                 StateChange::Keep
             }
             KeyCode::Char('s') => {
-                if self.sort_state.order == SortOrder::StdDev {
-                    self.sort_state.ascending = !self.sort_state.ascending;
-                } else {
-                    self.sort_state.order = SortOrder::StdDev;
-                    self.sort_state.ascending = false;
-                }
-                self.sort_processed_queries();
-                self.selected_query_index = 0;
-                self.query_scroll = 0;
-                self.plan_scroll = 0;
-                self.plan_horizontal_scroll = 0;
+                self.toggle_sort(SortOrder::StdDev);
                 StateChange::Keep
             }
             KeyCode::Up => {
@@ -1078,7 +1213,7 @@ impl ResultsState {
                     FocusedPane::QueryList => {
                         if self.selected_query_index > 0 {
                             self.selected_query_index -= 1;
-                            // Reset scroll when changing selection
+                            self.ensure_selection_in_window();
                             self.query_scroll = 0;
                             self.plan_scroll = 0;
                             self.plan_horizontal_scroll = 0;
@@ -1103,7 +1238,7 @@ impl ResultsState {
                         let max_index = self.get_unique_query_count().saturating_sub(1);
                         if self.selected_query_index < max_index {
                             self.selected_query_index += 1;
-                            // Reset scroll when changing selection
+                            self.ensure_selection_in_window();
                             self.query_scroll = 0;
                             self.plan_scroll = 0;
                             self.plan_horizontal_scroll = 0;
@@ -1120,25 +1255,39 @@ impl ResultsState {
             }
             KeyCode::PageUp => {
                 match self.focused_pane {
+                    FocusedPane::QueryList => {
+                        self.selected_query_index = self.selected_query_index.saturating_sub(20);
+                        self.ensure_selection_in_window();
+                        self.query_scroll = 0;
+                        self.plan_scroll = 0;
+                        self.plan_horizontal_scroll = 0;
+                    }
                     FocusedPane::QueryDetails => {
                         self.query_scroll = self.query_scroll.saturating_sub(5);
                     }
                     FocusedPane::ExecutionPlan => {
                         self.plan_scroll = self.plan_scroll.saturating_sub(5);
                     }
-                    _ => {}
                 }
                 StateChange::Keep
             }
             KeyCode::PageDown => {
                 match self.focused_pane {
+                    FocusedPane::QueryList => {
+                        let max_index = self.get_unique_query_count().saturating_sub(1);
+                        self.selected_query_index =
+                            (self.selected_query_index + 20).min(max_index);
+                        self.ensure_selection_in_window();
+                        self.query_scroll = 0;
+                        self.plan_scroll = 0;
+                        self.plan_horizontal_scroll = 0;
+                    }
                     FocusedPane::QueryDetails => {
                         self.query_scroll += 5;
                     }
                     FocusedPane::ExecutionPlan => {
                         self.plan_scroll += 5;
                     }
-                    _ => {}
                 }
                 StateChange::Keep
             }
@@ -2235,22 +2384,25 @@ impl ResultsState {
 impl AppState for ResultsState {
     fn ui(&mut self, f: &mut Frame, _app: &App) {
         let area = f.area();
-        let is_detail_view = matches!(self.view_mode, ViewMode::Detail { .. });
+        let detail_fp = match &self.view_mode {
+            ViewMode::Detail {
+                query_fingerprint, ..
+            } => Some(query_fingerprint.clone()),
+            ViewMode::List => None,
+        };
 
-        if is_detail_view {
+        if let Some(fp) = detail_fp {
+            let hydrated = self.hydrate_query(&fp);
             let notification = self
                 .active_notification()
                 .map(|(message, is_error)| (message.to_string(), is_error));
-            if let ViewMode::Detail {
-                query_fingerprint,
-                detail_view,
-            } = &mut self.view_mode
-                && let Some(query) = self.processed_queries.get(query_fingerprint)
+            if let Some(query) = hydrated
+                && let ViewMode::Detail { detail_view, .. } = &mut self.view_mode
             {
                 Self::render_detail_view_static(
                     f,
                     area,
-                    query,
+                    &query,
                     detail_view,
                     &mut self.highlighted_sql_cache,
                     &self.syntax_set,
@@ -2266,29 +2418,26 @@ impl AppState for ResultsState {
     }
 
     async fn process_key(&mut self, key_event: KeyEvent, _app: &mut App) -> StateChange {
-        let is_detail_view = matches!(self.view_mode, ViewMode::Detail { .. });
+        let detail_fp = match &self.view_mode {
+            ViewMode::Detail {
+                query_fingerprint, ..
+            } => Some(query_fingerprint.clone()),
+            ViewMode::List => None,
+        };
 
-        if is_detail_view {
+        if let Some(fp) = detail_fp {
             // Handle Ctrl+S and Ctrl+E for clipboard operations
             if key_event.modifiers.contains(KeyModifiers::CONTROL) {
                 match key_event.code {
                     KeyCode::Char('s') => {
-                        if let ViewMode::Detail {
-                            query_fingerprint, ..
-                        } = &self.view_mode
-                            && let Some(query) = self.processed_queries.get(query_fingerprint)
-                        {
+                        if let Some(query) = self.hydrate_query(&fp) {
                             let sql = query.representative_plan.formatted_query.clone();
                             self.copy_with_feedback(sql, "SQL");
                         }
                         return StateChange::Keep;
                     }
                     KeyCode::Char('e') => {
-                        if let ViewMode::Detail {
-                            query_fingerprint, ..
-                        } = &self.view_mode
-                            && let Some(query) = self.processed_queries.get(query_fingerprint)
-                        {
+                        if let Some(query) = self.hydrate_query(&fp) {
                             let plan = query.representative_plan.raw_plan().to_string();
                             self.copy_with_feedback(plan, "Execution plan");
                         }
@@ -2884,25 +3033,25 @@ mod tests {
 
     #[test]
     fn test_get_current_sql_empty_state_returns_none() {
-        let state = ResultsState::from_imported_data(HashMap::new(), None, None);
+        let mut state = ResultsState::from_imported_data(HashMap::new(), None, None);
         assert!(state.get_current_sql().is_none());
     }
 
     #[test]
     fn test_get_current_execution_plan_empty_state_returns_none() {
-        let state = ResultsState::from_imported_data(HashMap::new(), None, None);
+        let mut state = ResultsState::from_imported_data(HashMap::new(), None, None);
         assert!(state.get_current_execution_plan().is_none());
     }
 
     #[test]
     fn test_get_current_sql_returns_value_when_queries_present() {
-        let state = build_three_query_state();
+        let mut state = build_three_query_state();
         assert!(state.get_current_sql().is_some());
     }
 
     #[test]
     fn test_get_current_execution_plan_returns_value_when_queries_present() {
-        let state = build_three_query_state();
+        let mut state = build_three_query_state();
         assert!(state.get_current_execution_plan().is_some());
     }
 
