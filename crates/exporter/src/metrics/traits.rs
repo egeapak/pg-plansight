@@ -56,6 +56,10 @@ pub trait MetricsBackend: Send + Sync {
     fn set_query_first_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64);
     fn set_query_last_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64);
 
+    // Online multivariate drift detection gauges
+    fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64);
+    fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64);
+
     // Lifecycle methods
     fn shutdown(&self) -> Result<()>;
 }

@@ -198,6 +198,40 @@ mod tests {
 
     #[cfg(feature = "prometheus")]
     #[test]
+    fn test_prometheus_backend_drift_gauges() {
+        let backend = PrometheusBackend::new("test", vec![1.0], 0).unwrap();
+
+        let mut labels = HashMap::new();
+        labels.insert("normalized_query_hash", "hash001".to_string());
+        labels.insert("database", "prod".to_string());
+
+        backend.set_query_drift_score(&labels, 0.72);
+        backend.set_query_drift_feature_id(&labels, 8.0);
+
+        let metrics = backend.registry.gather();
+        for (name, expected) in [
+            ("test_query_drift_score", 0.72),
+            ("test_query_drift_feature_id", 8.0),
+        ] {
+            let family = metrics
+                .iter()
+                .find(|m| m.name() == name)
+                .unwrap_or_else(|| panic!("missing metric {name}"));
+            assert_eq!(
+                family.get_field_type(),
+                prometheus::proto::MetricType::GAUGE,
+                "metric {name} should be a GAUGE"
+            );
+            let value = family.get_metric()[0].get_gauge().value();
+            assert!(
+                (value - expected).abs() < 1e-9,
+                "unexpected value for {name}: {value}"
+            );
+        }
+    }
+
+    #[cfg(feature = "prometheus")]
+    #[test]
     fn test_derived_metrics_zero_guards() {
         use crate::metrics::derived::{coefficient_of_variation, time_share_pct};
 

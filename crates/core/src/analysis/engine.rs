@@ -17,6 +17,10 @@ pub struct EngineConfig {
     pub parallel_execution: bool,
     /// Custom analyzer-specific configurations
     pub analyzer_configs: HashMap<String, serde_json::Value>,
+    /// Impact ranking strategy applied to findings across analyzer reports
+    pub ranker_mode: super::ranker::RankerMode,
+    /// Optional GBDT ranker model used when `ranker_mode` is `RankerMode::Auto`
+    pub gbdt_model: Option<std::sync::Arc<super::ranker::ObliviousGbdtModel>>,
 }
 
 impl Default for EngineConfig {
@@ -26,6 +30,8 @@ impl Default for EngineConfig {
             continue_on_error: true,
             parallel_execution: false,
             analyzer_configs: HashMap::new(),
+            ranker_mode: super::ranker::RankerMode::Auto,
+            gbdt_model: None,
         }
     }
 }
@@ -149,11 +155,20 @@ impl AnalysisEngine {
         }
 
         let total_duration = start_time.elapsed();
-        let successful_reports: Vec<AnalysisReport> = analyzer_results
+        let mut successful_reports: Vec<AnalysisReport> = analyzer_results
             .iter()
             .filter_map(|r| r.report.as_ref())
             .cloned()
             .collect();
+
+        super::ranker::score_and_rank_reports_with_model(
+            plan,
+            context,
+            &mut successful_reports,
+            self.config.ranker_mode,
+            self.config.gbdt_model.as_deref(),
+        );
+        Self::sync_ranked_reports(&mut analyzer_results, &successful_reports);
 
         let combined_result = CombinedAnalysisResult::new(successful_reports);
 
@@ -175,7 +190,19 @@ impl AnalysisEngine {
         self.analyzers
             .iter()
             .find(|a| a.name() == analyzer_name)
-            .map(|analyzer| self.run_single_analyzer(analyzer.as_ref(), plan, context))
+            .map(|analyzer| {
+                let mut result = self.run_single_analyzer(analyzer.as_ref(), plan, context);
+                if let Some(report) = result.report.as_mut() {
+                    super::ranker::score_and_rank_reports_with_model(
+                        plan,
+                        context,
+                        std::slice::from_mut(report),
+                        self.config.ranker_mode,
+                        self.config.gbdt_model.as_deref(),
+                    );
+                }
+                result
+            })
     }
 
     /// Run only analyzers that match the given predicate
@@ -205,11 +232,20 @@ impl AnalysisEngine {
         }
 
         let total_duration = start_time.elapsed();
-        let successful_reports: Vec<AnalysisReport> = analyzer_results
+        let mut successful_reports: Vec<AnalysisReport> = analyzer_results
             .iter()
             .filter_map(|r| r.report.as_ref())
             .cloned()
             .collect();
+
+        super::ranker::score_and_rank_reports_with_model(
+            plan,
+            context,
+            &mut successful_reports,
+            self.config.ranker_mode,
+            self.config.gbdt_model.as_deref(),
+        );
+        Self::sync_ranked_reports(&mut analyzer_results, &successful_reports);
 
         let combined_result = CombinedAnalysisResult::new(successful_reports);
 
@@ -218,6 +254,20 @@ impl AnalysisEngine {
             analyzer_results,
             total_duration,
             context: context.clone(),
+        }
+    }
+
+    fn sync_ranked_reports(
+        analyzer_results: &mut [AnalyzerResult],
+        ranked_reports: &[AnalysisReport],
+    ) {
+        let mut iter = ranked_reports.iter();
+        for res in analyzer_results.iter_mut() {
+            if let Some(report) = &mut res.report
+                && let Some(ranked) = iter.next()
+            {
+                *report = ranked.clone();
+            }
         }
     }
 

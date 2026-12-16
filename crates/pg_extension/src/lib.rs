@@ -137,6 +137,9 @@ pub(crate) static GUC_CAPTURE_PLAN: GucSetting<bool> = GucSetting::<bool>::new(t
 /// rarely-run query shape is not starved by a very frequent one. Falls back to
 /// `random` when the queryId is unavailable (PG12/PG13, or compute_query_id off).
 pub(crate) static GUC_SAMPLE_BY: StringGuc = string_guc(Some(c"random"));
+/// Enable online multivariate drift detection (`plansight.query_drift`) during
+/// background-worker and manual-ingest persistence. On by default.
+pub(crate) static GUC_DRIFT_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
 
 /// Sampling strategy parsed from `plansight.sample_by`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -342,6 +345,15 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Suset,
         GucFlags::default(),
     );
+    compat::define_bool_guc(
+        c"plansight.drift_enabled",
+        c"Enable online multivariate drift detection during persistence.",
+        c"On by default. Updates per-query autoencoder drift models in \
+          plansight.query_drift outside the executor hot path.",
+        &GUC_DRIFT_ENABLED,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
 
     // The background worker, the executor hooks, and the shared-memory ring can
     // only be set up from a library loaded via shared_preload_libraries
@@ -480,11 +492,28 @@ fn server_log_line_format() -> String {
 }
 
 /// Fold a batch of aggregated rows into the cumulative tables on an open SPI
-/// connection. Shared by the manual ingest function and the background worker.
+/// connection. Shared by the manual ingest function and synchronous hook mode;
+/// bypasses the worker-local drift model cache so caller-level rollbacks and
+/// concurrent sessions stay transaction-safe.
 /// Returns the number of distinct query groups written.
 pub(crate) fn persist_rows(
     client: &mut pgrx::spi::SpiClient<'_>,
     rows: &[StatRow],
+) -> Result<i64, spi::Error> {
+    let mut staged = Vec::new();
+    persist_rows_with_drift_cache(client, rows, false, &mut staged)
+}
+
+/// Fold a batch of aggregated rows into the cumulative tables on an open SPI
+/// connection. When `use_cache` is true (background worker flush), updated
+/// [`pg_plansight_core::ml::DriftModel`]s are appended to `staged` rather than
+/// mutating the worker-local cache mid-transaction; the caller must commit
+/// `staged` only after the surrounding transaction commits.
+pub(crate) fn persist_rows_with_drift_cache(
+    client: &mut pgrx::spi::SpiClient<'_>,
+    rows: &[StatRow],
+    use_cache: bool,
+    staged: &mut Vec<((String, String), pg_plansight_core::ml::DriftModel)>,
 ) -> Result<i64, spi::Error> {
     // Lock rows in a deterministic (fingerprint-sorted) order. The input order
     // is HashMap-nondeterministic, so two concurrent writers — e.g. a
@@ -502,10 +531,25 @@ pub(crate) fn persist_rows(
         .map(|elapsed| elapsed.as_secs_f64())
         .unwrap_or(0.0)
         - f64::from(GUC_METRICS_WINDOW_MINUTES.get()) * 60.0;
+    let drift_enabled = GUC_DRIFT_ENABLED.get();
+    // Resolve `database = None` (hook captures) to the actual current database
+    // once per flush so hook and log/ingest captures share the same drift cache key.
+    let current_db: Option<String> = if drift_enabled
+        && ordered
+            .iter()
+            .any(|r| r.drift_features.is_some() && r.database.is_none())
+    {
+        client
+            .select("SELECT current_database()::text", Some(1), &[])?
+            .first()
+            .get::<String>(1)?
+    } else {
+        None
+    };
     let mut written = 0i64;
     for row in ordered {
-        // Statement row first so the histogram's FK is satisfied within the
-        // same transaction.
+        // Statement row first so the histogram's and query_drift's FKs are
+        // satisfied within the same transaction.
         client.update(
             UPSERT_SQL,
             None,
@@ -576,6 +620,20 @@ pub(crate) fn persist_rows(
                 ],
             )?;
         }
+
+        if drift_enabled {
+            if let Some(ref fv) = row.drift_features {
+                bgworker::update_and_persist_drift(
+                    client,
+                    &row.fingerprint,
+                    row.database.as_deref(),
+                    current_db.as_deref(),
+                    fv,
+                    use_cache,
+                    staged,
+                )?;
+            }
+        }
         written += 1;
     }
     client.update(
@@ -604,12 +662,15 @@ fn plansight_fingerprint(sql: &str) -> String {
 }
 
 /// Discard all accumulated statistics, like `pg_stat_statements_reset()`.
-/// CASCADE also clears the dependent `query_histogram`; the worker's tailing
-/// offset is intentionally left intact so reset does not re-ingest the log.
+/// CASCADE also clears the dependent `query_histogram` and `query_drift`;
+/// the worker's tailing offset is intentionally left intact so reset does not
+/// re-ingest the log.
 #[pg_extern]
 fn plansight_reset() {
     Spi::run("TRUNCATE plansight.statements, plansight.metrics_window CASCADE")
         .unwrap_or_else(|e| error!("plansight_reset: {e}"));
+    ring::bump_drift_reset_gen();
+    bgworker::clear_drift_cache();
 }
 
 /// Observability for `hook` mode: current config, shared-ring counters, and the

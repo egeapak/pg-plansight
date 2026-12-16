@@ -292,7 +292,7 @@ impl<'a> NodeRelationshipAnalyzer<'a> {
     }
 
     /// Get a node at a specific path
-    fn get_node_at_path(&self, path: &[usize]) -> Option<&PlanNode> {
+    pub fn get_node_at_path(&self, path: &[usize]) -> Option<&'a PlanNode> {
         let mut current_node = &self.plan.root;
 
         for &index in path {

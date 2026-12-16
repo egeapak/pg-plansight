@@ -90,6 +90,8 @@ jobs:
             | jq -r '.packages[] | select(.name == "pg-plansight-core") | .version')
           exporter_version=$(printf '%s' "$ws_meta" \
             | jq -r '.packages[] | select(.name == "pg-plansight-exporter") | .version')
+          ml_llm_version=$(printf '%s' "$ws_meta" \
+            | jq -r '.packages[] | select(.name == "pg-plansight-ml-llm") | .version')
           ext_version=$(cargo metadata --no-deps --format-version 1 \
             --manifest-path crates/pg_extension/Cargo.toml \
             | jq -r '.packages[] | select(.name == "pg_plansight") | .version')
@@ -100,6 +102,7 @@ jobs:
             "pg-plansight:$cli_version" \
             "pg-plansight-core:$core_version" \
             "pg-plansight-exporter:$exporter_version" \
+            "pg-plansight-ml-llm:$ml_llm_version" \
             "pg_plansight extension:$ext_version" \
             "pg_plansight PG12 manifest:$ext12_version"; do
             name=${pair%%:*}; ver=${pair#*:}

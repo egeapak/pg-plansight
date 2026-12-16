@@ -3,10 +3,12 @@
 # are green. It is a separate workflow with no dependency on the package workflows
 # (matrix workflows get generated names, so depending on them by name is fragile).
 #
-# Order matters -- pg-plansight and pg-plansight-exporter depend on
-# pg-plansight-core, so core goes first and the index must have it before the
-# dependants are published. Needs a `cargo_registry_token` secret. The pgrx
-# extension is not published to crates.io; it ships only as deb/rpm packages.
+# Order matters -- pg-plansight-ml-llm, pg-plansight, and pg-plansight-exporter
+# depend on pg-plansight-core, and pg-plansight also depends on
+# pg-plansight-ml-llm, so core goes first, then ml-llm, then the remaining
+# dependants once the index has each predecessor. Needs a `cargo_registry_token`
+# secret. The pgrx extension is not published to crates.io; it ships only as
+# deb/rpm packages.
 when:
   - event: manual
     evaluate: 'CI_COMMIT_TAG != ""'
@@ -20,7 +22,7 @@ steps:
     commands:
       - cargo publish --locked -p pg-plansight-core
       - |
-        for crate in pg-plansight pg-plansight-exporter; do
+        for crate in pg-plansight-ml-llm pg-plansight pg-plansight-exporter; do
           for attempt in 1 2 3 4 5 6; do
             cargo publish --locked -p $crate && break
             echo "index not ready for $crate (attempt $attempt), retrying"; sleep 20

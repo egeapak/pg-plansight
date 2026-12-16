@@ -5,4 +5,4 @@ mod state {
     pub mod results_state;
 }
 
-pub use app::App;
+pub use app::{App, LlmConfig};

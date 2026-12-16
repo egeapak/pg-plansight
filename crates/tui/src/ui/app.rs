@@ -68,13 +68,105 @@ fn install_panic_hook() {
     });
 }
 
+/// Configuration for optional local LLM root-cause summary generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmConfig {
+    /// Explicit path to a `.pslm` model file (from `--model-path` or `PG_PLANSIGHT_MODEL_PATH`).
+    pub model_path: Option<PathBuf>,
+    /// Explicit path to a `.psla` LoRA adapter file (from `--lora-path` or `PG_PLANSIGHT_LORA_PATH`).
+    pub lora_path: Option<PathBuf>,
+    /// Disable local LLM inference and always use the deterministic causal-chain template.
+    pub no_llm: bool,
+    /// Number of CPU threads for local LLM inference (default: 4).
+    pub llm_threads: usize,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            model_path: None,
+            lora_path: None,
+            no_llm: false,
+            llm_threads: 4,
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Default XDG cache directory for local models and LoRA adapters:
+    /// 1. `$XDG_CACHE_HOME/pg-plansight/models`
+    /// 2. `$HOME/.cache/pg-plansight/models`
+    pub fn default_models_dir() -> Option<PathBuf> {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("pg-plansight").join("models"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return Some(
+                PathBuf::from(home)
+                    .join(".cache")
+                    .join("pg-plansight")
+                    .join("models"),
+            );
+        }
+        None
+    }
+
+    /// Resolve the `.pslm` model path:
+    /// 1. Explicit `model_path` (`--model-path` / `PG_PLANSIGHT_MODEL_PATH`)
+    /// 2. `$XDG_CACHE_HOME/pg-plansight/models/plansight-summary-v1.pslm`
+    /// 3. `$HOME/.cache/pg-plansight/models/plansight-summary-v1.pslm`
+    ///
+    /// Returns `None` when `no_llm` is set or no candidate path can be formed.
+    pub fn resolve_model_path(&self) -> Option<PathBuf> {
+        if self.no_llm {
+            return None;
+        }
+        if let Some(path) = &self.model_path {
+            return Some(path.clone());
+        }
+        Self::default_models_dir().map(|dir| dir.join("plansight-summary-v1.pslm"))
+    }
+
+    /// Resolve the `.psla` LoRA adapter path:
+    /// 1. Explicit `lora_path` (`--lora-path` / `PG_PLANSIGHT_LORA_PATH`)
+    /// 2. `$XDG_CACHE_HOME/pg-plansight/models/plansight-lora.psla`
+    /// 3. `$HOME/.cache/pg-plansight/models/plansight-lora.psla`
+    ///
+    /// Returns `None` when `no_llm` is set or no candidate path can be formed.
+    pub fn resolve_lora_path(&self) -> Option<PathBuf> {
+        if self.no_llm {
+            return None;
+        }
+        if let Some(path) = &self.lora_path {
+            return Some(path.clone());
+        }
+        Self::default_models_dir().map(|dir| dir.join("plansight-lora.psla"))
+    }
+}
+
 pub struct App {
     should_quit: bool,
+    llm_config: LlmConfig,
 }
 
 impl App {
     pub fn new() -> Self {
-        Self { should_quit: false }
+        Self::with_llm_config(LlmConfig::default())
+    }
+
+    pub fn with_llm_config(llm_config: LlmConfig) -> Self {
+        Self {
+            should_quit: false,
+            llm_config,
+        }
+    }
+
+    pub fn llm_config(&self) -> &LlmConfig {
+        &self.llm_config
     }
 
     fn quit(&mut self) {
@@ -83,7 +175,7 @@ impl App {
 
     fn wait_event(&self, is_noninteractive: bool) -> io::Result<KeyEvent> {
         let should_read = if is_noninteractive {
-            event::poll(Duration::from_millis(100))?
+            event::poll(Duration::from_millis(50))?
         } else {
             true
         };
@@ -108,7 +200,12 @@ impl App {
         date_filter: DateFilter,
         log_line_prefix: LogLinePrefix,
     ) -> io::Result<()> {
-        let state = LogParsingState::new(paths, date_filter, log_line_prefix);
+        let state = LogParsingState::new_with_llm_config(
+            paths,
+            date_filter,
+            log_line_prefix,
+            self.llm_config.clone(),
+        );
 
         self.run(Box::new(state)).await
     }
@@ -121,7 +218,7 @@ impl App {
         let state = if is_bundle_dir(&import_path) {
             let store = IndexedParquetStore::open(&import_path)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            ResultsState::from_store(Box::new(store))
+            ResultsState::from_store_with_llm_config(Box::new(store), self.llm_config.clone())
         } else {
             // Load legacy JSON v1-v3 export file
             let export = AnalysisExport::from_file(&import_path)
@@ -131,10 +228,11 @@ impl App {
             let processed_queries: hashbrown::HashMap<_, _> =
                 processed_queries.into_iter().collect();
 
-            ResultsState::from_imported_data(
+            ResultsState::from_imported_data_with_llm_config(
                 processed_queries,
                 Some(export.analysis_period.start),
                 Some(export.analysis_period.end),
+                self.llm_config.clone(),
             )
         };
 
@@ -146,7 +244,7 @@ impl App {
         store: Box<dyn pg_plansight_storage::QueryStore>,
     ) -> io::Result<()> {
         use super::state::results_state::ResultsState;
-        let state = ResultsState::from_store(store);
+        let state = ResultsState::from_store_with_llm_config(store, self.llm_config.clone());
         self.run(Box::new(state)).await
     }
 

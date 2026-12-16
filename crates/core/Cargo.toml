@@ -72,3 +72,7 @@ harness = false
 name = "simd_candidates"
 harness = false
 
+[[bench]]
+name = "drift_kernel"
+harness = false
+

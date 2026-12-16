@@ -5,7 +5,25 @@ use std::collections::HashMap;
 pub mod analyzers;
 pub mod consolidated_config;
 pub mod engine;
+pub mod ranker;
 pub mod traversal;
+
+/// Optional workload-level execution context for scaling finding impact scores.
+///
+/// When analyzing a query group (e.g. from `ProcessedQuery` or `pg_stat_statements`),
+/// these statistics allow the impact ranker to prioritize findings on high-frequency,
+/// high-latency, or tail-spiky queries.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct WorkloadImpactContext {
+    /// Number of observed executions of this query fingerprint.
+    pub execution_count: u64,
+    /// Mean execution duration in milliseconds.
+    pub mean_duration_ms: f64,
+    /// 95th percentile execution duration in milliseconds (0.0 if unknown).
+    pub p95_duration_ms: f64,
+    /// Fraction of total workload time spent in this query `[0.0, 1.0]` (0.0 if unknown).
+    pub total_time_share: f64,
+}
 
 /// Severity levels for analysis findings
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -99,6 +117,12 @@ pub struct Finding {
     pub evidence: HashMap<String, f64>,
     /// Additional metadata specific to this finding
     pub metadata: HashMap<String, String>,
+    /// Continuous impact score assigned by the finding ranker (higher = more impactful)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_score: Option<f32>,
+    /// 1-based impact rank across all findings in the analyzed plan (1 = highest impact)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_rank: Option<u32>,
 }
 
 impl Finding {
@@ -118,6 +142,8 @@ impl Finding {
             affected_nodes: vec![],
             evidence: HashMap::new(),
             metadata: HashMap::new(),
+            impact_score: None,
+            impact_rank: None,
         }
     }
 
@@ -211,6 +237,8 @@ pub struct AnalysisContext {
     pub query_duration_ms: Option<f64>,
     /// Additional configuration parameters
     pub config_params: HashMap<String, String>,
+    /// Optional workload-level execution statistics for impact ranking
+    pub workload: Option<WorkloadImpactContext>,
 }
 
 impl Default for AnalysisContext {
@@ -221,6 +249,7 @@ impl Default for AnalysisContext {
             pg_version: "14.0".to_string(),
             query_duration_ms: None,
             config_params: HashMap::new(),
+            workload: None,
         }
     }
 }
@@ -253,6 +282,11 @@ impl AnalysisContext {
     pub fn with_config_param(mut self, key: &str, value: &str) -> Self {
         self.config_params
             .insert(key.to_string(), value.to_string());
+        self
+    }
+
+    pub fn with_workload_context(mut self, workload: WorkloadImpactContext) -> Self {
+        self.workload = Some(workload);
         self
     }
 }
@@ -312,7 +346,7 @@ pub struct AnalysisSummary {
     pub severity_counts: HashMap<Severity, usize>,
     /// Count of findings by type
     pub type_counts: HashMap<String, usize>, // Using String for serialization
-    /// Most critical issues (top 5 by severity)
+    /// Most impactful issues (top 5 ranked by impact score descending, falling back to severity)
     pub top_issues: Vec<Finding>,
     /// Overall performance assessment
     pub performance_assessment: PerformanceAssessment,
@@ -351,9 +385,9 @@ impl CombinedAnalysisResult {
             *type_counts.entry(type_key).or_insert(0) += 1;
         }
 
-        // Get top 5 most critical issues
+        // Get top 5 most critical issues (ranked by impact_score descending, falling back to severity)
         let mut top_issues = all_findings.clone();
-        top_issues.sort_by(|a, b| b.severity.cmp(&a.severity));
+        top_issues.sort_by(Self::cmp_findings_by_impact_desc);
         top_issues.truncate(5);
 
         // Assess overall performance
@@ -365,6 +399,24 @@ impl CombinedAnalysisResult {
             type_counts,
             top_issues,
             performance_assessment,
+        }
+    }
+
+    fn cmp_findings_by_impact_desc(a: &Finding, b: &Finding) -> std::cmp::Ordering {
+        let sa = a.impact_score.filter(|v| v.is_finite());
+        let sb = b.impact_score.filter(|v| v.is_finite());
+        match (sa, sb) {
+            (Some(va), Some(vb)) => vb
+                .total_cmp(&va)
+                .then_with(|| b.severity.cmp(&a.severity))
+                .then_with(|| {
+                    a.impact_rank
+                        .unwrap_or(u32::MAX)
+                        .cmp(&b.impact_rank.unwrap_or(u32::MAX))
+                }),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.severity.cmp(&a.severity),
         }
     }
 
@@ -385,6 +437,14 @@ impl CombinedAnalysisResult {
     /// Get all findings across all reports
     pub fn all_findings(&self) -> Vec<&Finding> {
         self.reports.iter().flat_map(|r| &r.findings).collect()
+    }
+
+    /// Get all findings across all reports sorted by impact score descending
+    /// (falling back to severity descending when `impact_score` is absent).
+    pub fn ranked_findings(&self) -> Vec<&Finding> {
+        let mut findings = self.all_findings();
+        findings.sort_by(|a, b| Self::cmp_findings_by_impact_desc(a, b));
+        findings
     }
 
     /// Get findings of a specific severity

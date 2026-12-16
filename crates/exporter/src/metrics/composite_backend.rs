@@ -173,6 +173,18 @@ impl MetricsBackend for CompositeBackend {
         }
     }
 
+    fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
+        for backend in &self.backends {
+            backend.set_query_drift_score(labels, score);
+        }
+    }
+
+    fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
+        for backend in &self.backends {
+            backend.set_query_drift_feature_id(labels, feature_id);
+        }
+    }
+
     fn shutdown(&self) -> Result<()> {
         for backend in &self.backends {
             backend.shutdown()?;

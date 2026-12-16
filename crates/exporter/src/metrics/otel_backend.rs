@@ -57,6 +57,10 @@ pub struct OpenTelemetryBackend {
     // First/last seen gauges (F9)
     query_first_seen_seconds: Gauge<f64>,
     query_last_seen_seconds: Gauge<f64>,
+
+    // Online multivariate drift detection gauges
+    query_drift_score: Gauge<f64>,
+    query_drift_feature_id: Gauge<f64>,
 }
 
 #[cfg(feature = "opentelemetry")]
@@ -196,6 +200,21 @@ impl OpenTelemetryBackend {
             .with_description("Unix epoch seconds when this query fingerprint was last seen")
             .build();
 
+        // Online multivariate drift detection gauges
+        let query_drift_score = meter
+            .f64_gauge(format!("{}.query.drift_score", namespace))
+            .with_description(
+                "Online multivariate drift/anomaly score in [0.0, 1.0] (0.0 during warmup)",
+            )
+            .build();
+
+        let query_drift_feature_id = meter
+            .f64_gauge(format!("{}.query.drift_feature_id", namespace))
+            .with_description(
+                "Numeric DriftFeature discriminant (0..12) of the primary contributing feature",
+            )
+            .build();
+
         // Set initial value for exporter_up
         exporter_up.record(1, &[]);
 
@@ -225,6 +244,8 @@ impl OpenTelemetryBackend {
             query_latency_p99_ms,
             query_first_seen_seconds,
             query_last_seen_seconds,
+            query_drift_score,
+            query_drift_feature_id,
         })
     }
 
@@ -362,6 +383,16 @@ impl MetricsBackend for OpenTelemetryBackend {
     fn set_query_last_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64) {
         let attrs = self.labels_to_attributes(labels);
         self.query_last_seen_seconds.record(secs, &attrs);
+    }
+
+    fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
+        let attrs = self.labels_to_attributes(labels);
+        self.query_drift_score.record(score, &attrs);
+    }
+
+    fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
+        let attrs = self.labels_to_attributes(labels);
+        self.query_drift_feature_id.record(feature_id, &attrs);
     }
 
     fn shutdown(&self) -> Result<()> {

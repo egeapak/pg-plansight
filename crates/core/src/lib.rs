@@ -8,6 +8,7 @@ pub mod grouping;
 pub mod latency;
 pub mod log_line_prefix;
 pub mod log_parser;
+pub mod ml;
 pub mod models;
 pub mod parser_utils;
 pub mod parsing;
@@ -27,6 +28,10 @@ pub use grouping::{FingerprintCache, QueryGrouper};
 pub use latency::{LATENCY_BUCKET_BOUNDS_SECONDS, LATENCY_BUCKET_COUNT, latency_bucket_index};
 pub use log_line_prefix::{DEFAULT_LOG_LINE_PREFIX, LogLinePrefix, UNKNOWN_DATABASE};
 pub use log_parser::*;
+pub use ml::{
+    DecodeError, DriftConfig, DriftFeature, DriftModel, DriftOutput, FeatureVector,
+    SERIALIZED_LEN as DRIFT_MODEL_SERIALIZED_LEN,
+};
 pub use models::*;
 pub use parser_utils::*;
 pub use plan_parser::*;

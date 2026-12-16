@@ -237,7 +237,7 @@ impl NodeVisitor for BufferWalVisitor<'_> {
 }
 
 /// Parsed `Buffers:` for a node, if present.
-fn node_buffers(node: &PlanNode) -> Option<Buffers> {
+pub(crate) fn node_buffers(node: &PlanNode) -> Option<Buffers> {
     node.properties.get("Buffers").map(|s| parse_buffers(&s))
 }
 
@@ -262,14 +262,14 @@ fn node_label(node: &PlanNode) -> String {
 }
 
 #[derive(Default)]
-struct Buffers {
-    shared_hit: u64,
-    shared_read: u64,
+pub(crate) struct Buffers {
+    pub(crate) shared_hit: u64,
+    pub(crate) shared_read: u64,
     /// Session-local buffers (temp tables); reads still hit disk.
-    local_hit: u64,
-    local_read: u64,
-    temp_read: u64,
-    temp_written: u64,
+    pub(crate) local_hit: u64,
+    pub(crate) local_read: u64,
+    pub(crate) temp_read: u64,
+    pub(crate) temp_written: u64,
 }
 
 /// Parse a `Buffers:` value such as

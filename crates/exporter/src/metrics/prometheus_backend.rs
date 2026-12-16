@@ -156,6 +156,9 @@ pub struct PrometheusBackend {
     // First/last seen gauges (F9)
     query_first_seen_seconds: GaugeVec,
     query_last_seen_seconds: GaugeVec,
+    // Online multivariate drift detection gauges
+    query_drift_score: GaugeVec,
+    query_drift_feature_id: GaugeVec,
     // Bounded cardinality for per-query series. `max_query_cardinality` == 0
     // disables eviction entirely (unbounded, the historical behavior); the
     // limiter is only consulted when the cap is non-zero.
@@ -356,6 +359,23 @@ impl PrometheusBackend {
             &["normalized_query_hash", "database"],
         )?;
 
+        // Online multivariate drift detection gauges
+        let query_drift_score = GaugeVec::new(
+            Opts::new(
+                format!("{}_query_drift_score", namespace),
+                "Online multivariate drift/anomaly score in [0.0, 1.0] (0.0 during warmup)",
+            ),
+            &["normalized_query_hash", "database"],
+        )?;
+
+        let query_drift_feature_id = GaugeVec::new(
+            Opts::new(
+                format!("{}_query_drift_feature_id", namespace),
+                "Numeric DriftFeature discriminant (0..12) of the primary contributing feature",
+            ),
+            &["normalized_query_hash", "database"],
+        )?;
+
         registry.register(Box::new(query_duration.clone()))?;
         registry.register(Box::new(query_executions.clone()))?;
         registry.register(Box::new(slow_queries.clone()))?;
@@ -379,6 +399,8 @@ impl PrometheusBackend {
         registry.register(Box::new(query_latency_p99_ms.clone()))?;
         registry.register(Box::new(query_first_seen_seconds.clone()))?;
         registry.register(Box::new(query_last_seen_seconds.clone()))?;
+        registry.register(Box::new(query_drift_score.clone()))?;
+        registry.register(Box::new(query_drift_feature_id.clone()))?;
 
         Ok(Self {
             registry,
@@ -405,6 +427,8 @@ impl PrometheusBackend {
             query_latency_p99_ms,
             query_first_seen_seconds,
             query_last_seen_seconds,
+            query_drift_score,
+            query_drift_feature_id,
             max_query_cardinality,
             query_cardinality: Mutex::new(QueryCardinalityLimiter::new(max_query_cardinality)),
         })
@@ -446,6 +470,8 @@ impl PrometheusBackend {
             let _ = self.query_latency_p99_ms.remove_label_values(&labels);
             let _ = self.query_first_seen_seconds.remove_label_values(&labels);
             let _ = self.query_last_seen_seconds.remove_label_values(&labels);
+            let _ = self.query_drift_score.remove_label_values(&labels);
+            let _ = self.query_drift_feature_id.remove_label_values(&labels);
         }
         for (database, status) in &evicted.executions {
             // query_executions_total, label order
@@ -700,6 +726,30 @@ impl MetricsBackend for PrometheusBackend {
             .set(secs);
     }
 
+    fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
+        let hash = labels
+            .get("normalized_query_hash")
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
+        self.note_query(hash, database, None);
+        self.query_drift_score
+            .with_label_values(&[hash, database])
+            .set(score);
+    }
+
+    fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
+        let hash = labels
+            .get("normalized_query_hash")
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
+        self.note_query(hash, database, None);
+        self.query_drift_feature_id
+            .with_label_values(&[hash, database])
+            .set(feature_id);
+    }
+
     fn shutdown(&self) -> Result<()> {
         Ok(())
     }
@@ -766,6 +816,8 @@ mod cardinality_tests {
         exec_labels.insert("status", "success".to_string());
         backend.increment_query_executions(&exec_labels);
         backend.set_query_latency_p95_ms(&labels_for("a"), 1.0);
+        backend.set_query_drift_score(&labels_for("a"), 0.5);
+        backend.set_query_drift_feature_id(&labels_for("a"), 3.0);
 
         // A second hash evicts "a" (cap is 1).
         backend.record_query_duration(&labels_for("b"), 1.0);
@@ -774,6 +826,8 @@ mod cardinality_tests {
             "test_query_duration_seconds",
             "test_query_executions_total",
             "test_query_latency_p95_ms",
+            "test_query_drift_score",
+            "test_query_drift_feature_id",
         ] {
             let hashes = query_hashes_in_family(&backend, family);
             assert!(

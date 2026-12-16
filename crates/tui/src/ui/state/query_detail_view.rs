@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
@@ -8,10 +10,45 @@ use pg_plansight_core::analysis::engine::EngineResult;
 pub enum AnalysisStatus {
     NotStarted,
     Delayed(Instant), // Waiting for delay period
-    #[allow(dead_code)]
-    Running, // Analysis in progress
+    Running,          // Analysis in progress
     Completed,        // Analysis finished
     Failed(String),   // Analysis failed with error
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummarySource {
+    #[allow(dead_code)]
+    LocalLlm,
+    #[allow(dead_code)]
+    LocalLlmLora,
+    #[allow(dead_code)]
+    CausalTemplate,
+}
+
+impl SummarySource {
+    pub fn tag(self) -> &'static str {
+        match self {
+            SummarySource::LocalLlm => "[Local 52M LLM]",
+            SummarySource::LocalLlmLora => "[Local 52M LLM + LoRA]",
+            SummarySource::CausalTemplate => "[Causal Template]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootCauseSummary {
+    pub text: String,
+    pub source: SummarySource,
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SummaryStatus {
+    NotStarted,
+    #[cfg_attr(not(feature = "llm-summary"), allow(dead_code))]
+    Generating,
+    Completed(RootCauseSummary),
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,6 +72,7 @@ pub struct QueryDetailView {
     pub plan_horizontal_scroll: u16,
     pub ascii_plan_scroll: u16,
     pub analysis_scroll: u16,
+    pub analysis_max_scroll: Option<u16>,
     pub selected_tab: AnalysisTab,
 
     // Analysis state
@@ -42,6 +80,11 @@ pub struct QueryDetailView {
     pub analysis_result: Option<EngineResult>,
     pub analysis_receiver: Option<oneshot::Receiver<Result<EngineResult, String>>>,
     pub analysis_delay_timer: Option<Instant>,
+
+    // Root-cause summary state
+    pub summary_status: SummaryStatus,
+    pub summary_cancel: Option<Arc<AtomicBool>>,
+    pub summary_receiver: Option<oneshot::Receiver<Result<RootCauseSummary, String>>>,
 
     pub plan_renderer: PlanRenderer,
 }
@@ -54,11 +97,15 @@ impl QueryDetailView {
             plan_horizontal_scroll: 0,
             ascii_plan_scroll: 0,
             analysis_scroll: 0,
+            analysis_max_scroll: None,
             selected_tab: AnalysisTab::Statistics,
             analysis_status: AnalysisStatus::NotStarted,
             analysis_result: None,
             analysis_receiver: None,
             analysis_delay_timer: None,
+            summary_status: SummaryStatus::NotStarted,
+            summary_cancel: None,
+            summary_receiver: None,
             plan_renderer: PlanRenderer::new(),
         }
     }
@@ -70,11 +117,27 @@ impl QueryDetailView {
         self.plan_horizontal_scroll = 0;
         self.ascii_plan_scroll = 0;
         self.analysis_scroll = 0;
+        self.analysis_max_scroll = None;
     }
 
     pub fn start_analysis_delay(&mut self) {
         self.analysis_delay_timer = Some(Instant::now());
         self.analysis_status = AnalysisStatus::Delayed(Instant::now());
+    }
+
+    /// Signal cooperative cancellation to any in-flight LLM summary task and
+    /// drop its receiver handle.
+    pub fn cancel_summary(&mut self) {
+        if let Some(cancel) = self.summary_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.summary_receiver = None;
+    }
+}
+
+impl Drop for QueryDetailView {
+    fn drop(&mut self) {
+        self.cancel_summary();
     }
 }
 
@@ -137,5 +200,26 @@ mod tests {
         assert_eq!(view.query_scroll, 0);
         assert_eq!(view.ascii_plan_scroll, 0);
         assert_eq!(view.analysis_scroll, 0);
+    }
+
+    #[test]
+    fn test_cancel_summary_sets_atomic_flag() {
+        let mut view = QueryDetailView::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        view.summary_cancel = Some(Arc::clone(&cancel));
+        view.cancel_summary();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(view.summary_cancel.is_none());
+        assert!(view.summary_receiver.is_none());
+    }
+
+    #[test]
+    fn test_drop_cancels_in_flight_summary() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut view = QueryDetailView::new();
+            view.summary_cancel = Some(Arc::clone(&cancel));
+        }
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }

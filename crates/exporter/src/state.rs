@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use pg_plansight_core::UNKNOWN_DATABASE;
+use pg_plansight_core::{DRIFT_MODEL_SERIALIZED_LEN, UNKNOWN_DATABASE};
 
 /// Persisted `(first_seen, last_seen)` for one query hash.
 pub type SeenTimestamps = (DateTime<Utc>, DateTime<Utc>);
@@ -22,8 +22,9 @@ fn parse_rfc3339(value: &str) -> Result<DateTime<Utc>> {
 /// Schema version stored in `PRAGMA user_version`.
 ///
 /// 0 = the original schema; 1 = `processed_files` gained `dev`/`ino`;
-/// 2 = `query_hashes` is keyed by `(query_hash, database)`.
-const SCHEMA_VERSION: i64 = 2;
+/// 2 = `query_hashes` is keyed by `(query_hash, database)`;
+/// 3 = `query_drift_models` persists per-query online drift model weights.
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct FileState {
@@ -128,6 +129,17 @@ impl StateManager {
             [],
         )?;
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS query_drift_models (
+                query_hash TEXT NOT NULL,
+                database TEXT NOT NULL,
+                model_blob BLOB NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (query_hash, database)
+            )",
+            [],
+        )?;
+
         Self::migrate(conn)?;
         Ok(())
     }
@@ -142,6 +154,8 @@ impl StateManager {
     /// v2 changes the `query_hashes` primary key, which SQLite can only do by
     /// rebuilding the table. Existing rows had no database and keep their
     /// first-seen times under `unknown`.
+    ///
+    /// v3 adds `query_drift_models` to persist per-query online drift models.
     fn migrate(conn: &mut Connection) -> Result<()> {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version >= SCHEMA_VERSION {
@@ -180,6 +194,18 @@ impl StateManager {
                      ALTER TABLE query_hashes_v2 RENAME TO query_hashes;"
                 ))?;
             }
+        }
+        if version < 3 {
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS query_drift_models (
+                    query_hash TEXT NOT NULL,
+                    database TEXT NOT NULL,
+                    model_blob BLOB NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (query_hash, database)
+                )",
+                [],
+            )?;
         }
         tx.commit()?;
 
@@ -333,6 +359,63 @@ impl StateManager {
         })
     }
 
+    /// Batch-load serialized drift model blobs for the given `(query_hash, database)` keys.
+    ///
+    /// Keys with no persisted row are simply omitted from the returned map.
+    pub fn load_drift_models(
+        &self,
+        keys: &[(String, String)],
+    ) -> Result<HashMap<(String, String), Vec<u8>>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT model_blob FROM query_drift_models \
+                 WHERE query_hash = ?1 AND database = ?2",
+            )?;
+            let mut models = HashMap::with_capacity(keys.len());
+            for key in keys {
+                let (hash, database) = key;
+                if let Some(blob) = stmt
+                    .query_row(params![hash, database], |row| row.get::<_, Vec<u8>>(0))
+                    .optional()?
+                {
+                    models.insert(key.clone(), blob);
+                }
+            }
+            Ok(models)
+        })
+    }
+
+    /// Batch-upsert serialized drift model blobs in **one** transaction.
+    pub fn upsert_drift_models(
+        &self,
+        entries: &[(String, String, [u8; DRIFT_MODEL_SERIALIZED_LEN])],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO query_drift_models \
+                     (query_hash, database, model_blob, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (hash, database, blob) in entries {
+                    stmt.execute(params![hash, database, blob.as_slice(), now])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Delete one file's checkpoint row.
     pub fn delete_file_state(&self, file_path: &Path) -> Result<()> {
         self.with_conn(|conn| {
@@ -344,13 +427,21 @@ impl StateManager {
         })
     }
 
-    /// Delete query-hash rows not seen since `older_than`, returning the count.
+    /// Delete query-hash rows (and drift models) not seen/updated since `older_than`,
+    /// returning the number of deleted `query_hashes` rows.
     pub fn cleanup_old_query_hashes(&self, older_than: DateTime<Utc>) -> Result<usize> {
+        let cutoff = older_than.to_rfc3339();
         self.with_conn(|conn| {
-            let deleted = conn.execute(
+            let tx = conn.transaction()?;
+            let deleted = tx.execute(
                 "DELETE FROM query_hashes WHERE last_seen_at < ?1",
-                params![older_than.to_rfc3339()],
+                params![cutoff],
             )?;
+            tx.execute(
+                "DELETE FROM query_drift_models WHERE updated_at < ?1",
+                params![cutoff],
+            )?;
+            tx.commit()?;
             Ok(deleted)
         })
     }
@@ -358,7 +449,7 @@ impl StateManager {
     pub fn cleanup_old_states(&self, older_than: DateTime<Utc>) -> Result<usize> {
         let cutoff = older_than.to_rfc3339();
         self.with_conn(|conn| {
-            // One transaction: the two deletes are a single retention pass.
+            // One transaction: the deletes are a single retention pass.
             let tx = conn.transaction()?;
             let deleted = tx.execute(
                 "DELETE FROM processed_files WHERE last_processed_at < ?1",
@@ -366,6 +457,10 @@ impl StateManager {
             )?;
             tx.execute(
                 "DELETE FROM query_hashes WHERE last_seen_at < ?1",
+                params![cutoff],
+            )?;
+            tx.execute(
+                "DELETE FROM query_drift_models WHERE updated_at < ?1",
                 params![cutoff],
             )?;
             tx.commit()?;
@@ -378,6 +473,7 @@ impl StateManager {
             let tx = conn.transaction()?;
             tx.execute("DELETE FROM processed_files", [])?;
             tx.execute("DELETE FROM query_hashes", [])?;
+            tx.execute("DELETE FROM query_drift_models", [])?;
             tx.commit()?;
             Ok(())
         })
@@ -871,6 +967,186 @@ mod tests {
             last_seen_2 > first_seen_2,
             "after a delayed re-insert, last_seen should be later than first_seen"
         );
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Schema v2 -> v3 migration & query_drift_models persistence
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn migrates_v2_database_to_v3_with_drift_models_table() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("v2.db");
+        let ts = "2025-06-01T00:00:00+00:00";
+
+        // Hand-build a v2 database without query_drift_models.
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(&format!(
+                "CREATE TABLE processed_files (
+                     file_path TEXT PRIMARY KEY,
+                     last_position INTEGER NOT NULL,
+                     last_modified_time INTEGER NOT NULL,
+                     file_size INTEGER NOT NULL,
+                     last_processed_at TEXT NOT NULL,
+                     dev INTEGER,
+                     ino INTEGER
+                 );
+                 CREATE TABLE query_hashes (
+                     query_hash TEXT NOT NULL,
+                     database TEXT NOT NULL,
+                     normalized_query TEXT NOT NULL,
+                     first_seen_at TEXT NOT NULL,
+                     last_seen_at TEXT NOT NULL,
+                     PRIMARY KEY (query_hash, database)
+                 );
+                 INSERT INTO query_hashes VALUES ('h1', 'app', 'SELECT ?', '{ts}', '{ts}');
+                 PRAGMA user_version = 2;"
+            ))?;
+        }
+
+        let manager = StateManager::new(&db_path);
+        manager.initialize()?;
+        // Idempotent second initialize must also succeed.
+        manager.initialize()?;
+
+        let version: i64 = manager
+            .with_conn(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))?;
+        assert_eq!(version, SCHEMA_VERSION);
+
+        // Existing v2 query_hashes row survives migration.
+        let (first_seen, _) = manager.record_query_hash("h1", "app", "SELECT ?")?;
+        assert_eq!(first_seen, parse_rfc3339(ts)?);
+
+        // New query_drift_models table is usable.
+        let mut blob = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
+        pg_plansight_core::DriftModel::new(42).encode(&mut blob);
+        manager.upsert_drift_models(&[("h1".to_string(), "app".to_string(), blob)])?;
+        let loaded = manager.load_drift_models(&[("h1".to_string(), "app".to_string())])?;
+        assert_eq!(
+            loaded
+                .get(&("h1".to_string(), "app".to_string()))
+                .map(Vec::as_slice),
+            Some(blob.as_slice())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn drift_models_batch_upsert_and_load_roundtrip() -> Result<()> {
+        let (manager, _dir) = setup_manager();
+
+        // Empty slices are no-ops.
+        manager.upsert_drift_models(&[])?;
+        assert!(manager.load_drift_models(&[])?.is_empty());
+
+        let m1 = pg_plansight_core::DriftModel::new(1);
+        let m2 = pg_plansight_core::DriftModel::new(2);
+        let mut b1 = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
+        let mut b2 = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
+        m1.encode(&mut b1);
+        m2.encode(&mut b2);
+
+        manager.upsert_drift_models(&[
+            ("h1".to_string(), "db1".to_string(), b1),
+            ("h1".to_string(), "db2".to_string(), b2),
+        ])?;
+
+        let keys = vec![
+            ("h1".to_string(), "db1".to_string()),
+            ("h1".to_string(), "db2".to_string()),
+            ("missing".to_string(), "db1".to_string()),
+        ];
+        let loaded = manager.load_drift_models(&keys)?;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            pg_plansight_core::DriftModel::decode(&loaded[&("h1".to_string(), "db1".to_string())])
+                .unwrap(),
+            m1
+        );
+        assert_eq!(
+            pg_plansight_core::DriftModel::decode(&loaded[&("h1".to_string(), "db2".to_string())])
+                .unwrap(),
+            m2
+        );
+
+        // Upsert overwrites existing blob.
+        let m1_updated = pg_plansight_core::DriftModel::new(99);
+        let mut b1_updated = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
+        m1_updated.encode(&mut b1_updated);
+        manager.upsert_drift_models(&[("h1".to_string(), "db1".to_string(), b1_updated)])?;
+
+        let reloaded = manager.load_drift_models(&[("h1".to_string(), "db1".to_string())])?;
+        assert_eq!(
+            pg_plansight_core::DriftModel::decode(
+                &reloaded[&("h1".to_string(), "db1".to_string())]
+            )
+            .unwrap(),
+            m1_updated
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_and_reset_prune_drift_models() -> Result<()> {
+        let (manager, _dir) = setup_manager();
+
+        let mut blob = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
+        pg_plansight_core::DriftModel::new(7).encode(&mut blob);
+
+        let old_ts = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let recent_ts = Utc::now().to_rfc3339();
+
+        // Insert one old and one recent drift model.
+        manager.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO query_drift_models (query_hash, database, model_blob, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["old_h", "app", blob.as_slice(), old_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO query_drift_models (query_hash, database, model_blob, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["new_h", "app", blob.as_slice(), recent_ts],
+            )?;
+            Ok(())
+        })?;
+
+        let cutoff = Utc::now() - chrono::Duration::days(5);
+        manager.cleanup_old_query_hashes(cutoff)?;
+
+        let remaining = manager.load_drift_models(&[
+            ("old_h".to_string(), "app".to_string()),
+            ("new_h".to_string(), "app".to_string()),
+        ])?;
+        assert!(!remaining.contains_key(&("old_h".to_string(), "app".to_string())));
+        assert!(remaining.contains_key(&("new_h".to_string(), "app".to_string())));
+
+        // Insert another old row and verify cleanup_old_states prunes it too.
+        manager.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO query_drift_models (query_hash, database, model_blob, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["old_h2", "app", blob.as_slice(), old_ts],
+            )?;
+            Ok(())
+        })?;
+        manager.cleanup_old_states(cutoff)?;
+        let remaining = manager.load_drift_models(&[
+            ("old_h2".to_string(), "app".to_string()),
+            ("new_h".to_string(), "app".to_string()),
+        ])?;
+        assert!(!remaining.contains_key(&("old_h2".to_string(), "app".to_string())));
+        assert!(remaining.contains_key(&("new_h".to_string(), "app".to_string())));
+
+        // reset_state clears all remaining drift models.
+        manager.reset_state()?;
+        let remaining = manager.load_drift_models(&[("new_h".to_string(), "app".to_string())])?;
+        assert!(remaining.is_empty());
 
         Ok(())
     }

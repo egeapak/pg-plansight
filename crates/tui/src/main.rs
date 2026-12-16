@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use tokio::io::{self};
 
 use pg_plansight::pg_bridge::{PullOptions, archive_history, pull_snapshot};
-use pg_plansight::ui::App;
+use pg_plansight::train::{TrainArgs, run_train};
+use pg_plansight::ui::{App, LlmConfig};
 use pg_plansight_core::checks::{Severity, check_log_line_prefix, highest};
 use pg_plansight_core::{DEFAULT_LOG_LINE_PREFIX, DateFilter, LogLinePrefix, parse_relative_date};
 use pg_plansight_storage::{
@@ -141,10 +142,38 @@ struct Cli {
                 the host. Statistics and fingerprints are retained."
     )]
     redact: bool,
+
+    #[arg(
+        long,
+        help = "Path to a local .pslm model file for Root-Cause Summary generation [env: PG_PLANSIGHT_MODEL_PATH]"
+    )]
+    model_path: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Path to a local .psla LoRA adapter file for Root-Cause Summary generation [env: PG_PLANSIGHT_LORA_PATH]"
+    )]
+    lora_path: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Disable local LLM inference and use the deterministic causal-chain template"
+    )]
+    no_llm: bool,
+
+    #[arg(
+        long,
+        default_value_t = 4,
+        help = "Number of CPU threads to use for local LLM summary generation"
+    )]
+    llm_threads: usize,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Fine-tune a local LoRA adapter (.psla) on saved analysis exports or raw PostgreSQL logs
+    Train(TrainArgs),
+
     /// Search and filter queries in an indexed .plansight Parquet bundle
     #[command(alias = "search")]
     Query {
@@ -500,6 +529,22 @@ async fn run() -> io::Result<()> {
         ));
     }
 
+    let non_empty_env_path = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let llm_config = LlmConfig {
+        model_path: cli
+            .model_path
+            .or_else(|| non_empty_env_path("PG_PLANSIGHT_MODEL_PATH")),
+        lora_path: cli
+            .lora_path
+            .or_else(|| non_empty_env_path("PG_PLANSIGHT_LORA_PATH")),
+        no_llm: cli.no_llm,
+        llm_threads: cli.llm_threads.max(1),
+    };
+
     // Live PostgreSQL TUI mode: pull into a temporary indexed Parquet bundle and open TUI.
     if let Some(dsn) = cli.pg_dsn {
         let tmp = tempfile::TempDir::new()?;
@@ -517,7 +562,7 @@ async fn run() -> io::Result<()> {
             .await
             .map_err(io::Error::other)?;
         let store = IndexedParquetStore::open(&bundle_dir).map_err(io::Error::other)?;
-        let app = App::new();
+        let app = App::with_llm_config(llm_config);
         let res = app.start_from_store(Box::new(store)).await;
         drop(tmp);
         return res;
@@ -559,7 +604,7 @@ async fn run() -> io::Result<()> {
         .await;
     }
 
-    let app = App::new();
+    let app = App::with_llm_config(llm_config);
 
     if let Some(import_path) = cli.import {
         app.start_from_import(import_path).await
@@ -576,6 +621,7 @@ async fn run() -> io::Result<()> {
 
 async fn run_subcommand(cmd: Commands) -> io::Result<()> {
     match cmd {
+        Commands::Train(train_args) => run_train(train_args),
         Commands::Query {
             archive,
             q,
