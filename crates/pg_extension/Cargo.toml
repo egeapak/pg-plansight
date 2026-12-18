@@ -151,6 +151,14 @@ assets = [
     ["target/release/pg_plansight-pg18/usr/share/postgresql/18/extension/*", "/usr/share/postgresql/18/extension/", "644"],
 ]
 
+[package.metadata.deb.variants.pg19]
+name = "postgresql-19-plansight"
+depends = "postgresql-19, libc6 (>= 2.17), libgcc-s1 | libgcc1"
+assets = [
+    ["target/release/pg_plansight-pg19/usr/lib/postgresql/19/lib/pg_plansight.so", "/usr/lib/postgresql/19/lib/", "644"],
+    ["target/release/pg_plansight-pg19/usr/share/postgresql/19/extension/*", "/usr/share/postgresql/19/extension/", "644"],
+]
+
 # The .so is built natively against each major's server headers, so unlike the
 # CLI packages it cannot go through `cross` — its glibc floor is whatever the
 # build image has. v0.1.0 was built on ubuntu-latest and needed GLIBC_2.38 while
@@ -215,4 +223,11 @@ name = "plansight_18"
 assets = [
     { source = "target/release/pg_plansight-pg18/usr/lib/postgresql/18/lib/pg_plansight.so", dest = "/usr/pgsql-18/lib/pg_plansight.so", mode = "755" },
     { source = "target/release/pg_plansight-pg18/usr/share/postgresql/18/extension/*", dest = "/usr/pgsql-18/share/extension/", mode = "644" },
+]
+
+[package.metadata.generate-rpm.variants.pg19]
+name = "plansight_19"
+assets = [
+    { source = "target/release/pg_plansight-pg19/usr/lib/postgresql/19/lib/pg_plansight.so", dest = "/usr/pgsql-19/lib/pg_plansight.so", mode = "755" },
+    { source = "target/release/pg_plansight-pg19/usr/share/postgresql/19/extension/*", dest = "/usr/pgsql-19/share/extension/", mode = "644" },
 ]

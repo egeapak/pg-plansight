@@ -163,7 +163,7 @@ The pg-plansight suite consists of three main components:
 ### 3. pg_plansight (PostgreSQL extension)
 - **Purpose**: in-database query-statistics capture (like `pg_stat_statements`),
   no log file required
-- **Install**: built with `pgrx` (PostgreSQL 12–18) — see
+- **Install**: built with `pgrx` (PostgreSQL 12–19) — see
   [PostgreSQL extension](#postgresql-extension-in-database-capture) below
 - **Config**: `plansight.*` GUCs — see [CONFIGURATION.md](CONFIGURATION.md)
 
@@ -171,7 +171,7 @@ The pg-plansight suite consists of three main components:
 
 Separate from the TUI/exporter above, `pg_plansight` is also a **PostgreSQL
 extension** that captures cumulative query statistics *inside the server* (like
-`pg_stat_statements`), with no log file. Supported majors: **PostgreSQL 12–18**.
+`pg_stat_statements`), with no log file. Supported majors: **PostgreSQL 12–19**.
 
 ### Build & install
 
@@ -186,7 +186,7 @@ cd crates/pg_extension
 cargo pgrx install --release --no-default-features --features pg16 -c "$(which pg_config)"
 ```
 
-Use the matching `--features pgNN` (`pg13`…`pg18`) and the
+Use the matching `--features pgNN` (`pg13`…`pg19`) and the
 `postgresql-server-dev-NN` headers for your major. **PostgreSQL 12** builds from
 `crates/pg_extension/pg12` instead (`cd crates/pg_extension/pg12`, install
 `cargo-pgrx` `=0.13.1`, `--features pg12`): pgrx 0.19 dropped PG12, so it uses a

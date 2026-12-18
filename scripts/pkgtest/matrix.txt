@@ -17,9 +17,11 @@ deb       debian:12         14
 deb       ubuntu:24.04      16
 deb       ubuntu:24.04      17
 deb       ubuntu:24.04      18
+deb       ubuntu:24.04      19
 rpm       almalinux:8       12
 rpm       almalinux:8       16
 rpm       almalinux:9       14
 rpm       almalinux:9       18
+rpm       almalinux:9       19
 rpm       centos:7          12
 rpm       centos:7          15

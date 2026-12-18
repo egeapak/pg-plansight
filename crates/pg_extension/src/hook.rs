@@ -192,14 +192,71 @@ impl Drop for ActiveSnapshotGuard {
     }
 }
 
-/// `InstrAlloc` gained an `async_mode` parameter in PG14; PG12/13 take two args.
+/// `InstrAlloc` takes 2 args in PG12/13, 3 args (`async_mode`) in PG14–18,
+/// and 1 arg (`instrument_options`) in PG19+ (where per-node instrumentation
+/// split into `InstrAllocNode`).
 #[cfg(any(feature = "pg12", feature = "pg13"))]
 unsafe fn instr_alloc(n: i32, opts: i32) -> *mut pg_sys::Instrumentation {
     pg_sys::InstrAlloc(n, opts)
 }
-#[cfg(not(any(feature = "pg12", feature = "pg13")))]
+#[cfg(all(not(any(feature = "pg12", feature = "pg13")), not(feature = "pg19")))]
 unsafe fn instr_alloc(n: i32, opts: i32) -> *mut pg_sys::Instrumentation {
     pg_sys::InstrAlloc(n, opts, false)
+}
+#[cfg(feature = "pg19")]
+unsafe fn instr_alloc(_n: i32, opts: i32) -> *mut pg_sys::Instrumentation {
+    pg_sys::InstrAlloc(opts)
+}
+
+#[cfg(feature = "pg19")]
+extern "C" {
+    fn plansight_query_instr_ms(query_desc: *const pg_sys::QueryDesc) -> f64;
+}
+
+/// Allocate whole-query timer instrumentation if no other extension already did.
+/// Returns `true` when we allocated it (and therefore own capture at ExecutorEnd).
+unsafe fn ensure_query_timer(qd: &mut pg_sys::QueryDesc) -> bool {
+    if qd.estate.is_null() {
+        return false;
+    }
+    #[cfg(not(feature = "pg19"))]
+    let slot = &mut qd.totaltime;
+    #[cfg(feature = "pg19")]
+    let slot = &mut qd.query_instr;
+
+    if !slot.is_null() {
+        return false;
+    }
+    let t = prof_start();
+    let cxt = (*qd.estate).es_query_cxt;
+    let old = pg_sys::MemoryContextSwitchTo(cxt);
+    // The whole-query timer is independent of per-node instrumentation,
+    // so always allocate it with a timer — the `min_duration_ms` gate
+    // needs total duration even when track_timing drops per-node timing.
+    *slot = instr_alloc(1, pg_sys::InstrumentOption::INSTRUMENT_TIMER as i32);
+    pg_sys::MemoryContextSwitchTo(old);
+    prof_add(&PROF_START_NS, t);
+    true
+}
+
+/// Finalize and read whole-query duration in milliseconds, or `None` if no
+/// query-level timer instrumentation is present.
+unsafe fn finish_query_timer_ms(qd: &pg_sys::QueryDesc) -> Option<f64> {
+    #[cfg(not(feature = "pg19"))]
+    {
+        if qd.totaltime.is_null() {
+            return None;
+        }
+        pg_sys::InstrEndLoop(qd.totaltime);
+        Some((*qd.totaltime).total * 1000.0)
+    }
+    #[cfg(feature = "pg19")]
+    {
+        if qd.query_instr.is_null() {
+            return None;
+        }
+        Some(plansight_query_instr_ms(qd))
+    }
 }
 
 /// Lazily-created, long-lived (per-backend) memory context the plan render
@@ -411,18 +468,7 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
     let mut we_own = false;
     if want && !query_desc.is_null() {
         let qd = &mut *query_desc;
-        if qd.totaltime.is_null() && !qd.estate.is_null() {
-            let t = prof_start();
-            let cxt = (*qd.estate).es_query_cxt;
-            let old = pg_sys::MemoryContextSwitchTo(cxt);
-            // The whole-query timer is independent of per-node instrumentation,
-            // so always allocate it with a timer — the `min_duration_ms` gate
-            // needs `totaltime` even when track_timing drops per-node timing.
-            qd.totaltime = instr_alloc(1, pg_sys::InstrumentOption::INSTRUMENT_TIMER as i32);
-            pg_sys::MemoryContextSwitchTo(old);
-            prof_add(&PROF_START_NS, t);
-            we_own = true;
-        }
+        we_own = ensure_query_timer(qd);
     }
     // Keying by QueryDesc address pairs Start/End correctly for interleaved
     // cursor portals (see SAMPLE_MAP). A fresh QueryDesc at a previously-seen
@@ -501,12 +547,13 @@ unsafe fn maybe_capture(
         return;
     }
     let qd = &*query_desc;
-    if qd.totaltime.is_null() || qd.planstate.is_null() || qd.sourceText.is_null() {
+    if qd.planstate.is_null() || qd.sourceText.is_null() {
         return;
     }
     let t_gate = prof_start();
-    pg_sys::InstrEndLoop(qd.totaltime);
-    let duration_ms = (*qd.totaltime).total * 1000.0;
+    let Some(duration_ms) = finish_query_timer_ms(qd) else {
+        return;
+    };
     prof_add(&PROF_GATE_NS, t_gate);
     if duration_ms < GUC_MIN_DURATION_MS.get() {
         return;
