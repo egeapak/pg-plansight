@@ -7,7 +7,7 @@
 # behind `cfg(feature = "pg12")`. Keep `version` in lockstep with ../Cargo.toml.
 [package]
 name = "pg_plansight"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Cumulative auto_explain query statistics for PostgreSQL"
 license = "MIT"

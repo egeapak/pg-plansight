@@ -6,8 +6,8 @@ This guide covers installation of pg-plansight from pre-built packages for vario
 
 ### Debian/Ubuntu (.deb packages)
 
-Asset names carry a Debian revision after the version, so the file for 0.2.0 is
-`pg-plansight_0.2.0-1_amd64.deb` — not `pg-plansight_0.2.0_amd64.deb`. Substitute
+Asset names carry a Debian revision after the version, so the file for 0.3.0 is
+`pg-plansight_0.3.0-1_amd64.deb` — not `pg-plansight_0.3.0_amd64.deb`. Substitute
 the whole `<version>-1` string below, or copy the link from the
 [releases page](https://github.com/egeapak/pg-plansight/releases).
 
@@ -29,7 +29,7 @@ systemctl status pg-plansight-exporter.service
 
 ### RHEL/Fedora/CentOS (.rpm packages)
 
-RPM assets carry a release number too: `pg-plansight-0.2.0-1.x86_64.rpm`.
+RPM assets carry a release number too: `pg-plansight-0.3.0-1.x86_64.rpm`.
 
 ```bash
 # Download the appropriate package for your architecture

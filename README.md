@@ -135,8 +135,8 @@ extension — are in [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 The CLI and exporter are static binaries with no libc dependency; the extension
 needs glibc 2.17 or newer (RHEL/CentOS 7+, Debian 9+, Ubuntu 16.04+). Asset
-names carry a package revision after the version, so 0.2.0 ships as
-`pg-plansight_0.2.0-1_amd64.deb`:
+names carry a package revision after the version, so 0.3.0 ships as
+`pg-plansight_0.3.0-1_amd64.deb`:
 
 ```bash
 # Debian / Ubuntu

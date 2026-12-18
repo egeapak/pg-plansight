@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "pg-plansight-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "pg_plansight"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "chrono",

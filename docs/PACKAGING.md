@@ -64,10 +64,10 @@ cluster.
 
 ```bash
 # Debian/Ubuntu (PGDG):
-sudo dpkg -i postgresql-16-plansight_0.2.0-1_amd64.deb
+sudo dpkg -i postgresql-16-plansight_0.3.0-1_amd64.deb
 # RHEL/Rocky/Alma with PGDG (installs under /usr/pgsql-16, not the distro
 # postgresql's /usr/lib64/pgsql):
-sudo rpm -Uvh plansight_16-0.2.0-1.x86_64.rpm
+sudo rpm -Uvh plansight_16-0.3.0-1.x86_64.rpm
 
 # then enable + create (see below for why the restart):
 echo "shared_preload_libraries = 'pg_plansight'" | sudo tee -a /etc/postgresql/16/main/postgresql.conf
@@ -148,7 +148,9 @@ There are two distinct update paths — which one applies depends on whether the
    > `plansight.statements` and `plansight.query_histogram` to
    > `(fingerprint, database)` with xxh3 fingerprints, updates the summary and
    > timeline views, creates `plansight.metrics_window` and the
-   > `plansight.metrics*` views, and runs the configuration check. A script is
+   > `plansight.metrics*` views, and runs the configuration check.
+   > `sql/pg_plansight--0.2.0--0.3.0.sql` adds `plansight.query_drift` and the
+   > `plansight.drifting_queries` view, and runs the check again. A script is
    > required for *every* version bump, not only ones that change SQL:
    > `default_version` tracks the crate version, so without a path PostgreSQL
    > answers `ALTER EXTENSION … UPDATE` with "no update path from version X to

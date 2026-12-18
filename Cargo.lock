@@ -2997,7 +2997,7 @@ dependencies = [
 
 [[package]]
 name = "pg-plansight"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "pg-plansight-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "approx",
@@ -3067,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "pg-plansight-exporter"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3101,10 +3101,10 @@ dependencies = [
 
 [[package]]
 name = "pg-plansight-ml-llm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "pg-plansight-core",
  "rayon",
  "xxhash-rust",
@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "pg-plansight-pg-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rustls",
@@ -3125,7 +3125,7 @@ dependencies = [
 
 [[package]]
 name = "pg-plansight-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arrow-array",
