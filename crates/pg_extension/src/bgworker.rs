@@ -8,9 +8,7 @@
 //! the next tick).
 
 use crate::aggregate::aggregate_captures;
-use crate::{
-    capture_mode, ring, CaptureMode, GUC_DATABASE, GUC_FLUSH_INTERVAL, GUC_LOG_PATH,
-};
+use crate::{capture_mode, ring, CaptureMode, GUC_DATABASE, GUC_FLUSH_INTERVAL, GUC_LOG_PATH};
 use pg_plansight_core::ml::{
     DriftConfig, DriftModel, FeatureVector, SERIALIZED_LEN as DRIFT_MODEL_SERIALIZED_LEN,
 };
@@ -169,7 +167,7 @@ fn drain_hook_ring() {
 
 /// One flush: read new complete log entries, aggregate, persist, advance offset.
 /// All SPI work runs in the surrounding `BackgroundWorker::transaction`.
-fn flush_cycle(path: &str) -> Result<(i64, Vec<((String, String), DriftModel)>), spi::Error> {
+fn flush_cycle(path: &str) -> Result<(i64, StagedDrift), spi::Error> {
     Spi::connect_mut(|client| {
         let offset = current_offset(client, path)?;
         let (text, new_offset) = match read_new_complete(path, offset) {
@@ -194,8 +192,7 @@ fn flush_cycle(path: &str) -> Result<(i64, Vec<((String, String), DriftModel)>),
             crate::server_log_line_prefix(),
         );
         let mut staged = Vec::new();
-        let written =
-            crate::persist_rows_with_drift_cache(client, &rows, true, &mut staged)?;
+        let written = crate::persist_rows_with_drift_cache(client, &rows, true, &mut staged)?;
         store_offset(client, path, new_offset)?;
         Ok((written, staged))
     })
@@ -289,6 +286,10 @@ fn is_entry_header(line: &[u8]) -> bool {
 
 // ---- Worker-local bounded DriftModel cache & persistence -------------------
 
+/// Drift models updated in the current transaction, keyed by
+/// `(fingerprint, resolved_database)`; committed to the cache after the commit.
+pub(crate) type StagedDrift = Vec<((String, String), DriftModel)>;
+
 const DRIFT_SELECT_SQL: &str = r#"
 SELECT model_blob
 FROM plansight.query_drift
@@ -306,6 +307,8 @@ ON CONFLICT (fingerprint, database) DO UPDATE SET
     n_updates   = EXCLUDED.n_updates,
     model_blob  = EXCLUDED.model_blob,
     updated_at  = now()
+WHERE plansight.query_drift.n_updates = $7
+RETURNING 1
 "#;
 
 /// Bounded FIFO cache of per-query [`DriftModel`]s, keyed by
@@ -382,18 +385,11 @@ pub(crate) fn clear_drift_cache() {
 /// `plansight_reset()` bumped the generation while the transaction was in
 /// flight, the cache is invalidated and the pre-reset staged entries are
 /// discarded.
-pub(crate) fn commit_staged_drift(
-    staged: Vec<((String, String), DriftModel)>,
-    start_gen: u64,
-) {
+pub(crate) fn commit_staged_drift(staged: StagedDrift, start_gen: u64) {
     commit_staged_drift_with_gen(staged, start_gen, ring::drift_reset_gen());
 }
 
-fn commit_staged_drift_with_gen(
-    staged: Vec<((String, String), DriftModel)>,
-    start_gen: u64,
-    current_gen: u64,
-) {
+fn commit_staged_drift_with_gen(staged: StagedDrift, start_gen: u64, current_gen: u64) {
     if staged.is_empty() {
         return;
     }
@@ -443,8 +439,9 @@ fn load_or_init_drift_model(
 /// updated score and serialized model blob into `plansight.query_drift`.
 ///
 /// Runs inside `persist_rows_with_drift_cache` (deterministic
-/// `(fingerprint, database)` order, strictly outside any executor C-hook). Uses
-/// a stack-allocated buffer for zero-allocation serialization. Never mutates
+/// `(fingerprint, database)` order). That is outside the executor hooks for the
+/// background worker and `plansight_ingest`, but inside ExecutorEnd in
+/// synchronous capture mode. Uses a stack-allocated buffer for zero-allocation serialization. Never mutates
 /// `DRIFT_CACHE` mid-transaction: when `use_cache` is true, updated models are
 /// pushed to `staged` so the caller can commit them only after the transaction
 /// succeeds. When `use_cache` is false (manual `plansight_ingest` / synchronous
@@ -456,7 +453,7 @@ pub(crate) fn update_and_persist_drift(
     current_database: Option<&str>,
     fv: &FeatureVector,
     use_cache: bool,
-    staged: &mut Vec<((String, String), DriftModel)>,
+    staged: &mut StagedDrift,
 ) -> Result<(), spi::Error> {
     let resolved_db = resolve_cache_database(database, current_database);
     let cache_key = (fingerprint.to_string(), resolved_db.to_string());
@@ -479,27 +476,53 @@ pub(crate) fn update_and_persist_drift(
         load_or_init_drift_model(client, fingerprint, database)?
     };
 
-    let out = model.step(fv, &DriftConfig::default());
-    let mut blob = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
-    model.encode(&mut blob);
+    // Optimistic concurrency: `plansight_ingest` and synchronous-mode backends
+    // write the same rows as the worker, so a model from the worker's cache (or
+    // one read before a concurrent writer committed) can be stale. The upsert
+    // only overwrites the row it was derived from (same `n_updates`). On a
+    // mismatch, reload the current model from the table and step that instead,
+    // so no other writer's update is lost.
+    let mut reloaded = false;
+    loop {
+        let expected_updates = i64::from(model.n_updates);
+        let mut next = model.clone();
+        let out = next.step(fv, &DriftConfig::default());
+        let mut blob = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
+        next.encode(&mut blob);
 
-    client.update(
-        DRIFT_UPSERT_SQL,
-        None,
-        &[
-            fingerprint.into(),
-            database.into(),
-            f64::from(out.score).into(),
-            out.top_feature.as_str().into(),
-            i64::from(model.n_updates).into(),
-            blob.as_slice().into(),
-        ],
-    )?;
+        let written = client.update(
+            DRIFT_UPSERT_SQL,
+            None,
+            &[
+                fingerprint.into(),
+                database.into(),
+                f64::from(out.score).into(),
+                out.top_feature.as_str().into(),
+                i64::from(next.n_updates).into(),
+                blob.as_slice().into(),
+                expected_updates.into(),
+            ],
+        )?;
 
-    if use_cache {
-        staged.push((cache_key, model));
+        if written.is_empty() && !reloaded {
+            // Another writer advanced the row. The INSERT .. ON CONFLICT took
+            // the row lock, so this read sees the committed winner.
+            model = load_or_init_drift_model(client, fingerprint, database)?;
+            reloaded = true;
+            continue;
+        }
+        if written.is_empty() {
+            // Lost the race twice in one transaction: skip this observation
+            // rather than overwrite the other writer. Nothing is staged, so the
+            // worker cache reloads this row next time.
+            return Ok(());
+        }
+
+        if use_cache {
+            staged.push((cache_key, next));
+        }
+        return Ok(());
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -596,8 +619,14 @@ mod tests {
     #[test]
     fn resolve_cache_database_unifies_none_with_current_database() {
         assert_eq!(resolve_cache_database(None, Some("appdb")), "appdb");
-        assert_eq!(resolve_cache_database(Some("appdb"), Some("appdb")), "appdb");
-        assert_eq!(resolve_cache_database(Some("other"), Some("appdb")), "other");
+        assert_eq!(
+            resolve_cache_database(Some("appdb"), Some("appdb")),
+            "appdb"
+        );
+        assert_eq!(
+            resolve_cache_database(Some("other"), Some("appdb")),
+            "other"
+        );
         assert_eq!(resolve_cache_database(None, None), "");
     }
 

@@ -155,7 +155,7 @@ pub fn quantize_row_q8_0(src: &[f32], dst: &mut [BlockQ8_0]) {
         "quantize_row_q8_0 output block count mismatch"
     );
 
-    for (chunk, out_block) in src.chunks_exact(QK8_0).zip(dst.iter_mut()) {
+    for (chunk, out_block) in src.as_chunks::<QK8_0>().0.iter().zip(dst.iter_mut()) {
         let mut amax = 0.0f32;
         for &v in chunk {
             let av = v.abs();
@@ -195,7 +195,7 @@ pub fn quantize_row_q4_0(src: &[f32], dst: &mut [BlockQ4_0]) {
         "quantize_row_q4_0 output block count mismatch"
     );
 
-    for (chunk, out_block) in src.chunks_exact(QK4_0).zip(dst.iter_mut()) {
+    for (chunk, out_block) in src.as_chunks::<QK4_0>().0.iter().zip(dst.iter_mut()) {
         let mut amax = 0.0f32;
         let mut max_val = 0.0f32;
         for &v in chunk {
@@ -223,7 +223,7 @@ pub fn quantize_row_q4_0(src: &[f32], dst: &mut [BlockQ4_0]) {
 /// Dequantize a row of `Q4_0` blocks into `f32`.
 pub fn dequantize_row_q4_0(src: &[BlockQ4_0], dst: &mut [f32]) {
     assert_eq!(dst.len(), src.len() * QK4_0);
-    for (block, out_chunk) in src.iter().zip(dst.chunks_exact_mut(QK4_0)) {
+    for (block, out_chunk) in src.iter().zip(dst.as_chunks_mut::<QK4_0>().0) {
         let d = f16_to_f32(block.d);
         for j in 0..16 {
             let q0 = (block.qs[j] & 0x0F) as i32 - 8;
@@ -237,7 +237,7 @@ pub fn dequantize_row_q4_0(src: &[BlockQ4_0], dst: &mut [f32]) {
 /// Dequantize a row of `Q8_0` blocks into `f32`.
 pub fn dequantize_row_q8_0(src: &[BlockQ8_0], dst: &mut [f32]) {
     assert_eq!(dst.len(), src.len() * QK8_0);
-    for (block, out_chunk) in src.iter().zip(dst.chunks_exact_mut(QK8_0)) {
+    for (block, out_chunk) in src.iter().zip(dst.as_chunks_mut::<QK8_0>().0) {
         let d = f16_to_f32(block.d);
         for (out, &q) in out_chunk.iter_mut().zip(block.qs.iter()) {
             *out = (q as f32) * d;
@@ -261,7 +261,7 @@ pub fn blocks_q4_0_from_bytes(bytes: &[u8]) -> Option<Vec<BlockQ4_0>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 18);
-    for chunk in bytes.chunks_exact(18) {
+    for chunk in bytes.as_chunks::<18>().0 {
         let d = u16::from_le_bytes([chunk[0], chunk[1]]);
         let mut qs = [0u8; 16];
         qs.copy_from_slice(&chunk[2..18]);
@@ -288,7 +288,7 @@ pub fn blocks_q8_0_from_bytes(bytes: &[u8]) -> Option<Vec<BlockQ8_0>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 34);
-    for chunk in bytes.chunks_exact(34) {
+    for chunk in bytes.as_chunks::<34>().0 {
         let d = u16::from_le_bytes([chunk[0], chunk[1]]);
         let mut qs = [0i8; 32];
         for (j, &byte) in chunk[2..34].iter().enumerate() {
@@ -314,7 +314,7 @@ pub fn f32_slice_from_bytes(bytes: &[u8]) -> Option<Vec<f32>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Some(out)

@@ -1808,7 +1808,7 @@ fn read_finite_f32s(
     let slice = &payload[*cursor..end];
     *cursor = end;
     let mut out = Vec::with_capacity(count);
-    for chunk in slice.chunks_exact(4) {
+    for chunk in slice.as_chunks::<4>().0 {
         let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if !v.is_finite() {
             return Err(LoraError::NonFiniteWeight(name));

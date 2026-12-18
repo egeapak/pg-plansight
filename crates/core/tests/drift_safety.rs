@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::{TimeZone, Utc};
 use pg_plansight_core::ml::{
-    D_ACTIVE, D_PAD, DecodeError, DriftConfig, DriftFeature, DriftModel, FeatureVector,
-    SERIALIZED_LEN, compute_plan_topology_hash, extract_features_from_parts, step_scalar,
-    step_simd,
+    D_ACTIVE, D_PAD, DecodeError, DriftConfig, DriftFeature, DriftModel, DriftOutput,
+    FeatureVector, SERIALIZED_LEN, compute_plan_topology_hash, extract_features_from_parts,
+    step_scalar, step_simd,
 };
 use pg_plansight_core::plan_parser::PlanParser;
 
@@ -175,8 +175,8 @@ fn simd_matches_scalar_oracle_differentially() {
         mask: [1.0; D_PAD],
         topology_hash: 1,
     };
-    for i in 0..D_ACTIVE {
-        fv.values[i] = 1.25 - (i as f32) * 0.15;
+    for (i, v) in fv.values.iter_mut().take(D_ACTIVE).enumerate() {
+        *v = 1.25 - (i as f32) * 0.15;
     }
     let oa = step_simd(&mut a, &fv, &cfg);
     let ob = step_scalar(&mut b, &fv, &cfg);
@@ -202,8 +202,8 @@ fn codec_roundtrip_and_corruption_rejection() {
         mask: [1.0; D_PAD],
         topology_hash: 0xABCD,
     };
-    for i in 0..D_ACTIVE {
-        fv.values[i] = (i as f32) * 0.2;
+    for (i, v) in fv.values.iter_mut().take(D_ACTIVE).enumerate() {
+        *v = (i as f32) * 0.2;
     }
     for _ in 0..40 {
         model.step(&fv, &cfg);
@@ -366,6 +366,67 @@ fn transient_spike_recovers_crisply_on_first_healthy_step() {
         "expected crisp recovery after transient spike, got score={}",
         recovered.score
     );
+}
+
+#[test]
+fn sustained_level_shift_rebaselines_instead_of_freezing_forever() {
+    let cfg = DriftConfig::default();
+    let run = |stepper: fn(&mut DriftModel, &FeatureVector, &DriftConfig) -> DriftOutput| {
+        let mut model = DriftModel::new(606);
+        let mut fv = FeatureVector {
+            values: [0.0; D_PAD],
+            mask: [1.0; D_PAD],
+            topology_hash: 0xAAA1,
+        };
+        fv.mask[14] = 0.0;
+        fv.mask[15] = 0.0;
+        let set = |fv: &mut FeatureVector, t: u32, base: f32| {
+            let jitter = ((t % 7) as f32 - 3.0) * 0.015;
+            fv.values[DriftFeature::LogMeanMs as usize] = base + jitter;
+            fv.values[DriftFeature::LogP95Ms as usize] = base + 0.3 + jitter;
+            fv.values[DriftFeature::SharedHitRatio as usize] = 0.98;
+        };
+        for t in 0..100u32 {
+            set(&mut fv, t, 2.3);
+            stepper(&mut model, &fv, &cfg);
+        }
+
+        // Permanent shift: the table grew and the query is now ~15x slower, with a new plan.
+        fv.topology_hash = 0xBBB2;
+        let mut first_shift_score = 0.0f32;
+        let mut last = None;
+        for t in 0..1_000u32 {
+            set(&mut fv, t, 5.0);
+            let out = stepper(&mut model, &fv, &cfg);
+            if t == 0 {
+                first_shift_score = out.score;
+            }
+            last = Some(out);
+        }
+        (first_shift_score, last.unwrap(), model)
+    };
+
+    for (name, stepper) in [
+        (
+            "simd",
+            step_simd as fn(&mut DriftModel, &FeatureVector, &DriftConfig) -> DriftOutput,
+        ),
+        ("scalar", step_scalar),
+    ] {
+        let (first, last, model) = run(stepper);
+        assert!(first >= 0.95, "{name}: shift must alert first, got {first}");
+        assert!(
+            last.score < 0.5,
+            "{name}: a sustained shift must re-baseline, still scoring {}",
+            last.score
+        );
+        assert!(
+            !last.plan_flipped,
+            "{name}: new plan must become the baseline"
+        );
+        assert_eq!(model.dominant_topology, 0xBBB2, "{name}");
+        assert_eq!(model.frozen_streak, 0, "{name}");
+    }
 }
 
 #[test]

@@ -6,10 +6,9 @@ use std::cell::Cell;
 
 use pg_plansight_core::analysis::engine::AnalysisEngine;
 use pg_plansight_core::analysis::ranker::{
-    BLOCK_BYTE_SIZE, FEATURE_SCHEMA_HASH, FeatureExtractor, NUM_FEATURES, NUM_LEAVES,
-    ObliviousGbdtModel, ObliviousTreeBlock8, RankerCodecError, RankerFeature, RankerMode,
-    TREE_DEPTH, TREES_PER_BLOCK, eval_simd, heuristic_score, score_and_rank_reports,
-    score_and_rank_reports_with_model,
+    BLOCK_BYTE_SIZE, FEATURE_SCHEMA_HASH, FeatureExtractor, NUM_FEATURES, ObliviousGbdtModel,
+    ObliviousTreeBlock8, RankerCodecError, RankerFeature, RankerMode, TREE_DEPTH, TREES_PER_BLOCK,
+    eval_simd, heuristic_score, score_and_rank_reports, score_and_rank_reports_with_model,
 };
 use pg_plansight_core::analysis::{
     AnalysisContext, AnalysisReport, Analyzer, Finding, FindingType, NodePath, Severity,
@@ -72,10 +71,8 @@ fn make_deterministic_model(num_blocks: usize, seed: u64) -> ObliviousGbdtModel 
                 block.thresholds[d][lane] = (next_f32_unit(&mut rng) - 0.5) * 8.0;
             }
         }
-        for leaf in 0..NUM_LEAVES {
-            for lane in 0..TREES_PER_BLOCK {
-                block.leaf_values[leaf][lane] = (next_f32_unit(&mut rng) - 0.5) * 0.25;
-            }
+        for v in block.leaf_values.iter_mut().flatten() {
+            *v = (next_f32_unit(&mut rng) - 0.5) * 0.25;
         }
         blocks.push(block);
     }

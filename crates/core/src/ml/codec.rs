@@ -95,7 +95,9 @@ pub fn encode(model: &DriftModel, out: &mut [u8; SERIALIZED_LEN]) {
     write_u16(out, &mut pos, model.topology_votes);
     write_u16(out, &mut pos, model.seen_mask);
     write_u64(out, &mut pos, model.dominant_topology);
-    write_bytes(out, &mut pos, &[0u8; 8]);
+    // Was 8 reserved zero bytes in early blobs, so those decode with a zero streak.
+    write_u16(out, &mut pos, model.frozen_streak);
+    write_bytes(out, &mut pos, &[0u8; 6]);
 
     debug_assert_eq!(pos, CHECKSUM_OFFSET);
     let checksum = xxh3_64(&out[..CHECKSUM_OFFSET]);
@@ -184,6 +186,7 @@ pub fn decode(bytes: &[u8]) -> Result<DriftModel, DecodeError> {
     let topology_votes = read_u16(bytes, &mut pos);
     let seen_mask = read_u16(bytes, &mut pos);
     let dominant_topology = read_u64(bytes, &mut pos);
+    let frozen_streak = read_u16(bytes, &mut pos);
 
     Ok(DriftModel {
         w1,
@@ -199,7 +202,8 @@ pub fn decode(bytes: &[u8]) -> Result<DriftModel, DecodeError> {
         topology_votes,
         seen_mask,
         dominant_topology,
-        _tail_pad: [0; 8],
+        frozen_streak,
+        _tail_pad: [0; 6],
     })
 }
 

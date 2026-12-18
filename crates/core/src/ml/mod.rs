@@ -130,8 +130,13 @@ pub struct DriftConfig {
     pub drift_weight: f32,
     /// Score threshold above which learning rate is damped to 10% (default `0.25`).
     pub gate_warn: f32,
-    /// Score threshold above which slow baseline & AE weights freeze completely (default `0.75`).
+    /// Score threshold above which slow baseline & AE weights freeze (default `0.75`), until
+    /// `freeze_release_steps` consecutive frozen observations release the freeze.
     pub gate_freeze: f32,
+    /// Consecutive frozen observations after which a sustained shift (new data
+    /// volume, new index, new plan) is accepted as the new baseline and learning
+    /// resumes at full rate (default `48`; `0` disables the release).
+    pub freeze_release_steps: u16,
     /// Minimum variance floor preventing division-by-zero on constant features (default `1e-4`).
     pub min_var: f32,
 }
@@ -150,6 +155,7 @@ impl Default for DriftConfig {
             drift_weight: 0.3,
             gate_warn: 0.25,
             gate_freeze: 0.75,
+            freeze_release_steps: 48,
             min_var: 1e-4,
         }
     }
@@ -235,8 +241,12 @@ pub struct DriftModel {
     pub seen_mask: u16,
     /// Dominant baseline plan topology hash (`0` until first plan observed).
     pub dominant_topology: u64,
+    /// Consecutive observations scored at or above `gate_freeze` (learning frozen).
+    /// Once it reaches [`DriftConfig::freeze_release_steps`], the model treats the
+    /// shift as the new normal and re-baselines instead of staying frozen forever.
+    pub frozen_streak: u16,
     /// Tail padding to keep `size_of::<DriftModel>() == 1344` (multiple of 32).
-    pub _tail_pad: [u8; 8],
+    pub _tail_pad: [u8; 6],
 }
 
 impl DriftModel {
@@ -282,7 +292,8 @@ impl DriftModel {
             topology_votes: 0,
             seen_mask: 0,
             dominant_topology: 0,
-            _tail_pad: [0; 8],
+            frozen_streak: 0,
+            _tail_pad: [0; 6],
         }
     }
 

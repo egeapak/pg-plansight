@@ -521,10 +521,7 @@ mod tests {
 
         // Findings in plan_analysis JSONB must carry impact_score and impact_rank,
         // and summary.top_issues must be ranked by impact.
-        let analysis = row
-            .plan_analysis
-            .as_ref()
-            .expect("plan_analysis populated");
+        let analysis = row.plan_analysis.as_ref().expect("plan_analysis populated");
         let reports = analysis["reports"]
             .as_array()
             .expect("reports array present");
@@ -551,7 +548,10 @@ mod tests {
         for pair in top_issues.windows(2) {
             let s0 = pair[0]["impact_score"].as_f64().unwrap();
             let s1 = pair[1]["impact_score"].as_f64().unwrap();
-            assert!(s0 >= s1, "top_issues not sorted by impact_score DESC: {s0} < {s1}");
+            assert!(
+                s0 >= s1,
+                "top_issues not sorted by impact_score DESC: {s0} < {s1}"
+            );
         }
     }
 

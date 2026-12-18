@@ -117,13 +117,23 @@ fn calibrate_score(model: &DriftModel, raw_error: f32, cfg: &DriftConfig) -> (f3
 }
 
 /// Compute anti-poisoning gate factor `g_t ∈ {0.0, 0.1, 1.0}`.
+///
+/// A score at or above `gate_freeze` freezes learning so a transient spike can't
+/// poison the baseline. A freeze that lasts `freeze_release_steps` consecutive
+/// observations is a sustained shift, not a spike: learning resumes at full rate
+/// so the model re-baselines instead of reporting drift forever.
 #[inline(always)]
-fn learning_gate(ready: bool, score: f32, cfg: &DriftConfig) -> f32 {
+fn learning_gate(model: &mut DriftModel, ready: bool, score: f32, cfg: &DriftConfig) -> f32 {
     if !ready || score < cfg.gate_warn {
+        model.frozen_streak = 0;
         1.0
     } else if score < cfg.gate_freeze {
+        model.frozen_streak = 0;
         0.1
+    } else if cfg.freeze_release_steps > 0 && model.frozen_streak >= cfg.freeze_release_steps {
+        1.0
     } else {
+        model.frozen_streak = model.frozen_streak.saturating_add(1);
         0.0
     }
 }
@@ -376,7 +386,7 @@ fn step_kernel_simd<S: Simd>(
 
     // 5. Calibrate score BEFORE mutating weights or slow baseline (anti-poisoning).
     let (z_score, score, ready) = calibrate_score(model, raw_error, cfg);
-    let gate = learning_gate(ready, score, cfg);
+    let gate = learning_gate(model, ready, score, cfg);
 
     // 6. Gated fused backprop + weight update.
     if gate > 0.0 && model.n_updates > 0 && active_all > 0.0 {
@@ -551,7 +561,7 @@ pub fn step_scalar(model: &mut DriftModel, fv: &FeatureVector, cfg: &DriftConfig
 
     // 5. Calibrate score.
     let (z_score, score, ready) = calibrate_score(model, raw_error, cfg);
-    let gate = learning_gate(ready, score, cfg);
+    let gate = learning_gate(model, ready, score, cfg);
 
     // 6. Gated backprop + weight update.
     if gate > 0.0 && model.n_updates > 0 && active_all > 0.0 {

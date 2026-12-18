@@ -130,7 +130,13 @@ jobs:
         # (testcontainers -> bollard -> rustls/ring) is the expensive part, and
         # a second run would rebuild all of it to exercise the same scanners.
         # The no-default-features configuration is already covered on x86_64.
-        run: cargo test --target aarch64-unknown-linux-gnu -p pg-plansight-core -p pg-plansight-ml-llm --all-features --lib
+        # The SIMD-vs-scalar differential tests for the drift detector, impact
+        # ranker and LLM kernels are integration tests, so `--lib` alone would
+        # compile the NEON kernels without checking them against the reference.
+        run: >-
+          cargo test --target aarch64-unknown-linux-gnu
+          -p pg-plansight-core -p pg-plansight-ml-llm --all-features
+          --lib --test drift_safety --test ranker_safety --test llm_engine_tests
 
       # A third architecture with neither back-end, so the scalar dispatch arm
       # is compiled by something on every PR. i686 is `target_arch = "x86"`,

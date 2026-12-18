@@ -138,7 +138,7 @@ pub(crate) static GUC_CAPTURE_PLAN: GucSetting<bool> = GucSetting::<bool>::new(t
 /// `random` when the queryId is unavailable (PG12/PG13, or compute_query_id off).
 pub(crate) static GUC_SAMPLE_BY: StringGuc = string_guc(Some(c"random"));
 /// Enable online multivariate drift detection (`plansight.query_drift`) during
-/// background-worker and manual-ingest persistence. On by default.
+/// background-worker, manual-ingest, and synchronous hook-mode persistence. On by default.
 pub(crate) static GUC_DRIFT_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
 
 /// Sampling strategy parsed from `plansight.sample_by`.
@@ -349,7 +349,8 @@ pub extern "C-unwind" fn _PG_init() {
         c"plansight.drift_enabled",
         c"Enable online multivariate drift detection during persistence.",
         c"On by default. Updates per-query autoencoder drift models in \
-          plansight.query_drift outside the executor hot path.",
+          plansight.query_drift. In hook mode with plansight.synchronous on, this \
+          adds a model read and upsert per captured query at ExecutorEnd.",
         &GUC_DRIFT_ENABLED,
         GucContext::Sighup,
         GucFlags::default(),
@@ -513,7 +514,7 @@ pub(crate) fn persist_rows_with_drift_cache(
     client: &mut pgrx::spi::SpiClient<'_>,
     rows: &[StatRow],
     use_cache: bool,
-    staged: &mut Vec<((String, String), pg_plansight_core::ml::DriftModel)>,
+    staged: &mut bgworker::StagedDrift,
 ) -> Result<i64, spi::Error> {
     // Lock rows in a deterministic (fingerprint-sorted) order. The input order
     // is HashMap-nondeterministic, so two concurrent writers — e.g. a
@@ -531,7 +532,21 @@ pub(crate) fn persist_rows_with_drift_cache(
         .map(|elapsed| elapsed.as_secs_f64())
         .unwrap_or(0.0)
         - f64::from(GUC_METRICS_WINDOW_MINUTES.get()) * 60.0;
-    let drift_enabled = GUC_DRIFT_ENABLED.get();
+    // Skip drift when the table is missing: the binary can be newer than the
+    // installed extension SQL (shared library upgraded, ALTER EXTENSION UPDATE
+    // not run yet). Failing here would abort the whole persist and stop
+    // statistics ingestion, not only drift.
+    let drift_enabled = GUC_DRIFT_ENABLED.get()
+        && ordered.iter().any(|r| r.drift_features.is_some())
+        && client
+            .select(
+                "SELECT to_regclass('plansight.query_drift') IS NOT NULL",
+                Some(1),
+                &[],
+            )?
+            .first()
+            .get::<bool>(1)?
+            .unwrap_or(false);
     // Resolve `database = None` (hook captures) to the actual current database
     // once per flush so hook and log/ingest captures share the same drift cache key.
     let current_db: Option<String> = if drift_enabled

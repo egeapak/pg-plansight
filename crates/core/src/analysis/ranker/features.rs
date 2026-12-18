@@ -12,6 +12,9 @@ use crate::{JoinType, NodeType, ParsedPlan, PlanNode, ScanType, UtilityType};
 /// Fixed width of the ranker feature vector (4 × 8 lanes for SIMD alignment).
 pub const NUM_FEATURES: usize = 32;
 
+// The SIMD and scalar evaluators bound feature indices with `& (NUM_FEATURES - 1)`.
+const _: () = assert!(NUM_FEATURES.is_power_of_two());
+
 /// Stable FNV-1a 64-bit schema hash over the ordered 32 feature names and schema version.
 ///
 /// Any reordering or semantic change to [`RankerFeature`] changes this constant so

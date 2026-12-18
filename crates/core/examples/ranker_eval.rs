@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use pg_plansight_core::analysis::engine::{AnalysisEngineBuilder, EngineConfig};
 use pg_plansight_core::analysis::ranker::{
-    FEATURE_SCHEMA_HASH, FeatureExtractor, NUM_FEATURES, NUM_LEAVES, ObliviousGbdtModel,
-    ObliviousTreeBlock8, RankerFeature, RankerMode, TREE_DEPTH, TREES_PER_BLOCK, eval_simd,
+    FEATURE_SCHEMA_HASH, FeatureExtractor, NUM_FEATURES, ObliviousGbdtModel, ObliviousTreeBlock8,
+    RankerFeature, RankerMode, TREE_DEPTH, TREES_PER_BLOCK, eval_simd,
 };
 use pg_plansight_core::analysis::{AnalysisContext, Finding, WorkloadImpactContext};
 use pg_plansight_core::plan_parser::PlanParser;
@@ -252,10 +252,8 @@ fn build_128_tree_model() -> ObliviousGbdtModel {
                 block.thresholds[d][lane] = (next_f32(&mut rng) - 0.5) * 4.0;
             }
         }
-        for leaf in 0..NUM_LEAVES {
-            for lane in 0..TREES_PER_BLOCK {
-                block.leaf_values[leaf][lane] = (next_f32(&mut rng) - 0.5) * 0.2;
-            }
+        for v in block.leaf_values.iter_mut().flatten() {
+            *v = (next_f32(&mut rng) - 0.5) * 0.2;
         }
         blocks.push(block);
     }
