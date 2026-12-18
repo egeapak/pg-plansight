@@ -168,7 +168,7 @@ pub(crate) fn query_hash(query: &str) -> u64 {
 /// bare fingerprint; otherwise the database is appended, so one statement in two
 /// databases forms two groups. The key is internal: public ids come from
 /// [`ProcessedQuery::fingerprint`], never from the key.
-pub(crate) fn group_key(fingerprint: &str, database: &str) -> String {
+pub fn group_key(fingerprint: &str, database: &str) -> String {
     format!("{fingerprint}\u{1f}{database}")
 }
 

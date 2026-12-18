@@ -22,6 +22,8 @@ path = "src/main.rs"
 # Version alongside the path so these crates are actually publishable:
 # crates.io rejects path-only dependencies.
 pg-plansight-core = { path = "../core", version = "0.2.0" }
+pg-plansight-storage = { path = "../storage", version = "0.2.0" }
+pg-plansight-pg-client = { path = "../pg-client", version = "0.2.0" }
 
 # TUI dependencies
 arboard = { workspace = true }
@@ -37,6 +39,8 @@ chrono = { workspace = true }
 hashbrown = { workspace = true }
 rayon = { workspace = true }
 anyhow = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
 textwrap = "0.16.4"
 regex = { workspace = true }
 

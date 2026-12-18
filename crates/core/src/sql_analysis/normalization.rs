@@ -6,7 +6,7 @@
 use crate::analysis::consolidated_config::NormalizationConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{Expr, Statement, Value, visit_expressions_mut};
+use sqlparser::ast::{Expr, InTarget, Statement, Value, visit_expressions_mut};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
@@ -173,7 +173,10 @@ impl QueryNormalizer {
             if self.truncated {
                 return ControlFlow::<()>::Continue(());
             }
-            if let Expr::InList { list, .. } = expr
+            if let Expr::In {
+                target: InTarget::List(list),
+                ..
+            } = expr
                 && list.len() > 1
                 && list.iter().all(
                     |item| matches!(item, Expr::Value(v) if self.should_normalize_value(&v.value)),

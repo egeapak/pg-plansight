@@ -116,24 +116,37 @@ impl App {
     pub async fn start_from_import(mut self, import_path: PathBuf) -> io::Result<()> {
         use super::state::results_state::ResultsState;
         use pg_plansight_core::AnalysisExport;
+        use pg_plansight_storage::{IndexedParquetStore, is_bundle_dir};
 
-        // Load the export file
-        let export = AnalysisExport::from_file(&import_path)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let state = if is_bundle_dir(&import_path) {
+            let store = IndexedParquetStore::open(&import_path)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            ResultsState::from_store(Box::new(store))
+        } else {
+            // Load legacy JSON v1-v3 export file
+            let export = AnalysisExport::from_file(&import_path)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        // Convert to processed queries (std::HashMap)
-        let processed_queries = export.to_processed_queries();
+            let processed_queries = export.to_processed_queries();
+            let processed_queries: hashbrown::HashMap<_, _> =
+                processed_queries.into_iter().collect();
 
-        // Convert std::HashMap to hashbrown::HashMap
-        let processed_queries: hashbrown::HashMap<_, _> = processed_queries.into_iter().collect();
+            ResultsState::from_imported_data(
+                processed_queries,
+                Some(export.analysis_period.start),
+                Some(export.analysis_period.end),
+            )
+        };
 
-        // Create results state directly from imported data
-        let state = ResultsState::from_imported_data(
-            processed_queries,
-            Some(export.analysis_period.start),
-            Some(export.analysis_period.end),
-        );
+        self.run(Box::new(state)).await
+    }
 
+    pub async fn start_from_store(
+        mut self,
+        store: Box<dyn pg_plansight_storage::QueryStore>,
+    ) -> io::Result<()> {
+        use super::state::results_state::ResultsState;
+        let state = ResultsState::from_store(store);
         self.run(Box::new(state)).await
     }
 

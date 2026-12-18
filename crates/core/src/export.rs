@@ -133,7 +133,7 @@ pub struct SerializableHourlyMetrics {
 /// a reliable signal that nothing was substituted. A genuinely literal-free
 /// statement (`SELECT now()`) also has no placeholder and is dropped — that is
 /// the safe direction to err in.
-fn looks_parameterised(normalized: &str) -> bool {
+pub fn looks_parameterised(normalized: &str) -> bool {
     let bytes = normalized.as_bytes();
     let mut i = 0;
     let mut in_single_quote = false;
