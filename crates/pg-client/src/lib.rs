@@ -73,13 +73,16 @@ pub fn tls_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect> {
             roots.len()
         );
     }
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("selecting TLS protocol versions")?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // rustls 0.23.48 deprecates the ring provider because ring has no
+    // post-quantum key exchange. We keep ring on purpose (see the rustls entry
+    // in crates/exporter/Cargo.toml). Moving to aws-lc-rs is a separate change.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .context("selecting TLS protocol versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
 }
 
