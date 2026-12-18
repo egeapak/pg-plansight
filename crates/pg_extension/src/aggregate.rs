@@ -2,12 +2,11 @@
 //! rows the extension persists. Pure Rust: no Postgres calls happen here, so it
 //! is safe to run on the single backend thread.
 
-use pg_plansight_core::analysis::analyzers::{
-    BufferWalAnalyzer, EstimationHealthAnalyzer, FilterEfficiencyAnalyzer, IndexEfficiencyAnalyzer,
-    IndexUsageAnalyzer, JoinAnalyzer, PlanShapeAnalyzer, QueryPatternAnalyzer,
-    RowEstimationAnalyzer, ScanAnalyzer, SortMemoryAnalyzer, StartupCostAnalyzer,
+use pg_plansight_core::analysis::{
+    engine::{AnalysisEngine, AnalysisEngineBuilder},
+    AnalysisContext, WorkloadImpactContext,
 };
-use pg_plansight_core::analysis::{engine::AnalysisEngineBuilder, AnalysisContext};
+use pg_plansight_core::ml::FeatureVector;
 use pg_plansight_core::{
     latency_bucket_index, query_plan_from_capture, LogLinePrefix, PostgreSQLLogParser,
     ProcessedQuery, QueryGrouper, LATENCY_BUCKET_COUNT, UNKNOWN_DATABASE,
@@ -86,6 +85,8 @@ pub struct StatRow {
     pub latency_buckets: Vec<i64>,
     /// Per-minute counts for the short-lived metrics window.
     pub window: Vec<WindowBucket>,
+    /// Extracted 16-lane feature observation for online multivariate drift detection.
+    pub drift_features: Option<FeatureVector>,
 }
 
 // The per-statement spread/SLO stats (stddev, cv, slo_breach_pct) are computed
@@ -135,10 +136,21 @@ pub fn aggregate_log(
     // Log mode carries no core queryId, so the side table is empty.
     let qid_by_norm = HashMap::new();
     let processed = grouper.finish();
+    let batch_total_duration_ms = batch_total_duration(processed.values());
+    let engine = AnalysisEngineBuilder::new()
+        .with_default_analyzers()
+        .build();
     processed
         .into_values()
         .map(|pq| {
-            let mut row = build_stat_row(&parser, pq, &qid_by_norm, slo_threshold_ms);
+            let mut row = build_stat_row(
+                &parser,
+                &engine,
+                pq,
+                &qid_by_norm,
+                slo_threshold_ms,
+                batch_total_duration_ms,
+            );
             row.database
                 .get_or_insert_with(|| UNKNOWN_DATABASE.to_string());
             row
@@ -174,19 +186,44 @@ pub fn aggregate_captures(captures: Vec<Capture>, slo_threshold_ms: f64) -> Vec<
         return Vec::new();
     }
     let processed = grouper.finish();
+    let batch_total_duration_ms = batch_total_duration(processed.values());
+    let engine = AnalysisEngineBuilder::new()
+        .with_default_analyzers()
+        .build();
     processed
         .into_values()
-        .map(|pq| build_stat_row(&parser, pq, &qid_by_norm, slo_threshold_ms))
+        .map(|pq| {
+            build_stat_row(
+                &parser,
+                &engine,
+                pq,
+                &qid_by_norm,
+                slo_threshold_ms,
+                batch_total_duration_ms,
+            )
+        })
         .collect()
+}
+
+/// Sum finite positive `total_duration_ms` across all groups in a batch so each
+/// group can compute its `total_time_share`.
+fn batch_total_duration<'a>(queries: impl IntoIterator<Item = &'a ProcessedQuery>) -> f64 {
+    queries
+        .into_iter()
+        .map(|pq| pq.statistics.total_duration_ms)
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .sum()
 }
 
 /// Build the cumulative-stats row for one fingerprint group. Shared by the log
 /// and in-process capture paths so both persist identical data.
 fn build_stat_row(
     parser: &PostgreSQLLogParser,
+    engine: &AnalysisEngine,
     pq: ProcessedQuery,
     qid_by_norm: &HashMap<String, i64>,
     slo_threshold_ms: f64,
+    batch_total_duration_ms: f64,
 ) -> StatRow {
     let stats = &pq.statistics;
     // Exact sum of squares from the per-execution records, so cumulative merges
@@ -209,6 +246,20 @@ fn build_stat_row(
     // (capture_plan=off) carry no plan, so there is nothing to analyze: store
     // NULL rather than an empty analysis, and skip the analyzer work entirely.
     let has_plan = !pq.representative_plan.raw_plan().trim().is_empty();
+    let total_time_share = if batch_total_duration_ms > 0.0
+        && stats.total_duration_ms.is_finite()
+        && stats.total_duration_ms > 0.0
+    {
+        (stats.total_duration_ms / batch_total_duration_ms).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let workload = WorkloadImpactContext {
+        execution_count: stats.count as u64,
+        mean_duration_ms: stats.mean_duration_ms,
+        p95_duration_ms: stats.percentiles.p95,
+        total_time_share,
+    };
     let (complexity, metadata, plan_analysis) = if has_plan {
         (
             parser
@@ -217,11 +268,24 @@ fn build_stat_row(
             parser
                 .extract_metadata(&pq.representative_plan)
                 .and_then(|m| serde_json::to_value(m).ok()),
-            run_plan_analysis(&pq.representative_plan),
+            run_plan_analysis(engine, &pq.representative_plan, workload),
         )
     } else {
         (None, None, None)
     };
+
+    let drift_features = Some(if has_plan {
+        pg_plansight_core::ml::extract_features(&pq, 0)
+    } else {
+        pg_plansight_core::ml::extract_features_from_parts(
+            stats.mean_duration_ms,
+            stats.percentiles.p95,
+            stats.std_dev_ms,
+            stats.max_timestamp,
+            None,
+            0,
+        )
+    });
 
     let histogram = stats
         .hourly_histogram
@@ -280,27 +344,21 @@ fn build_stat_row(
         histogram,
         latency_buckets,
         window,
+        drift_features,
     }
 }
 
 /// Run the plan analysis engine (the same analyzer set the TUI uses) over a
 /// representative plan and serialize the combined findings.
-fn run_plan_analysis(plan: &pg_plansight_core::QueryPlan) -> Option<serde_json::Value> {
-    let engine = AnalysisEngineBuilder::new()
-        .add_analyzer(RowEstimationAnalyzer::new())
-        .add_analyzer(ScanAnalyzer::new())
-        .add_analyzer(JoinAnalyzer::new())
-        .add_analyzer(QueryPatternAnalyzer::new())
-        .add_analyzer(StartupCostAnalyzer::new())
-        .add_analyzer(IndexUsageAnalyzer::new())
-        .add_analyzer(BufferWalAnalyzer::new())
-        .add_analyzer(SortMemoryAnalyzer::new())
-        .add_analyzer(FilterEfficiencyAnalyzer::new())
-        .add_analyzer(IndexEfficiencyAnalyzer::new())
-        .add_analyzer(PlanShapeAnalyzer::new())
-        .add_analyzer(EstimationHealthAnalyzer::new())
-        .build();
-    let result = engine.analyze(&plan.parsed, &AnalysisContext::new());
+fn run_plan_analysis(
+    engine: &AnalysisEngine,
+    plan: &pg_plansight_core::QueryPlan,
+    workload: WorkloadImpactContext,
+) -> Option<serde_json::Value> {
+    let context = AnalysisContext::new()
+        .with_query_duration(plan.duration_ms)
+        .with_workload_context(workload);
+    let result = engine.analyze(&plan.parsed, &context);
     // EngineResult isn't Serialize, but its combined findings are.
     serde_json::to_value(result.combined_result).ok()
 }
@@ -440,5 +498,111 @@ mod tests {
         assert_eq!(minutes.len(), 2);
         assert_eq!(minutes[0].1, 2);
         assert_eq!(minutes[1].1, 1);
+    }
+
+    #[test]
+    fn plan_analysis_carries_impact_score_and_rank_and_drift_features() {
+        let cap = Capture {
+            timestamp: chrono::Utc::now(),
+            duration_ms: 250.0,
+            query_text: "SELECT * FROM orders WHERE customer_id = 42".to_string(),
+            plan_text: "Seq Scan on orders  (cost=0.00..25000.00 rows=10 width=64) (actual time=0.500..249.000 rows=150000 loops=1)\n  Filter: (customer_id = 42)\n  Rows Removed by Filter: 500000".to_string(),
+            query_id: 99,
+        };
+        let rows = aggregate_captures(vec![cap], 0.0);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+
+        // Drift features must be extracted with plan lanes populated.
+        let fv = row.drift_features.expect("drift_features populated");
+        assert_eq!(fv.mask[0], 1.0, "log_mean_ms lane active");
+        assert_eq!(fv.mask[3], 1.0, "log_plan_cost lane active");
+        assert_ne!(fv.topology_hash, 0, "plan topology hash computed");
+
+        // Findings in plan_analysis JSONB must carry impact_score and impact_rank,
+        // and summary.top_issues must be ranked by impact.
+        let analysis = row.plan_analysis.as_ref().expect("plan_analysis populated");
+        let reports = analysis["reports"]
+            .as_array()
+            .expect("reports array present");
+        let findings: Vec<&serde_json::Value> = reports
+            .iter()
+            .filter_map(|r| r["findings"].as_array())
+            .flatten()
+            .collect();
+        assert!(!findings.is_empty(), "expected findings on large seq scan");
+        for f in &findings {
+            assert!(
+                f["impact_score"].is_number(),
+                "finding missing impact_score: {f}"
+            );
+            assert!(
+                f["impact_rank"].as_u64().unwrap_or(0) >= 1,
+                "finding missing positive impact_rank: {f}"
+            );
+        }
+        let top_issues = analysis["summary"]["top_issues"]
+            .as_array()
+            .expect("summary.top_issues array present");
+        assert!(!top_issues.is_empty(), "expected ranked top_issues");
+        for pair in top_issues.windows(2) {
+            let s0 = pair[0]["impact_score"].as_f64().unwrap();
+            let s1 = pair[1]["impact_score"].as_f64().unwrap();
+            assert!(
+                s0 >= s1,
+                "top_issues not sorted by impact_score DESC: {s0} < {s1}"
+            );
+        }
+    }
+
+    #[test]
+    fn stats_only_capture_masks_plan_drift_lanes() {
+        let cap = Capture {
+            timestamp: chrono::Utc::now(),
+            duration_ms: 15.0,
+            query_text: "SELECT * FROM orders WHERE id = 7".to_string(),
+            plan_text: String::new(),
+            query_id: 42,
+        };
+        let rows = aggregate_captures(vec![cap], 0.0);
+        let fv = rows[0].drift_features.expect("drift_features populated");
+        assert_eq!(fv.mask[0], 1.0, "log_mean_ms active without plan");
+        assert_eq!(fv.mask[3], 0.0, "log_plan_cost masked without plan");
+        assert_eq!(fv.topology_hash, 0, "no topology hash without plan");
+    }
+
+    #[test]
+    fn batch_total_time_share_reflects_relative_duration() {
+        let plan = "Seq Scan on orders  (cost=0.00..25000.00 rows=10 width=64) (actual time=0.500..100.000 rows=150000 loops=1)\n  Filter: (customer_id = 42)\n  Rows Removed by Filter: 500000";
+        let heavy = Capture {
+            timestamp: chrono::Utc::now(),
+            duration_ms: 900.0,
+            query_text: "SELECT * FROM orders WHERE customer_id = 1".to_string(),
+            plan_text: plan.to_string(),
+            query_id: 1,
+        };
+        let light = Capture {
+            timestamp: chrono::Utc::now(),
+            duration_ms: 100.0,
+            query_text: "SELECT * FROM invoices WHERE customer_id = 1".to_string(),
+            plan_text: plan.to_string(),
+            query_id: 2,
+        };
+        let rows = aggregate_captures(vec![heavy, light], 0.0);
+        assert_eq!(rows.len(), 2);
+        let heavy_row = rows.iter().find(|r| r.query_id == Some(1)).unwrap();
+        let light_row = rows.iter().find(|r| r.query_id == Some(2)).unwrap();
+        let heavy_top = heavy_row.plan_analysis.as_ref().unwrap()["summary"]["top_issues"][0]
+            ["impact_score"]
+            .as_f64()
+            .unwrap();
+        let light_top = light_row.plan_analysis.as_ref().unwrap()["summary"]["top_issues"][0]
+            ["impact_score"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            heavy_top > light_top,
+            "90% time-share query should score higher than 10% time-share query: {heavy_top} <= {light_top}"
+        );
     }
 }

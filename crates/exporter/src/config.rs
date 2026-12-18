@@ -13,6 +13,9 @@ pub struct Config {
     /// to) parsing logs.
     #[serde(default)]
     pub postgres: Option<PostgresConfig>,
+    /// Online multivariate drift detector settings.
+    #[serde(default)]
+    pub drift: DriftSettings,
     /// Accepted and ignored.
     ///
     /// The pushgateway integration was never wired up: `PushgatewayClient` was
@@ -140,6 +143,58 @@ pub struct FiltersConfig {
     pub min_duration_ms: Option<f64>,
 }
 
+/// Configuration for the online multivariate drift detector.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriftSettings {
+    /// Enable online drift scoring and SQLite model persistence (default `true`).
+    #[serde(default = "default_drift_enabled")]
+    pub enabled: bool,
+    /// Minimum updates before emitting non-zero calibrated drift scores (default `32`).
+    #[serde(default = "default_drift_warmup_samples")]
+    pub warmup_samples: u32,
+    /// Online SGD learning rate for the autoencoder (default `0.015`).
+    #[serde(default = "default_drift_learning_rate")]
+    pub learning_rate: f32,
+}
+
+impl Default for DriftSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_drift_enabled(),
+            warmup_samples: default_drift_warmup_samples(),
+            learning_rate: default_drift_learning_rate(),
+        }
+    }
+}
+
+impl DriftSettings {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.learning_rate.is_finite() || self.learning_rate <= 0.0 || self.learning_rate > 1.0
+        {
+            anyhow::bail!(
+                "invalid drift.learning_rate {:?}: must be finite and in (0.0, 1.0]",
+                self.learning_rate
+            );
+        }
+        if self.warmup_samples < 8 {
+            anyhow::bail!(
+                "invalid drift.warmup_samples {}: must be at least 8",
+                self.warmup_samples
+            );
+        }
+        Ok(())
+    }
+
+    pub fn to_drift_config(&self) -> pg_plansight_core::DriftConfig {
+        pg_plansight_core::DriftConfig {
+            warmup_samples: self.warmup_samples,
+            learning_rate: self.learning_rate,
+            ..pg_plansight_core::DriftConfig::default()
+        }
+    }
+}
+
 impl Config {
     pub fn load_from_file(path: &PathBuf) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
@@ -248,6 +303,8 @@ impl Config {
             );
         }
 
+        self.drift.validate()?;
+
         if self.pushgateway.is_some() {
             tracing::warn!(
                 "[pushgateway] is no longer supported and is ignored; remove it from your config"
@@ -311,6 +368,7 @@ impl Default for Config {
             },
             filters: None,
             postgres: None,
+            drift: DriftSettings::default(),
             pushgateway: None,
         }
     }
@@ -413,6 +471,18 @@ fn default_max_query_cardinality() -> usize {
 
 fn default_database_path() -> String {
     "/var/lib/pg-plansight-exporter/state.db".to_string()
+}
+
+fn default_drift_enabled() -> bool {
+    true
+}
+
+fn default_drift_warmup_samples() -> u32 {
+    32
+}
+
+fn default_drift_learning_rate() -> f32 {
+    0.015
 }
 
 #[cfg(test)]
@@ -799,5 +869,93 @@ database_path = "/tmp/state.db"
         };
         let d = config.poll_interval_duration().unwrap();
         assert_eq!(d.as_millis(), 1500);
+    }
+
+    #[test]
+    fn test_drift_settings_defaults_when_omitted_from_toml() {
+        let toml_src = r#"
+[server]
+[log_parsing]
+log_paths = []
+[metrics]
+[state]
+"#;
+        let config: Config = toml::from_str(toml_src).unwrap();
+        config.validate().unwrap();
+        assert!(config.drift.enabled);
+        assert_eq!(config.drift.warmup_samples, 32);
+        assert!((config.drift.learning_rate - 0.015).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_drift_settings_partial_override_and_validation() {
+        let toml_src = r#"
+[server]
+[log_parsing]
+log_paths = []
+[metrics]
+[state]
+[drift]
+enabled = false
+warmup_samples = 16
+"#;
+        let config: Config = toml::from_str(toml_src).unwrap();
+        config.validate().unwrap();
+        assert!(!config.drift.enabled);
+        assert_eq!(config.drift.warmup_samples, 16);
+        assert!((config.drift.learning_rate - 0.015).abs() < 1e-6);
+
+        let mut bad = config;
+        bad.drift.learning_rate = 0.0;
+        assert!(bad.validate().is_err());
+
+        // Unknown key under [drift] is rejected.
+        let unknown_src = r#"
+[server]
+[log_parsing]
+log_paths = []
+[metrics]
+[state]
+[drift]
+typo_key = true
+"#;
+        assert!(toml::from_str::<Config>(unknown_src).is_err());
+    }
+
+    #[test]
+    fn test_drift_settings_validate_rejects_invalid_learning_rate_and_warmup() {
+        for bad_lr in [
+            0.0,
+            -0.01,
+            1.01,
+            10.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let mut cfg = Config::default();
+            cfg.drift.learning_rate = bad_lr;
+            assert!(
+                cfg.validate().is_err(),
+                "learning_rate {bad_lr:?} should be rejected"
+            );
+        }
+
+        for bad_warmup in [0, 1, 7] {
+            let mut cfg = Config::default();
+            cfg.drift.warmup_samples = bad_warmup;
+            assert!(
+                cfg.validate().is_err(),
+                "warmup_samples {bad_warmup} should be rejected"
+            );
+        }
+
+        // Exact lower/upper valid boundaries should pass.
+        let mut ok_cfg = Config::default();
+        ok_cfg.drift.learning_rate = 1.0;
+        ok_cfg.drift.warmup_samples = 8;
+        ok_cfg
+            .validate()
+            .expect("boundary values learning_rate=1.0 and warmup_samples=8 should be accepted");
     }
 }

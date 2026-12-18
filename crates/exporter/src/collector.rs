@@ -3,7 +3,10 @@ use crate::metrics::MetricsBackend;
 use crate::state::{FileState, QueryKey, StateManager};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use pg_plansight_core::{LogLinePrefix, PostgreSQLLogParser, ProcessedQuery, QueryGrouper};
+use pg_plansight_core::{
+    DRIFT_MODEL_SERIALIZED_LEN, DriftModel, LogLinePrefix, PostgreSQLLogParser, ProcessedQuery,
+    QueryGrouper,
+};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +36,12 @@ pub struct LogCollector {
     /// fail. `Config::validate` guarantees every entry parses, so building this
     /// eagerly turns a recurring hot-path error into a startup error.
     slow_thresholds: Vec<(String, f64)>,
+    /// Bounded in-memory cache of per-query online drift models, keyed by
+    /// `(query_hash, database)` and capped at `max_query_cardinality` (or
+    /// `10_000` when `max_query_cardinality == 0`).
+    drift_models: std::collections::HashMap<QueryKey, DriftModel>,
+    /// FIFO insertion order for bounded eviction of `drift_models`.
+    drift_model_order: std::collections::VecDeque<QueryKey>,
 }
 
 /// Per-file runtime state that does not need to survive restarts.
@@ -194,7 +203,51 @@ impl LogCollector {
             file_runtime: hashbrown::HashMap::new(),
             health: None,
             slow_thresholds,
+            drift_models: std::collections::HashMap::new(),
+            drift_model_order: std::collections::VecDeque::new(),
         })
+    }
+
+    /// Deterministic FNV-1a 64-bit seed from `(query_hash, database)` for
+    /// reproducible Xavier weight initialization of a fresh [`DriftModel`].
+    fn drift_model_seed(query_hash: &str, database: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in query_hash
+            .as_bytes()
+            .iter()
+            .chain(std::iter::once(&0u8))
+            .chain(database.as_bytes())
+        {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Maximum number of drift models held in memory. Respects smaller
+    /// configured `max_query_cardinality` values; defaults to `10_000` when
+    /// `max_query_cardinality == 0` (unlimited Prometheus series).
+    fn drift_cache_cap(&self) -> usize {
+        let max = self.config.metrics.max_query_cardinality;
+        if max == 0 { 10_000 } else { max }
+    }
+
+    /// Insert a drift model into the bounded in-memory FIFO cache, evicting
+    /// the oldest entries when the cache is at or above capacity.
+    fn insert_drift_model(&mut self, key: QueryKey, model: DriftModel) {
+        if let Some(existing) = self.drift_models.get_mut(&key) {
+            *existing = model;
+            return;
+        }
+        let cap = self.drift_cache_cap();
+        while self.drift_models.len() >= cap {
+            let Some(evict_key) = self.drift_model_order.pop_front() else {
+                break;
+            };
+            self.drift_models.remove(&evict_key);
+        }
+        self.drift_model_order.push_back(key.clone());
+        self.drift_models.insert(key, model);
     }
 
     /// Attach the readiness signal updated after each clean cycle.
@@ -850,15 +903,105 @@ impl LogCollector {
             .await
             .context("query-hash batch task panicked")??;
 
+        // Online multivariate drift scoring & model persistence (still before
+        // any metric is touched, preserving the all-or-nothing invariant).
+        //
+        // Models are staged in a batch-local map and only committed into
+        // `self.drift_models` after SQLite persistence succeeds. This avoids
+        // both mid-batch cache eviction resetting active batch models and
+        // double-stepping in-memory models when `upsert_drift_models` fails.
+        let drift_outputs: Option<Vec<(f64, f64)>> = if self.config.drift.enabled {
+            let mut batch_models: std::collections::HashMap<QueryKey, DriftModel> =
+                std::collections::HashMap::with_capacity(keys.len());
+            let mut missing_seen = std::collections::HashSet::new();
+            let mut missing_keys: Vec<QueryKey> = Vec::new();
+
+            for key in &keys {
+                if let Some(cached) = self.drift_models.get(key) {
+                    batch_models
+                        .entry(key.clone())
+                        .or_insert_with(|| cached.clone());
+                } else if missing_seen.insert(key.clone()) {
+                    missing_keys.push(key.clone());
+                }
+            }
+
+            if !missing_keys.is_empty() {
+                let sm = self.state_manager.clone();
+                let loaded =
+                    tokio::task::spawn_blocking(move || sm.load_drift_models(&missing_keys))
+                        .await
+                        .context("drift-model load batch task panicked")??;
+
+                for (key, blob) in loaded {
+                    let model = match DriftModel::decode(&blob) {
+                        Ok(model) => model,
+                        Err(e) => {
+                            warn!(
+                                query_hash = %key.0,
+                                database = %key.1,
+                                error = %e,
+                                "Corrupt drift model blob in SQLite; resetting model"
+                            );
+                            DriftModel::new(Self::drift_model_seed(&key.0, &key.1))
+                        }
+                    };
+                    batch_models.insert(key, model);
+                }
+            }
+
+            let drift_cfg = self.config.drift.to_drift_config();
+            let mut to_upsert: Vec<(String, String, [u8; DRIFT_MODEL_SERIALIZED_LEN])> =
+                Vec::with_capacity(keys.len());
+            let mut outputs = Vec::with_capacity(keys.len());
+
+            for (key, query) in keys.iter().zip(included.iter()) {
+                let model = batch_models
+                    .entry(key.clone())
+                    .or_insert_with(|| DriftModel::new(Self::drift_model_seed(&key.0, &key.1)));
+                let fv = pg_plansight_core::ml::extract_features(query, model.dominant_topology);
+                let out = model.step(&fv, &drift_cfg);
+
+                let mut blob = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
+                model.encode(&mut blob);
+                to_upsert.push((key.0.clone(), key.1.clone(), blob));
+                outputs.push((f64::from(out.score), f64::from(out.top_feature as u8)));
+            }
+
+            let sm = self.state_manager.clone();
+            tokio::task::spawn_blocking(move || sm.upsert_drift_models(&to_upsert))
+                .await
+                .context("drift-model upsert batch task panicked")??;
+
+            // Commit updated batch models into the bounded in-memory cache
+            // only after SQLite persistence succeeded.
+            for (key, model) in batch_models {
+                self.insert_drift_model(key, model);
+            }
+
+            Some(outputs)
+        } else {
+            None
+        };
+
         // From here on nothing can fail, so no partial emission is possible.
-        for (key, query) in keys.iter().zip(included.iter()) {
+        for (idx, (key, query)) in keys.iter().zip(included.iter()).enumerate() {
             let (first_seen, last_seen) = seen.get(key).copied().unwrap_or_else(|| {
                 let now = Utc::now();
                 (now, now)
             });
+            let drift = drift_outputs.as_ref().map(|v| v[idx]);
 
             let (hash, database) = key;
-            self.update_query_metrics(hash, database, query, grand_total_ms, first_seen, last_seen);
+            self.update_query_metrics(
+                hash,
+                database,
+                query,
+                grand_total_ms,
+                first_seen,
+                last_seen,
+                drift,
+            );
         }
 
         Ok(())
@@ -867,6 +1010,7 @@ impl LogCollector {
     /// Record one query's series. Infallible and synchronous by design: it
     /// only touches in-memory counters, and the emit pass must not be able to
     /// fail partway through (see `emit_query_metrics`).
+    #[allow(clippy::too_many_arguments)]
     fn update_query_metrics(
         &self,
         query_hash: &str,
@@ -875,6 +1019,7 @@ impl LogCollector {
         grand_total_ms: f64,
         first_seen: DateTime<Utc>,
         last_seen: DateTime<Utc>,
+        drift: Option<(f64, f64)>,
     ) {
         // First/last seen gauges (F9), keyed by {hash, database}.
         {
@@ -885,6 +1030,11 @@ impl LogCollector {
                 .set_query_first_seen_seconds(&labels_map, first_seen.timestamp() as f64);
             self.metrics
                 .set_query_last_seen_seconds(&labels_map, last_seen.timestamp() as f64);
+            if let Some((score, feature_id)) = drift {
+                self.metrics.set_query_drift_score(&labels_map, score);
+                self.metrics
+                    .set_query_drift_feature_id(&labels_map, feature_id);
+            }
         }
 
         // Query performance metrics. Build the label maps once; the loop only
@@ -1228,6 +1378,21 @@ impl LogCollector {
         self.grouper
             .set_max_plans(self.config.log_parsing.max_queries_per_file);
 
+        // Free drift model cache immediately when drift detection is disabled
+        // on reload, or trim excess entries if max_query_cardinality shrank.
+        if !self.config.drift.enabled {
+            self.drift_models.clear();
+            self.drift_model_order.clear();
+        } else {
+            let cap = self.drift_cache_cap();
+            while self.drift_models.len() > cap {
+                let Some(evict_key) = self.drift_model_order.pop_front() else {
+                    break;
+                };
+                self.drift_models.remove(&evict_key);
+            }
+        }
+
         Ok(())
     }
 }
@@ -1269,6 +1434,8 @@ mod tests {
         fn set_query_latency_p99_ms(&self, _labels: &HashMap<&str, String>, _p99_ms: f64) {}
         fn set_query_first_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
         fn set_query_last_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
+        fn set_query_drift_score(&self, _labels: &HashMap<&str, String>, _score: f64) {}
+        fn set_query_drift_feature_id(&self, _labels: &HashMap<&str, String>, _feature_id: f64) {}
         fn shutdown(&self) -> anyhow::Result<()> {
             Ok(())
         }
@@ -1306,6 +1473,7 @@ mod tests {
             },
             filters: None,
             postgres: None,
+            drift: crate::config::DriftSettings::default(),
             pushgateway: None,
         }
     }
@@ -1320,6 +1488,10 @@ mod tests {
         log_labels: std::sync::Mutex<std::collections::HashSet<String>>,
         /// `(normalized_query_hash, database)` of every emitted execution.
         execution_series: std::sync::Mutex<Vec<(String, String)>>,
+        /// `(normalized_query_hash, database, score)` of every emitted drift score.
+        drift_scores: std::sync::Mutex<Vec<(String, String, f64)>>,
+        /// `(normalized_query_hash, database, feature_id)` of every emitted drift feature id.
+        drift_feature_ids: std::sync::Mutex<Vec<(String, String, f64)>>,
     }
 
     impl CountingMetrics {
@@ -1382,6 +1554,26 @@ mod tests {
         fn set_query_latency_p99_ms(&self, _labels: &HashMap<&str, String>, _p99_ms: f64) {}
         fn set_query_first_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
         fn set_query_last_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
+        fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
+            self.drift_scores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((
+                    labels["normalized_query_hash"].clone(),
+                    labels["database"].clone(),
+                    score,
+                ));
+        }
+        fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
+            self.drift_feature_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((
+                    labels["normalized_query_hash"].clone(),
+                    labels["database"].clone(),
+                    feature_id,
+                ));
+        }
         fn shutdown(&self) -> anyhow::Result<()> {
             Ok(())
         }
@@ -2106,5 +2298,314 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(processed, 0);
+    }
+
+    #[tokio::test]
+    async fn test_drift_scoring_persists_models_and_recovers_from_corrupt_blob() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("drift_state.db");
+        let log_path = dir.path().join("drift.log");
+        std::fs::write(&log_path, format!("{ENTRY_A}{BARRIER}")).unwrap();
+
+        let mut cfg = make_minimal_config();
+        cfg.log_parsing.log_paths = vec![log_path.to_string_lossy().to_string()];
+        cfg.state.database_path = db_path.to_string_lossy().to_string();
+
+        let (mut collector, metrics) = make_counting_collector(cfg.clone(), &db_path);
+        collector.collect_metrics().await.unwrap();
+
+        let scores = metrics.drift_scores.lock().unwrap().clone();
+        let feature_ids = metrics.drift_feature_ids.lock().unwrap().clone();
+        assert_eq!(scores.len(), 1, "drift score should be emitted once");
+        assert_eq!(
+            feature_ids.len(),
+            1,
+            "drift feature id should be emitted once"
+        );
+        // During warmup (default 32), score is 0.0.
+        assert_eq!(scores[0].2, 0.0);
+
+        let key = (scores[0].0.clone(), scores[0].1.clone());
+        let persisted = collector
+            .state_manager
+            .load_drift_models(std::slice::from_ref(&key))
+            .unwrap();
+        let model = DriftModel::decode(&persisted[&key]).unwrap();
+        assert_eq!(model.n_updates, 1);
+
+        // Corrupt the persisted blob in SQLite, then start a fresh collector
+        // (empty in-memory cache) and feed a second entry. It must reset the
+        // corrupt model cleanly without failing the cycle.
+        collector
+            .state_manager
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE query_drift_models SET model_blob = ?1 WHERE query_hash = ?2 AND database = ?3",
+                    rusqlite::params![b"corrupt-blob".as_slice(), &key.0, &key.1],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            f.write_all(format!("{ENTRY_A}{BARRIER}").as_bytes())
+                .unwrap();
+        }
+
+        let (mut collector2, metrics2) = make_counting_collector(cfg, &db_path);
+        collector2.collect_metrics().await.unwrap();
+        assert_eq!(metrics2.drift_scores.lock().unwrap().len(), 1);
+
+        let repaired = collector2
+            .state_manager
+            .load_drift_models(std::slice::from_ref(&key))
+            .unwrap();
+        let repaired_model = DriftModel::decode(&repaired[&key]).unwrap();
+        assert_eq!(
+            repaired_model.n_updates, 1,
+            "corrupt blob should have been reset to a fresh model and stepped once"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drift_disabled_skips_drift_gauges_and_persistence() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("drift_off.db");
+        let log_path = dir.path().join("drift_off.log");
+        std::fs::write(&log_path, format!("{ENTRY_A}{BARRIER}")).unwrap();
+
+        let mut cfg = make_minimal_config();
+        cfg.log_parsing.log_paths = vec![log_path.to_string_lossy().to_string()];
+        cfg.state.database_path = db_path.to_string_lossy().to_string();
+        cfg.drift.enabled = false;
+
+        let (mut collector, metrics) = make_counting_collector(cfg, &db_path);
+        collector.collect_metrics().await.unwrap();
+
+        assert!(metrics.drift_scores.lock().unwrap().is_empty());
+        assert!(metrics.drift_feature_ids.lock().unwrap().is_empty());
+        assert!(collector.drift_models.is_empty());
+    }
+
+    /// Build a log with `n` distinct query shapes (distinct table names so each
+    /// produces a unique fingerprint) followed by a barrier.
+    fn distinct_queries_log(n: usize) -> String {
+        let mut out = String::new();
+        for i in 0..n {
+            out.push_str(&format!(
+                "2025-01-15 10:{:02}:{:02}.000 UTC [1] LOG:  duration: {}.0 ms  plan:\n\tQuery Text: SELECT * FROM tbl_{}\n\tSeq Scan on tbl_{}  (cost=0.00..10.00 rows=10 width=4)\n",
+                i / 60,
+                i % 60,
+                10 + i,
+                i,
+                i
+            ));
+        }
+        out.push_str(BARRIER);
+        out
+    }
+
+    #[tokio::test]
+    async fn test_drift_batch_larger_than_cache_cap_preserves_all_models_in_sqlite() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("drift_cap.db");
+        let log_path = dir.path().join("drift_cap.log");
+
+        let batch = distinct_queries_log(5);
+        std::fs::write(&log_path, &batch).unwrap();
+
+        let mut cfg = make_minimal_config();
+        cfg.log_parsing.log_paths = vec![log_path.to_string_lossy().to_string()];
+        cfg.state.database_path = db_path.to_string_lossy().to_string();
+        cfg.metrics.max_query_cardinality = 2;
+
+        let (mut collector, metrics) = make_counting_collector(cfg, &db_path);
+        collector.collect_metrics().await.unwrap();
+
+        let keys: Vec<QueryKey> = metrics
+            .drift_scores
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(h, db, _)| (h.clone(), db.clone()))
+            .collect();
+        assert_eq!(
+            keys.len(),
+            5,
+            "all 5 distinct queries should emit drift scores"
+        );
+        assert_eq!(
+            collector.drift_models.len(),
+            2,
+            "in-memory drift cache must respect max_query_cardinality=2"
+        );
+        assert_eq!(collector.drift_model_order.len(), 2);
+
+        let persisted = collector.state_manager.load_drift_models(&keys).unwrap();
+        assert_eq!(persisted.len(), 5);
+        for key in &keys {
+            let model = DriftModel::decode(&persisted[key]).unwrap();
+            assert_eq!(model.n_updates, 1);
+        }
+
+        // Second cycle with the same 5 distinct queries in one batch: even
+        // though the batch exceeds cache capacity (5 > 2), none of the active
+        // batch models may be evicted mid-batch or reset to n_updates=1.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            f.write_all(batch.as_bytes()).unwrap();
+        }
+
+        collector.collect_metrics().await.unwrap();
+
+        assert_eq!(collector.drift_models.len(), 2);
+        assert_eq!(collector.drift_model_order.len(), 2);
+
+        let persisted2 = collector.state_manager.load_drift_models(&keys).unwrap();
+        assert_eq!(persisted2.len(), 5);
+        for key in &keys {
+            let model = DriftModel::decode(&persisted2[key]).unwrap();
+            assert_eq!(
+                model.n_updates, 2,
+                "model for {:?} was lost or reset across a batch larger than cache cap",
+                key
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_drift_upsert_failure_does_not_mutate_in_memory_models() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("drift_fail.db");
+        let log_path = dir.path().join("drift_fail.log");
+        std::fs::write(&log_path, format!("{ENTRY_A}{BARRIER}")).unwrap();
+
+        let mut cfg = make_minimal_config();
+        cfg.log_parsing.log_paths = vec![log_path.to_string_lossy().to_string()];
+        cfg.state.database_path = db_path.to_string_lossy().to_string();
+
+        let (mut collector, metrics) = make_counting_collector(cfg, &db_path);
+        collector
+            .process_log_file(&log_path, "*.log")
+            .await
+            .unwrap();
+
+        let key = {
+            let scores = metrics.drift_scores.lock().unwrap();
+            assert_eq!(scores.len(), 1);
+            (scores[0].0.clone(), scores[0].1.clone())
+        };
+        assert_eq!(collector.drift_models[&key].n_updates, 1);
+
+        // Append a second entry and break query_drift_models so upsert fails.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            f.write_all(format!("{ENTRY_A}{BARRIER}").as_bytes())
+                .unwrap();
+        }
+        collector
+            .state_manager
+            .with_conn(|conn| {
+                conn.execute("DROP TABLE query_drift_models", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Failing upsert must return Err, emit no new metrics, and leave the
+        // in-memory model at n_updates == 1 (no double-stepping).
+        for _ in 0..3 {
+            assert!(
+                collector
+                    .process_log_file(&log_path, "*.log")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                collector.drift_models[&key].n_updates, 1,
+                "failed upsert must not mutate in-memory drift model"
+            );
+        }
+        assert_eq!(
+            metrics.drift_scores.lock().unwrap().len(),
+            1,
+            "failed upserts must not emit drift gauges"
+        );
+
+        // Recreate query_drift_models and retry: model should step exactly once
+        // from 1 -> 2.
+        collector
+            .state_manager
+            .with_conn(|conn| {
+                conn.execute(
+                    "CREATE TABLE query_drift_models (
+                        query_hash TEXT NOT NULL,
+                        database TEXT NOT NULL,
+                        model_blob BLOB NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (query_hash, database)
+                    )",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        collector
+            .process_log_file(&log_path, "*.log")
+            .await
+            .unwrap();
+        assert_eq!(
+            collector.drift_models[&key].n_updates, 2,
+            "after recovery model must have stepped exactly once (no double-stepping)"
+        );
+        let persisted = collector
+            .state_manager
+            .load_drift_models(std::slice::from_ref(&key))
+            .unwrap();
+        let model = DriftModel::decode(&persisted[&key]).unwrap();
+        assert_eq!(model.n_updates, 2);
+    }
+
+    #[tokio::test]
+    async fn test_sighup_disabling_drift_clears_in_memory_cache() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("drift_sighup.db");
+        let log_path = dir.path().join("drift_sighup.log");
+        std::fs::write(&log_path, format!("{ENTRY_A}{BARRIER}")).unwrap();
+
+        let mut cfg = make_minimal_config();
+        cfg.log_parsing.log_paths = vec![log_path.to_string_lossy().to_string()];
+        cfg.state.database_path = db_path.to_string_lossy().to_string();
+
+        let (mut collector, _metrics) = make_counting_collector(cfg.clone(), &db_path);
+        collector.collect_metrics().await.unwrap();
+        assert!(!collector.drift_models.is_empty());
+        assert!(!collector.drift_model_order.is_empty());
+
+        let mut disabled_cfg = cfg;
+        disabled_cfg.drift.enabled = false;
+        collector.update_config(disabled_cfg).unwrap();
+
+        assert!(
+            collector.drift_models.is_empty(),
+            "disabling drift via SIGHUP must clear in-memory drift_models"
+        );
+        assert!(
+            collector.drift_model_order.is_empty(),
+            "disabling drift via SIGHUP must clear drift_model_order"
+        );
     }
 }

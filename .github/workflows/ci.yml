@@ -53,7 +53,7 @@ jobs:
       - name: Run tests (all features — exporter OTel backend, regression engine)
         run: cargo nextest run --workspace --all-features --no-fail-fast
 
-      - name: Check core feature combinations
+      - name: Check feature combinations
         run: |
           # The embeddable build the pg extension links (no rayon, no file IO).
           # `--all-targets` so examples and benches are gated too, not just the lib.
@@ -62,6 +62,9 @@ jobs:
           cargo check -p pg-plansight-core --no-default-features --features file-io
           cargo check -p pg-plansight-core --no-default-features --features parallel
           cargo check -p pg-plansight-core --no-default-features --features regression-analysis
+          # Ensure CLI without llm-summary and ml-llm without parallel compile cleanly
+          cargo check -p pg-plansight --no-default-features --all-targets
+          cargo check -p pg-plansight-ml-llm --no-default-features --all-targets
 
       - name: Test core without default features
         run: cargo nextest run -p pg-plansight-core --no-default-features --no-fail-fast
@@ -118,7 +121,7 @@ jobs:
       # CI never compiles the NEON kernels, let alone runs the differential
       # tests that are the only thing keeping those scanners honest against the
       # regexes they replace.
-      - name: Test core on aarch64 under emulation (exercises NEON)
+      - name: Test core + ml-llm on aarch64 under emulation (exercises NEON)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
@@ -127,15 +130,21 @@ jobs:
         # (testcontainers -> bollard -> rustls/ring) is the expensive part, and
         # a second run would rebuild all of it to exercise the same scanners.
         # The no-default-features configuration is already covered on x86_64.
-        run: cargo test --target aarch64-unknown-linux-gnu -p pg-plansight-core --all-features --lib
+        # The SIMD-vs-scalar differential tests for the drift detector, impact
+        # ranker and LLM kernels are integration tests, so `--lib` alone would
+        # compile the NEON kernels without checking them against the reference.
+        run: >-
+          cargo test --target aarch64-unknown-linux-gnu
+          -p pg-plansight-core -p pg-plansight-ml-llm --all-features
+          --lib --test drift_safety --test ranker_safety --test llm_engine_tests
 
       # A third architecture with neither back-end, so the scalar dispatch arm
       # is compiled by something on every PR. i686 is `target_arch = "x86"`,
       # which takes the generic arm, and packages.yml already ships it — but
       # only on a tag, so today a typo there would not surface until release.
       # Check-only, lib-only: `--all-targets` would need 32-bit C headers.
-      - name: Check core on i686 (scalar dispatch arm)
-        run: cargo check --target i686-unknown-linux-gnu -p pg-plansight-core --all-features
+      - name: Check core + ml-llm on i686 (scalar dispatch arm)
+        run: cargo check --target i686-unknown-linux-gnu -p pg-plansight-core -p pg-plansight-ml-llm --all-features
 
   # Releases build only on a tag, so a new dependency that needs a system
   # library (libssl, a glibc-only C API) would otherwise first fail the static

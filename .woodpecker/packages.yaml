@@ -55,10 +55,11 @@ steps:
         cli=$(printf '%s' "$ws_meta" | jq -r '.packages[] | select(.name == "pg-plansight") | .version')
         core=$(printf '%s' "$ws_meta" | jq -r '.packages[] | select(.name == "pg-plansight-core") | .version')
         exporter=$(printf '%s' "$ws_meta" | jq -r '.packages[] | select(.name == "pg-plansight-exporter") | .version')
+        ml_llm=$(printf '%s' "$ws_meta" | jq -r '.packages[] | select(.name == "pg-plansight-ml-llm") | .version')
         ext=$(cargo metadata --no-deps --format-version 1 --manifest-path crates/pg_extension/Cargo.toml | jq -r '.packages[] | select(.name == "pg_plansight") | .version')
         ext12=$(cargo metadata --no-deps --format-version 1 --manifest-path crates/pg_extension/pg12/Cargo.toml | jq -r '.packages[] | select(.name == "pg_plansight") | .version')
-        if [ -n "$tag" ] && { [ "$tag" != "$cli" ] || [ "$tag" != "$core" ] || [ "$tag" != "$exporter" ] || [ "$tag" != "$ext" ] || [ "$tag" != "$ext12" ]; }; then
-          echo "tag v$tag does not match crate versions (cli $cli, core $core, exporter $exporter, extension $ext, pg12 $ext12)" >&2; exit 1
+        if [ -n "$tag" ] && { [ "$tag" != "$cli" ] || [ "$tag" != "$core" ] || [ "$tag" != "$exporter" ] || [ "$tag" != "$ml_llm" ] || [ "$tag" != "$ext" ] || [ "$tag" != "$ext12" ]; }; then
+          echo "tag v$tag does not match crate versions (cli $cli, core $core, exporter $exporter, ml-llm $ml_llm, extension $ext, pg12 $ext12)" >&2; exit 1
         fi
       - |
         if [ "${ARCH}" = amd64 ]; then

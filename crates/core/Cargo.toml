@@ -60,6 +60,11 @@ testcontainers = { workspace = true }
 tokio = { workspace = true }
 tokio-postgres = { workspace = true }
 
+# Compares against the statrs-backed Modified Z-Score baseline.
+[[example]]
+name = "drift_eval"
+required-features = ["regression-analysis"]
+
 [[bench]]
 name = "log_parsing"
 harness = false
@@ -70,5 +75,9 @@ harness = false
 
 [[bench]]
 name = "simd_candidates"
+harness = false
+
+[[bench]]
+name = "drift_kernel"
 harness = false
 

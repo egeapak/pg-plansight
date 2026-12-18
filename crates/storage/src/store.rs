@@ -212,6 +212,9 @@ pub struct QueryPage {
 pub struct StoreMetadata {
     pub total_queries: usize,
     pub total_executions: u64,
+    /// Sum of every group's total execution time (ms): the workload total that
+    /// per-query impact (share of database time) is measured against.
+    pub total_time_ms: f64,
     pub date_range_start: Option<DateTime<Utc>>,
     pub date_range_end: Option<DateTime<Utc>>,
     pub distinct_databases: Vec<String>,
@@ -297,11 +300,16 @@ impl InMemoryQueryStore {
         let mut keys = Vec::with_capacity(queries.len());
         let mut dbs: BTreeSet<String> = BTreeSet::new();
         let mut total_execs = 0u64;
+        let mut total_time_ms = 0.0f64;
         let mut min_ts = date_range_start;
         let mut max_ts = date_range_end;
 
         for (k, pq) in queries {
             total_execs += pq.statistics.count as u64;
+            let t = pq.statistics.total_duration_ms;
+            if t.is_finite() && t > 0.0 {
+                total_time_ms += t;
+            }
             if min_ts.is_none_or(|t| pq.statistics.min_timestamp < t) {
                 min_ts = Some(pq.statistics.min_timestamp);
             }
@@ -405,6 +413,7 @@ impl InMemoryQueryStore {
         let meta = StoreMetadata {
             total_queries: entries.len(),
             total_executions: total_execs,
+            total_time_ms,
             date_range_start: min_ts,
             date_range_end: max_ts,
             distinct_databases,
@@ -710,10 +719,18 @@ impl IndexedParquetStore {
             .map(|w| w.clamp(8, 24) as u16)
             .unwrap_or(0);
 
+        let total_time_ms: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(total_ms), 0.0) FROM query_groups \
+             WHERE snapshot_id = 1 AND total_ms > 0",
+            [],
+            |r| r.get(0),
+        )?;
+
         let manifest = bundle.manifest();
         let meta = StoreMetadata {
             total_queries: manifest.query_count as usize,
             total_executions: manifest.execution_count,
+            total_time_ms,
             date_range_start: Some(manifest.analysis_period.start),
             date_range_end: Some(manifest.analysis_period.end),
             distinct_databases,
@@ -1189,6 +1206,7 @@ impl DiffQueryStore {
         let meta = StoreMetadata {
             total_queries: target.meta.total_queries,
             total_executions: target.meta.total_executions,
+            total_time_ms: target.meta.total_time_ms,
             date_range_start: target.meta.date_range_start,
             date_range_end: target.meta.date_range_end,
             distinct_databases,

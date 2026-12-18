@@ -49,15 +49,141 @@ fn syntect_segment_to_span(style: &syntect::highlighting::Style, text: &str) -> 
     Span::styled(text.to_string(), span_style)
 }
 
-use crate::ui::app::{App, AppState, StateChange};
-use crate::ui::state::query_detail_view::{AnalysisStatus, AnalysisTab, QueryDetailView};
+use crate::ui::app::{App, AppState, LlmConfig, StateChange};
+use crate::ui::state::query_detail_view::{
+    AnalysisStatus, AnalysisTab, QueryDetailView, RootCauseSummary, SummarySource, SummaryStatus,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use pg_plansight_core::analysis::{
+    AnalysisContext, Severity, WorkloadImpactContext,
+    engine::{AnalysisEngineBuilder, EngineResult},
+};
 use pg_plansight_core::{ProcessedQuery, UNKNOWN_DATABASE};
 use pg_plansight_storage::{
     BundleWriteOptions, ExportFormat, InMemoryQueryStore, QueryFilter, QueryListItem, QueryPage,
     QueryStore, SortColumn, SortSpec, StoreMetadata,
 };
 use std::sync::Arc;
+
+#[cfg(feature = "llm-summary")]
+mod llm_runtime {
+    use pg_plansight_ml_llm::{BpeTokenizer, LlmModel, decode_psla, decode_pslm};
+    use std::path::Path;
+    use std::sync::{Arc, OnceLock};
+
+    pub struct LoadedLlm {
+        pub model: LlmModel,
+        pub tokenizer: BpeTokenizer,
+        pub lora_notice: Option<String>,
+    }
+
+    static LOADED_MODEL: OnceLock<Result<Arc<LoadedLlm>, String>> = OnceLock::new();
+    static LLM_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
+    /// Run `f` inside a lazily-created bounded Rayon thread pool sized to `num_threads`.
+    pub fn run_in_llm_pool<R: Send>(num_threads: usize, f: impl FnOnce() -> R + Send) -> R {
+        let pool = LLM_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads.max(1))
+                .thread_name(|idx| format!("plansight-llm-{idx}"))
+                .build()
+                .ok()
+        });
+        if let Some(pool) = pool {
+            pool.install(f)
+        } else {
+            f()
+        }
+    }
+
+    /// Returns whether the already-loaded base model currently has a LoRA adapter attached.
+    pub fn loaded_model_has_lora() -> bool {
+        LOADED_MODEL
+            .get()
+            .and_then(|res| res.as_ref().ok())
+            .is_some_and(|loaded| loaded.model.has_lora())
+    }
+
+    /// Lazy-load the `.pslm` model (and optional `.psla` LoRA adapter) once on first use
+    /// so TUI startup incurs 0 ms overhead.
+    pub fn load_model_once(
+        path: &Path,
+        lora_path: Option<&Path>,
+        explicit_lora: bool,
+    ) -> Result<Arc<LoadedLlm>, String> {
+        LOADED_MODEL
+            .get_or_init(|| load_model_from_path(path, lora_path, explicit_lora))
+            .clone()
+    }
+
+    pub fn load_model_from_path(
+        path: &Path,
+        lora_path: Option<&Path>,
+        explicit_lora: bool,
+    ) -> Result<Arc<LoadedLlm>, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Failed to read model {}: {e}", path.display()))?;
+        let pslm = decode_pslm(&bytes)
+            .map_err(|e| format!("Failed to decode .pslm {}: {e}", path.display()))?;
+        let mut model = LlmModel::from_pslm(&pslm)
+            .map_err(|e| format!("Failed to load LlmModel {}: {e}", path.display()))?;
+        let lora_notice = attach_lora_if_present(&mut model, lora_path, explicit_lora);
+        let tokenizer = BpeTokenizer::byte_level_default();
+        Ok(Arc::new(LoadedLlm {
+            model,
+            tokenizer,
+            lora_notice,
+        }))
+    }
+
+    fn attach_lora_if_present(
+        model: &mut LlmModel,
+        lora_path: Option<&Path>,
+        explicit_lora: bool,
+    ) -> Option<String> {
+        let path = lora_path?;
+        if !path.is_file() {
+            return if explicit_lora {
+                Some(format!(
+                    "Configured --lora-path not found ({}); running base model without LoRA.",
+                    path.display()
+                ))
+            } else {
+                None
+            };
+        }
+        let label = if explicit_lora {
+            "--lora-path"
+        } else {
+            "cached LoRA adapter"
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Some(format!(
+                    "Failed to read {label} {} ({err}); running base model without LoRA.",
+                    path.display()
+                ));
+            }
+        };
+        let adapter = match decode_psla(&bytes) {
+            Ok(adapter) => adapter,
+            Err(err) => {
+                return Some(format!(
+                    "Failed to decode {label} {} ({err}); running base model without LoRA.",
+                    path.display()
+                ));
+            }
+        };
+        if let Err(err) = model.set_lora(Some(adapter)) {
+            return Some(format!(
+                "LoRA adapter {} incompatible with base model ({err}); running base model without LoRA.",
+                path.display()
+            ));
+        }
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
@@ -194,6 +320,11 @@ pub struct ResultsState {
     date_range_start: Option<DateTime<Utc>>,
     date_range_end: Option<DateTime<Utc>>,
 
+    // Workload & LLM summary state
+    total_db_time_ms: f64,
+    llm_config: LlmConfig,
+    summary_cache: HashMap<String, RootCauseSummary>,
+
     // Current view mode
     view_mode: ViewMode,
 }
@@ -242,8 +373,10 @@ impl ResultsState {
 
     /// Create a [`ResultsState`] backed by any [`QueryStore`] (Parquet+SQLite,
     /// DiffQueryStore, or InMemoryQueryStore).
-    pub fn from_store(store: Box<dyn QueryStore>) -> Self {
+    /// `llm_config` drives root-cause summary generation in the detail view.
+    pub fn from_store_with_llm_config(store: Box<dyn QueryStore>, llm_config: LlmConfig) -> Self {
         let store_meta = store.metadata();
+        let total_db_time_ms = store_meta.total_time_ms;
         let cached_database_width = if store_meta.distinct_databases.is_empty() {
             None
         } else {
@@ -300,6 +433,9 @@ impl ResultsState {
             highlighted_sql_cache: HashMap::new(),
             date_range_start,
             date_range_end,
+            total_db_time_ms,
+            llm_config,
+            summary_cache: HashMap::new(),
             view_mode: ViewMode::List,
         };
 
@@ -308,22 +444,57 @@ impl ResultsState {
     }
 
     /// Create a new ResultsState from imported processed queries
+    #[allow(dead_code)]
     pub fn from_imported_data(
         processed_queries: HashMap<String, ProcessedQuery>,
         date_range_start: Option<DateTime<Utc>>,
         date_range_end: Option<DateTime<Utc>>,
     ) -> Self {
-        let store = InMemoryQueryStore::new(processed_queries, date_range_start, date_range_end);
-        Self::from_store(Box::new(store))
+        Self::from_imported_data_with_llm_config(
+            processed_queries,
+            date_range_start,
+            date_range_end,
+            LlmConfig::default(),
+        )
     }
 
+    /// Create a new ResultsState from imported processed queries with an explicit LLM config.
+    pub fn from_imported_data_with_llm_config(
+        processed_queries: HashMap<String, ProcessedQuery>,
+        date_range_start: Option<DateTime<Utc>>,
+        date_range_end: Option<DateTime<Utc>>,
+        llm_config: LlmConfig,
+    ) -> Self {
+        Self::new_with_processed_queries_and_llm_config(
+            processed_queries,
+            date_range_start,
+            date_range_end,
+            llm_config,
+        )
+    }
+
+    #[allow(dead_code)]
     pub fn new_with_processed_queries(
         processed_queries: HashMap<String, ProcessedQuery>,
         date_range_start: Option<DateTime<Utc>>,
         date_range_end: Option<DateTime<Utc>>,
     ) -> Self {
+        Self::new_with_processed_queries_and_llm_config(
+            processed_queries,
+            date_range_start,
+            date_range_end,
+            LlmConfig::default(),
+        )
+    }
+
+    pub fn new_with_processed_queries_and_llm_config(
+        processed_queries: HashMap<String, ProcessedQuery>,
+        date_range_start: Option<DateTime<Utc>>,
+        date_range_end: Option<DateTime<Utc>>,
+        llm_config: LlmConfig,
+    ) -> Self {
         let store = InMemoryQueryStore::new(processed_queries, date_range_start, date_range_end);
-        Self::from_store(Box::new(store))
+        Self::from_store_with_llm_config(Box::new(store), llm_config)
     }
 
     fn sort_processed_queries(&mut self) {
@@ -1053,8 +1224,24 @@ impl ResultsState {
 
     fn switch_to_detail_view(&mut self) {
         if let Some(selected_fingerprint) = self.selected_group_key() {
+            // Cancel any in-flight summary from a previous query before switching.
+            if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
+                detail_view.cancel_summary();
+            }
+
             let mut detail_view = QueryDetailView::new();
-            detail_view.start_analysis_delay();
+            if let Some(cached) = self.summary_cache.get(&selected_fingerprint) {
+                detail_view.summary_status = SummaryStatus::Completed(cached.clone());
+            }
+            if let Some(existing) = self
+                .hydrate_query(&selected_fingerprint)
+                .and_then(|q| q.plan_analysis.clone())
+            {
+                detail_view.analysis_result = Some(existing);
+                detail_view.analysis_status = AnalysisStatus::Completed;
+            } else {
+                detail_view.start_analysis_delay();
+            }
 
             self.view_mode = ViewMode::Detail {
                 query_fingerprint: selected_fingerprint,
@@ -1064,6 +1251,9 @@ impl ResultsState {
     }
 
     fn switch_to_list_view(&mut self) {
+        if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
+            detail_view.cancel_summary();
+        }
         self.view_mode = ViewMode::List;
     }
 
@@ -1363,15 +1553,26 @@ impl ResultsState {
     fn render_detail_view_static(
         f: &mut Frame,
         area: Rect,
+        query_fingerprint: &str,
         query: &ProcessedQuery,
         detail_view: &mut QueryDetailView,
         highlighted_sql_cache: &mut HashMap<String, Text<'static>>,
         syntax_set: &SyntaxSet,
         theme_set: &ThemeSet,
+        total_db_time_ms: f64,
+        llm_config: &LlmConfig,
+        summary_cache: &mut HashMap<String, RootCauseSummary>,
         notification: Option<(&str, bool)>,
     ) {
-        // Update analysis state
-        Self::update_analysis_static(detail_view, query);
+        // Update analysis and root-cause summary state
+        Self::update_analysis_static(
+            detail_view,
+            query_fingerprint,
+            query,
+            total_db_time_ms,
+            llm_config,
+            summary_cache,
+        );
 
         // Main layout: header + content + status
         let main_chunks = Layout::default()
@@ -1410,12 +1611,38 @@ impl ResultsState {
         Self::render_status_bar_static(f, main_chunks[2], notification);
     }
 
-    fn update_analysis_static(detail_view: &mut QueryDetailView, query: &ProcessedQuery) {
+    fn build_workload_context(
+        query: &ProcessedQuery,
+        total_db_time_ms: f64,
+    ) -> WorkloadImpactContext {
+        let query_total = query.statistics.total_duration_ms;
+        let total_time_share =
+            if total_db_time_ms.is_finite() && total_db_time_ms > 0.0 && query_total.is_finite() {
+                (query_total / total_db_time_ms).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        WorkloadImpactContext {
+            execution_count: query.statistics.count as u64,
+            mean_duration_ms: query.statistics.mean_duration_ms,
+            p95_duration_ms: query.statistics.percentiles.p95,
+            total_time_share,
+        }
+    }
+
+    fn update_analysis_static(
+        detail_view: &mut QueryDetailView,
+        query_fingerprint: &str,
+        query: &ProcessedQuery,
+        total_db_time_ms: f64,
+        llm_config: &LlmConfig,
+        summary_cache: &mut HashMap<String, RootCauseSummary>,
+    ) {
         // Check if we need to start analysis
         if let AnalysisStatus::Delayed(start_time) = detail_view.analysis_status
             && start_time.elapsed().as_millis() >= 200
         {
-            Self::start_analysis_static(detail_view, query);
+            Self::start_analysis_static(detail_view, query, total_db_time_ms);
         }
 
         // Check for analysis completion
@@ -1430,14 +1657,279 @@ impl ResultsState {
                     detail_view.analysis_status = AnalysisStatus::Failed(error);
                     detail_view.analysis_receiver = None;
                 }
-                Err(_) => {} // Still running
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    detail_view.analysis_status =
+                        AnalysisStatus::Failed("Analysis task terminated unexpectedly".to_string());
+                    detail_view.analysis_receiver = None;
+                }
+            }
+        }
+
+        // Once plan analysis is available, trigger Root-Cause Summary generation if not started.
+        if detail_view.summary_status == SummaryStatus::NotStarted {
+            let analysis_ref = detail_view
+                .analysis_result
+                .as_ref()
+                .or(query.plan_analysis.as_ref());
+            if let Some(plan_analysis) = analysis_ref.cloned() {
+                Self::start_summary_static(
+                    detail_view,
+                    query_fingerprint,
+                    query,
+                    &plan_analysis,
+                    llm_config,
+                    summary_cache,
+                );
+            }
+        }
+
+        // Poll in-flight summary generation
+        if let Some(receiver) = &mut detail_view.summary_receiver {
+            match receiver.try_recv() {
+                Ok(Ok(summary)) => {
+                    summary_cache.insert(query_fingerprint.to_string(), summary.clone());
+                    detail_view.summary_status = SummaryStatus::Completed(summary);
+                    detail_view.summary_receiver = None;
+                    detail_view.summary_cancel = None;
+                }
+                Ok(Err(error)) => {
+                    detail_view.summary_status = SummaryStatus::Failed(error);
+                    detail_view.summary_receiver = None;
+                    detail_view.summary_cancel = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    if matches!(detail_view.summary_status, SummaryStatus::Generating) {
+                        detail_view.summary_status =
+                            SummaryStatus::Failed("Summary generation cancelled".to_string());
+                    }
+                    detail_view.summary_receiver = None;
+                    detail_view.summary_cancel = None;
+                }
             }
         }
     }
 
-    fn start_analysis_static(detail_view: &mut QueryDetailView, _query: &ProcessedQuery) {
-        // Skip analysis for now to avoid complexity - just mark as completed
-        detail_view.analysis_status = AnalysisStatus::Completed;
+    fn start_analysis_static(
+        detail_view: &mut QueryDetailView,
+        query: &ProcessedQuery,
+        total_db_time_ms: f64,
+    ) {
+        // Reuse precomputed plan analysis from post-processing when available.
+        if let Some(existing) = &query.plan_analysis {
+            detail_view.analysis_result = Some(existing.clone());
+            detail_view.analysis_status = AnalysisStatus::Completed;
+            return;
+        }
+
+        let parsed_plan = query.representative_plan.parsed.clone();
+        let duration_ms = query.representative_plan.duration_ms;
+        let workload_ctx = Self::build_workload_context(query, total_db_time_ms);
+
+        let run_engine = move || {
+            let engine = AnalysisEngineBuilder::new()
+                .with_default_analyzers()
+                .build();
+            let context = AnalysisContext::new()
+                .with_query_duration(duration_ms)
+                .with_workload_context(workload_ctx);
+            engine.analyze(&parsed_plan, &context)
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            detail_view.analysis_receiver = Some(rx);
+            detail_view.analysis_status = AnalysisStatus::Running;
+            handle.spawn_blocking(move || {
+                let result = run_engine();
+                let _ = tx.send(Ok(result));
+            });
+        } else {
+            // Synchronous fallback for non-tokio unit tests.
+            detail_view.analysis_result = Some(run_engine());
+            detail_view.analysis_status = AnalysisStatus::Completed;
+        }
+    }
+
+    #[cfg(feature = "llm-summary")]
+    fn start_summary_static(
+        detail_view: &mut QueryDetailView,
+        query_fingerprint: &str,
+        query: &ProcessedQuery,
+        plan_analysis: &EngineResult,
+        llm_config: &LlmConfig,
+        summary_cache: &mut HashMap<String, RootCauseSummary>,
+    ) {
+        if let Some(cached) = summary_cache.get(query_fingerprint) {
+            detail_view.summary_status = SummaryStatus::Completed(cached.clone());
+            return;
+        }
+
+        let maybe_model_path = llm_config
+            .resolve_model_path()
+            .filter(|path| path.is_file());
+
+        let fallback_notice = if !llm_config.no_llm {
+            if let Some(missing_model) = llm_config
+                .model_path
+                .as_ref()
+                .filter(|path| !path.is_file())
+            {
+                Some(format!(
+                    "Configured --model-path not found ({}); falling back to causal template.",
+                    missing_model.display()
+                ))
+            } else if maybe_model_path.is_none() {
+                llm_config.lora_path.as_ref().map(|lora_path| {
+                    format!(
+                        "Configured --lora-path ({}) requires a base .pslm model (via --model-path or default cache path); falling back to [Causal Template].",
+                        lora_path.display()
+                    )
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(model_path) = maybe_model_path {
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicBool;
+
+            let parsed_plan = query.representative_plan.parsed.clone();
+            let combined_result = plan_analysis.combined_result.clone();
+            let stats = query.statistics.clone();
+            let llm_threads = llm_config.llm_threads;
+            let has_explicit_path = llm_config.model_path.is_some();
+            let resolved_lora_path = llm_config.resolve_lora_path();
+            let has_explicit_lora = llm_config.lora_path.is_some();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_worker = Arc::clone(&cancel);
+
+            let run_llm = move || -> Option<RootCauseSummary> {
+                let template_fallback = |notice: Option<String>| RootCauseSummary {
+                    text: pg_plansight_ml_llm::template_baseline::summarize_template(
+                        &parsed_plan,
+                        &combined_result,
+                    ),
+                    source: SummarySource::CausalTemplate,
+                    notice,
+                };
+
+                let loaded = match llm_runtime::load_model_once(
+                    &model_path,
+                    resolved_lora_path.as_deref(),
+                    has_explicit_lora,
+                ) {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        let notice = if has_explicit_path {
+                            Some(format!(
+                                "Failed to load --model-path ({err}); falling back to causal template."
+                            ))
+                        } else if has_explicit_lora {
+                            Some(format!(
+                                "Failed to load base model for --lora-path ({err}); falling back to [Causal Template]."
+                            ))
+                        } else {
+                            None
+                        };
+                        return Some(template_fallback(notice));
+                    }
+                };
+
+                let prompt = pg_plansight_ml_llm::serialize_plan_prompt(
+                    &parsed_plan,
+                    &combined_result,
+                    Some(&stats),
+                );
+                let prompt_tokens = loaded.tokenizer.encode(&prompt, true);
+                let cfg = pg_plansight_ml_llm::GenerateConfig::default();
+                let output = llm_runtime::run_in_llm_pool(llm_threads, || {
+                    loaded.model.generate(&prompt_tokens, &cfg, &cancel_worker)
+                });
+                if output.cancelled {
+                    return None;
+                }
+
+                let decoded = loaded.tokenizer.decode(&output.tokens).trim().to_string();
+                if decoded.is_empty() {
+                    return Some(template_fallback(loaded.lora_notice.clone()));
+                }
+
+                let report = pg_plansight_ml_llm::GroundingVerifier::new().verify(
+                    &decoded,
+                    &parsed_plan,
+                    &combined_result,
+                );
+                if !report.strict_pass {
+                    let grounding_msg =
+                        "LLM output failed grounding check; falling back to causal template.";
+                    let notice = match &loaded.lora_notice {
+                        Some(lora_msg) => format!("{lora_msg} {grounding_msg}"),
+                        None => grounding_msg.to_string(),
+                    };
+                    return Some(template_fallback(Some(notice)));
+                }
+
+                let source = if loaded.model.has_lora() {
+                    SummarySource::LocalLlmLora
+                } else {
+                    SummarySource::LocalLlm
+                };
+
+                Some(RootCauseSummary {
+                    text: decoded,
+                    source,
+                    notice: loaded.lora_notice.clone(),
+                })
+            };
+
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                detail_view.summary_cancel = Some(cancel);
+                detail_view.summary_receiver = Some(rx);
+                detail_view.summary_status = SummaryStatus::Generating;
+                handle.spawn_blocking(move || {
+                    if let Some(summary) = run_llm() {
+                        let _ = tx.send(Ok(summary));
+                    }
+                });
+            } else if let Some(summary) = run_llm() {
+                summary_cache.insert(query_fingerprint.to_string(), summary.clone());
+                detail_view.summary_status = SummaryStatus::Completed(summary);
+            }
+            return;
+        }
+
+        // No .pslm model present or --no-llm set: deterministic causal-chain template.
+        let text = pg_plansight_ml_llm::template_baseline::summarize_template(
+            &query.representative_plan.parsed,
+            &plan_analysis.combined_result,
+        );
+        let summary = RootCauseSummary {
+            text,
+            source: SummarySource::CausalTemplate,
+            notice: fallback_notice,
+        };
+        summary_cache.insert(query_fingerprint.to_string(), summary.clone());
+        detail_view.summary_status = SummaryStatus::Completed(summary);
+    }
+
+    #[cfg(not(feature = "llm-summary"))]
+    fn start_summary_static(
+        detail_view: &mut QueryDetailView,
+        _query_fingerprint: &str,
+        _query: &ProcessedQuery,
+        _plan_analysis: &EngineResult,
+        _llm_config: &LlmConfig,
+        _summary_cache: &mut HashMap<String, RootCauseSummary>,
+    ) {
+        detail_view.summary_status = SummaryStatus::Failed(
+            "Root-cause summary unavailable (built without `llm-summary` feature).".to_string(),
+        );
     }
 
     fn render_date_range_header_static(f: &mut Frame, area: Rect, query: &ProcessedQuery) {
@@ -1902,6 +2394,15 @@ impl ResultsState {
         f.render_widget(widget, area);
     }
 
+    fn severity_badge(severity: &Severity) -> (&'static str, Color) {
+        match severity {
+            Severity::Critical => ("Critical", Color::Red),
+            Severity::High => ("High", Color::LightRed),
+            Severity::Medium => ("Medium", Color::Yellow),
+            Severity::Low => ("Low", Color::Gray),
+        }
+    }
+
     fn render_analysis_insights_tab_static(
         f: &mut Frame,
         area: Rect,
@@ -1910,9 +2411,218 @@ impl ResultsState {
     ) {
         use ratatui::text::{Line, Span};
 
+        let wrap_width = area.width.saturating_sub(6).max(1) as usize;
         let mut lines = Vec::new();
 
-        // Complexity Analysis Insights
+        // 1. Root-Cause Summary card at top of Tab 5
+        match &detail_view.summary_status {
+            SummaryStatus::Completed(summary) => {
+                let tag_color = match summary.source {
+                    SummarySource::LocalLlm | SummarySource::LocalLlmLora => Color::Cyan,
+                    SummarySource::CausalTemplate => Color::Green,
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "Root-Cause Summary ",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        summary.source.tag(),
+                        Style::default().fg(tag_color).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                if let Some(notice) = &summary.notice {
+                    for wrapped in textwrap::wrap(notice, wrap_width) {
+                        lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(
+                                wrapped.into_owned(),
+                                Style::default()
+                                    .fg(Color::Yellow)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ]));
+                    }
+                }
+                for wrapped in textwrap::wrap(&summary.text, wrap_width) {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(wrapped.into_owned(), Style::default().fg(Color::White)),
+                    ]));
+                }
+                lines.push(Line::from(""));
+            }
+            SummaryStatus::Generating => {
+                #[cfg(feature = "llm-summary")]
+                let generating_tag = if llm_runtime::loaded_model_has_lora() {
+                    SummarySource::LocalLlmLora.tag()
+                } else {
+                    SummarySource::LocalLlm.tag()
+                };
+                #[cfg(not(feature = "llm-summary"))]
+                let generating_tag = SummarySource::LocalLlm.tag();
+
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "Root-Cause Summary ",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        generating_tag,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        "Generating root-cause summary...",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            }
+            SummaryStatus::NotStarted => {
+                lines.push(Line::from(vec![Span::styled(
+                    "Root-Cause Summary",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )]));
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        "Waiting for plan analysis...",
+                        Style::default().fg(Color::Gray),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            }
+            SummaryStatus::Failed(err) => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "Root-Cause Summary ",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("[Unavailable]", Style::default().fg(Color::Red)),
+                ]));
+                for wrapped in textwrap::wrap(err, wrap_width) {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(wrapped.into_owned(), Style::default().fg(Color::Gray)),
+                    ]));
+                }
+                lines.push(Line::from(""));
+            }
+        }
+
+        // 2. Plan Analysis Engine Results (Top 5 Impact-Ranked Issues)
+        let effective_analysis = detail_view
+            .analysis_result
+            .as_ref()
+            .or(query.plan_analysis.as_ref());
+
+        if let Some(plan_analysis) = effective_analysis {
+            lines.push(Line::from(vec![Span::styled(
+                "🔍 Plan Analysis Engine:",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )]));
+            lines.push(Line::from(format!(
+                "   Performance Assessment: {:?} ({} analyzers)",
+                plan_analysis.combined_result.summary.performance_assessment,
+                plan_analysis.analyzer_results.len()
+            )));
+
+            let top_issues = &plan_analysis.combined_result.summary.top_issues;
+            if !top_issues.is_empty() {
+                lines.push(Line::from("   Top Issues (Impact-Ranked):"));
+                let suggestion_width = wrap_width.saturating_sub(4).max(1);
+                for (idx, finding) in top_issues.iter().take(5).enumerate() {
+                    let rank = finding.impact_rank.unwrap_or((idx + 1) as u32);
+                    let impact_badge = match finding.impact_score {
+                        Some(score) if score.is_finite() => {
+                            format!("[#{rank} Impact: {score:.2}]")
+                        }
+                        _ => format!("[#{rank}]"),
+                    };
+                    let (sev_label, sev_color) = Self::severity_badge(&finding.severity);
+                    lines.push(Line::from(vec![
+                        Span::raw("   "),
+                        Span::styled(
+                            impact_badge,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(" "),
+                        Span::styled(
+                            format!("[{sev_label}]"),
+                            Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(" "),
+                        Span::styled(
+                            finding.title.clone(),
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    let suggestion = finding.suggestion.trim();
+                    if !suggestion.is_empty() {
+                        for (line_idx, wrapped) in textwrap::wrap(suggestion, suggestion_width)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let prefix = if line_idx == 0 {
+                                "     → "
+                            } else {
+                                "       "
+                            };
+                            lines.push(Line::from(vec![
+                                Span::styled(prefix, Style::default().fg(Color::DarkGray)),
+                                Span::styled(
+                                    wrapped.into_owned(),
+                                    Style::default().fg(Color::Gray),
+                                ),
+                            ]));
+                        }
+                    }
+                }
+            } else {
+                lines.push(Line::from("   No performance issues detected."));
+            }
+            lines.push(Line::from(""));
+        } else if matches!(
+            detail_view.analysis_status,
+            AnalysisStatus::Delayed(_) | AnalysisStatus::Running
+        ) {
+            lines.push(Line::from(vec![Span::styled(
+                "🔍 Running plan analysis...",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::ITALIC),
+            )]));
+            lines.push(Line::from(""));
+        } else if let AnalysisStatus::Failed(ref err) = detail_view.analysis_status {
+            lines.push(Line::from(vec![Span::styled(
+                format!("🔍 Plan analysis failed: {err}"),
+                Style::default().fg(Color::Red),
+            )]));
+            lines.push(Line::from(""));
+        }
+
+        // 3. Complexity Analysis Insights
         if let Some(complexity) = &query.complexity_score {
             lines.push(Line::from(vec![Span::styled(
                 "🧮 Complexity Analysis:",
@@ -1921,30 +2631,19 @@ impl ResultsState {
                     .add_modifier(Modifier::BOLD),
             )]));
             lines.push(Line::from(format!(
-                "   Total Score: {:.2}",
-                complexity.total_score
+                "   Total Score: {:.2} ({:?})",
+                complexity.total_score, complexity.classification
             )));
             lines.push(Line::from(format!(
-                "   Classification: {:?}",
-                complexity.classification
-            )));
-
-            lines.push(Line::from(format!(
-                "   Tables: {}",
-                complexity.breakdown.table_count
-            )));
-            lines.push(Line::from(format!(
-                "   Joins: {}",
-                complexity.breakdown.join_info.total_joins
-            )));
-            lines.push(Line::from(format!(
-                "   Functions: {}",
+                "   Tables: {} | Joins: {} | Functions: {}",
+                complexity.breakdown.table_count,
+                complexity.breakdown.join_info.total_joins,
                 complexity.breakdown.function_info.total_functions
             )));
             lines.push(Line::from(""));
         }
 
-        // Metadata Insights
+        // 4. Metadata Insights
         if let Some(metadata) = &query.metadata {
             lines.push(Line::from(vec![Span::styled(
                 "🏷️ Query Metadata:",
@@ -1953,14 +2652,9 @@ impl ResultsState {
                     .add_modifier(Modifier::BOLD),
             )]));
             lines.push(Line::from(format!(
-                "   Operation: {:?}",
-                metadata.operation
+                "   Operation: {:?} | Classification: {:?}",
+                metadata.operation, metadata.classification
             )));
-            lines.push(Line::from(format!(
-                "   Tables: {}",
-                metadata.table_references.len()
-            )));
-
             if !metadata.table_references.is_empty() {
                 let table_list: Vec<String> = metadata
                     .table_references
@@ -1968,19 +2662,15 @@ impl ResultsState {
                     .map(|tr| tr.table.clone())
                     .collect();
                 lines.push(Line::from(format!(
-                    "   Table List: {}",
+                    "   Tables ({}): {}",
+                    metadata.table_references.len(),
                     table_list.join(", ")
                 )));
             }
-
-            lines.push(Line::from(format!(
-                "   Classification: {:?}",
-                metadata.classification
-            )));
             lines.push(Line::from(""));
         }
 
-        // Regression Analysis Insights
+        // 5. Regression Analysis Insights
         if let Some(regression) = &query.regression_analysis {
             lines.push(Line::from(vec![Span::styled(
                 "📉 Performance Analysis:",
@@ -1988,20 +2678,16 @@ impl ResultsState {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             )]));
-            lines.push(Line::from(format!("   Status: {:?}", regression.status)));
-
             lines.push(Line::from(format!(
-                "   Trend: {:?}",
-                regression.temporal_analysis.trend
+                "   Status: {:?} | Trend: {:?}",
+                regression.status, regression.temporal_analysis.trend
             )));
 
-            if !regression.metric_regressions.is_empty() {
-                for metric in &regression.metric_regressions {
-                    lines.push(Line::from(format!(
-                        "   {:?}: {:?}",
-                        metric.metric, metric.severity
-                    )));
-                }
+            for metric in &regression.metric_regressions {
+                lines.push(Line::from(format!(
+                    "   {:?}: {:?}",
+                    metric.metric, metric.severity
+                )));
             }
 
             if !regression.recommendations.is_empty() {
@@ -2016,57 +2702,31 @@ impl ResultsState {
             lines.push(Line::from(""));
         }
 
-        // Plan Analysis Engine Results
-        if let Some(plan_analysis) = &query.plan_analysis {
-            lines.push(Line::from(vec![Span::styled(
-                "🔍 Plan Analysis Engine:",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            )]));
-            lines.push(Line::from(format!(
-                "   Analyzer Results: {}",
-                plan_analysis.analyzer_results.len()
-            )));
-            lines.push(Line::from(format!(
-                "   Performance Assessment: {:?}",
-                plan_analysis.combined_result.summary.performance_assessment
-            )));
-
-            // Show key findings
-            let all_findings = plan_analysis.combined_result.all_findings();
-            if !all_findings.is_empty() {
-                lines.push(Line::from("   Key Findings:"));
-                for finding in all_findings.iter().take(3) {
-                    lines.push(Line::from(format!(
-                        "   • {:?}: {}",
-                        finding.finding_type, finding.description
-                    )));
-                }
-            }
-            lines.push(Line::from(""));
-        }
-
-        // If no analysis available
-        if lines.is_empty() {
-            lines.push(Line::from(vec![Span::styled(
-                "Analysis data is being processed...",
-                Style::default().fg(Color::Gray),
-            )]));
-            lines.push(Line::from(""));
-            lines.push(Line::from("This information will be available once"));
-            lines.push(Line::from("post-processing is complete."));
+        let inner_height = area.height.saturating_sub(2) as usize;
+        let inner_width = area.width.saturating_sub(2) as usize;
+        // `Paragraph::line_count` is gated behind ratatui's unstable
+        // `rendered-line-info` feature, so compute the wrapped row count
+        // directly at `inner_width` using `Line::width()` + `textwrap::wrap`.
+        let wrapped_lines: usize = if inner_width == 0 {
+            0
         } else {
-            lines.push(Line::from(vec![Span::styled(
-                "✅ Analysis Complete",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )]));
-            lines.push(Line::from(
-                "All insights generated from post-processing phase.",
-            ));
-        }
+            lines
+                .iter()
+                .map(|line| {
+                    if line.width() <= inner_width {
+                        1
+                    } else {
+                        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                        textwrap::wrap(&text, inner_width).len().max(1)
+                    }
+                })
+                .sum()
+        };
+        let max_scroll = wrapped_lines
+            .saturating_sub(inner_height)
+            .min(u16::MAX as usize) as u16;
+        detail_view.analysis_max_scroll = Some(max_scroll);
+        detail_view.analysis_scroll = detail_view.analysis_scroll.min(max_scroll);
 
         let widget = Paragraph::new(lines)
             .block(
@@ -2080,6 +2740,7 @@ impl ResultsState {
                             .add_modifier(Modifier::BOLD),
                     ),
             )
+            .wrap(ratatui::widgets::Wrap { trim: false })
             .scroll((detail_view.analysis_scroll, 0));
         f.render_widget(widget, area);
     }
@@ -2403,11 +3064,15 @@ impl AppState for ResultsState {
                 Self::render_detail_view_static(
                     f,
                     area,
+                    &fp,
                     &query,
                     detail_view,
                     &mut self.highlighted_sql_cache,
                     &self.syntax_set,
                     &self.theme_set,
+                    self.total_db_time_ms,
+                    &self.llm_config,
+                    &mut self.summary_cache,
                     notification
                         .as_ref()
                         .map(|(message, is_error)| (message.as_str(), *is_error)),
@@ -2459,65 +3124,57 @@ impl AppState for ResultsState {
                 KeyCode::Char('1') => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
                         detail_view.selected_tab = AnalysisTab::Statistics;
+                        detail_view.analysis_scroll = 0;
+                        detail_view.analysis_max_scroll = None;
                     }
                     StateChange::Keep
                 }
                 KeyCode::Char('2') => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
                         detail_view.selected_tab = AnalysisTab::Complexity;
+                        detail_view.analysis_scroll = 0;
+                        detail_view.analysis_max_scroll = None;
                     }
                     StateChange::Keep
                 }
                 KeyCode::Char('3') => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
                         detail_view.selected_tab = AnalysisTab::Metadata;
+                        detail_view.analysis_scroll = 0;
+                        detail_view.analysis_max_scroll = None;
                     }
                     StateChange::Keep
                 }
                 KeyCode::Char('4') => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
                         detail_view.selected_tab = AnalysisTab::Regression;
+                        detail_view.analysis_scroll = 0;
+                        detail_view.analysis_max_scroll = None;
                     }
                     StateChange::Keep
                 }
                 KeyCode::Char('5') => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
                         detail_view.selected_tab = AnalysisTab::AnalysisInsights;
+                        detail_view.analysis_scroll = 0;
+                        detail_view.analysis_max_scroll = None;
                     }
                     StateChange::Keep
                 }
                 // Scrolling
                 KeyCode::Up => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
-                        match detail_view.selected_tab {
-                            AnalysisTab::Statistics
-                            | AnalysisTab::Complexity
-                            | AnalysisTab::Metadata
-                            | AnalysisTab::Regression => {
-                                detail_view.analysis_scroll =
-                                    detail_view.analysis_scroll.saturating_sub(1);
-                            }
-                            AnalysisTab::AnalysisInsights => {
-                                detail_view.analysis_scroll =
-                                    detail_view.analysis_scroll.saturating_sub(1);
-                            }
-                        }
+                        detail_view.analysis_scroll = detail_view.analysis_scroll.saturating_sub(1);
                     }
                     StateChange::Keep
                 }
                 KeyCode::Down => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
-                        match detail_view.selected_tab {
-                            AnalysisTab::Statistics
-                            | AnalysisTab::Complexity
-                            | AnalysisTab::Metadata
-                            | AnalysisTab::Regression => {
-                                detail_view.analysis_scroll += 1;
-                            }
-                            AnalysisTab::AnalysisInsights => {
-                                detail_view.analysis_scroll += 1;
-                            }
-                        }
+                        let next = detail_view.analysis_scroll.saturating_add(1);
+                        detail_view.analysis_scroll = match detail_view.analysis_max_scroll {
+                            Some(max) => next.min(max),
+                            None => next,
+                        };
                     }
                     StateChange::Keep
                 }
@@ -2530,7 +3187,11 @@ impl AppState for ResultsState {
                 }
                 KeyCode::PageDown => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
-                        detail_view.analysis_scroll += 10;
+                        let next = detail_view.analysis_scroll.saturating_add(10);
+                        detail_view.analysis_scroll = match detail_view.analysis_max_scroll {
+                            Some(max) => next.min(max),
+                            None => next,
+                        };
                     }
                     StateChange::Keep
                 }
@@ -2542,7 +3203,16 @@ impl AppState for ResultsState {
     }
 
     fn is_noninteractive(&self) -> bool {
-        false
+        if let ViewMode::Detail { detail_view, .. } = &self.view_mode {
+            let analysis_in_flight = matches!(
+                detail_view.analysis_status,
+                AnalysisStatus::Delayed(_) | AnalysisStatus::Running
+            );
+            let summary_in_flight = matches!(detail_view.summary_status, SummaryStatus::Generating);
+            analysis_in_flight || summary_in_flight
+        } else {
+            false
+        }
     }
 }
 
@@ -3063,5 +3733,426 @@ mod tests {
         let _ = state.process_list_key(key(KeyCode::Down));
         let sql_at_1 = state.get_current_sql().unwrap().to_string();
         assert_ne!(sql_at_0, sql_at_1);
+    }
+
+    // ─── Ranker & Root-Cause Summary integration ─────────────────────────────
+
+    #[test]
+    fn test_llm_config_resolve_model_path() {
+        let explicit = std::path::PathBuf::from("/tmp/custom-model.pslm");
+        let explicit_lora = std::path::PathBuf::from("/tmp/custom-adapter.psla");
+        let cfg = LlmConfig {
+            model_path: Some(explicit.clone()),
+            lora_path: Some(explicit_lora.clone()),
+            no_llm: false,
+            llm_threads: 4,
+        };
+        assert_eq!(cfg.resolve_model_path(), Some(explicit));
+        assert_eq!(cfg.resolve_lora_path(), Some(explicit_lora));
+
+        let disabled = LlmConfig {
+            model_path: Some(std::path::PathBuf::from("/tmp/custom-model.pslm")),
+            lora_path: Some(std::path::PathBuf::from("/tmp/custom-adapter.psla")),
+            no_llm: true,
+            llm_threads: 4,
+        };
+        assert_eq!(disabled.resolve_model_path(), None);
+        assert_eq!(disabled.resolve_lora_path(), None);
+    }
+
+    #[cfg(feature = "llm-summary")]
+    #[test]
+    fn test_load_model_from_path_attaches_lora_and_surfaces_mismatch_notice() {
+        use pg_plansight_ml_llm::{LlmModel, LoraAdapter, ModelConfig, encode_psla};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ModelConfig {
+            vocab_size: 260,
+            dim: 64,
+            hidden_dim: 128,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            max_seq_len: 128,
+            rope_theta_bits: 10_000.0f32.to_bits(),
+            rms_norm_eps_bits: 1e-5f32.to_bits(),
+            bos_token_id: 1,
+            eos_token_id: 2,
+        };
+        let model = LlmModel::new_synthetic(cfg.clone(), 7).unwrap();
+        let pslm_path = dir.path().join("tiny.pslm");
+        std::fs::write(&pslm_path, model.to_pslm().unwrap().as_slice()).unwrap();
+
+        let adapter = LoraAdapter::new_for_model(&cfg, 4, 8.0, 1).unwrap();
+        let psla_path = dir.path().join("adapter.psla");
+        std::fs::write(&psla_path, encode_psla(&adapter)).unwrap();
+
+        let loaded = llm_runtime::load_model_from_path(&pslm_path, Some(&psla_path), true).unwrap();
+        assert!(loaded.model.has_lora());
+        assert!(loaded.lora_notice.is_none());
+        assert_eq!(SummarySource::LocalLlmLora.tag(), "[Local 52M LLM + LoRA]");
+
+        // Mismatched adapter with explicit --lora-path surfaces a clear notice and keeps base model.
+        let mut wrong_cfg = cfg;
+        wrong_cfg.n_layers = 4;
+        let wrong_adapter = LoraAdapter::new_for_model(&wrong_cfg, 4, 8.0, 2).unwrap();
+        let wrong_psla_path = dir.path().join("wrong.psla");
+        std::fs::write(&wrong_psla_path, encode_psla(&wrong_adapter)).unwrap();
+
+        let loaded_wrong =
+            llm_runtime::load_model_from_path(&pslm_path, Some(&wrong_psla_path), true).unwrap();
+        assert!(!loaded_wrong.model.has_lora());
+        let notice = loaded_wrong
+            .lora_notice
+            .as_deref()
+            .expect("explicit mismatched --lora-path must surface a notice");
+        assert!(
+            notice.contains("incompatible"),
+            "unexpected notice: {notice}"
+        );
+
+        // Auto-discovered missing default adapter stays silent.
+        let missing_psla = dir.path().join("does-not-exist.psla");
+        let loaded_missing =
+            llm_runtime::load_model_from_path(&pslm_path, Some(&missing_psla), false).unwrap();
+        assert!(!loaded_missing.model.has_lora());
+        assert!(loaded_missing.lora_notice.is_none());
+
+        // Auto-discovered corrupt or incompatible adapter surfaces a notice.
+        let corrupt_psla = dir.path().join("corrupt.psla");
+        std::fs::write(&corrupt_psla, b"not-a-valid-psla").unwrap();
+        let loaded_corrupt =
+            llm_runtime::load_model_from_path(&pslm_path, Some(&corrupt_psla), false).unwrap();
+        assert!(!loaded_corrupt.model.has_lora());
+        let corrupt_notice = loaded_corrupt
+            .lora_notice
+            .as_deref()
+            .expect("corrupt auto-discovered .psla must surface a notice");
+        assert!(
+            corrupt_notice.contains("cached LoRA adapter"),
+            "unexpected notice: {corrupt_notice}"
+        );
+
+        let loaded_auto_wrong =
+            llm_runtime::load_model_from_path(&pslm_path, Some(&wrong_psla_path), false).unwrap();
+        assert!(!loaded_auto_wrong.model.has_lora());
+        let auto_wrong_notice = loaded_auto_wrong
+            .lora_notice
+            .as_deref()
+            .expect("incompatible auto-discovered .psla must surface a notice");
+        assert!(
+            auto_wrong_notice.contains("incompatible"),
+            "unexpected notice: {auto_wrong_notice}"
+        );
+    }
+
+    #[cfg(feature = "llm-summary")]
+    #[test]
+    fn test_explicit_lora_path_without_base_model_surfaces_notice_banner() {
+        let ts = fixed_ts(1_700_000_000);
+        let pq = make_processed_query(
+            "SELECT * FROM orders WHERE status = ?",
+            10,
+            250.0,
+            200.0,
+            300.0,
+            20.0,
+            ts,
+        );
+        let mut queries = HashMap::new();
+        queries.insert("fp_lora_notice".to_string(), pq);
+
+        let llm_config = LlmConfig {
+            model_path: None,
+            lora_path: Some(std::path::PathBuf::from("/tmp/custom-workload.psla")),
+            no_llm: false,
+            llm_threads: 2,
+        };
+        // Only run the fallback assertion if no default cached .pslm exists on the test host.
+        if llm_config.resolve_model_path().is_some_and(|p| p.is_file()) {
+            return;
+        }
+
+        let mut state = ResultsState::from_imported_data_with_llm_config(
+            queries,
+            Some(ts),
+            Some(ts),
+            llm_config,
+        );
+        state.switch_to_detail_view();
+
+        let hydrated = match &state.view_mode {
+            ViewMode::Detail {
+                query_fingerprint, ..
+            } => query_fingerprint.clone(),
+            ViewMode::List => panic!("expected Detail view"),
+        };
+        let hydrated = state.hydrate_query(&hydrated).expect("query hydrates");
+        if let ViewMode::Detail {
+            query_fingerprint,
+            detail_view,
+        } = &mut state.view_mode
+        {
+            detail_view.selected_tab = AnalysisTab::AnalysisInsights;
+            let query = &*hydrated;
+            ResultsState::start_analysis_static(detail_view, query, state.total_db_time_ms);
+            ResultsState::update_analysis_static(
+                detail_view,
+                query_fingerprint,
+                query,
+                state.total_db_time_ms,
+                &state.llm_config,
+                &mut state.summary_cache,
+            );
+
+            match &detail_view.summary_status {
+                SummaryStatus::Completed(summary) => {
+                    assert_eq!(summary.source, SummarySource::CausalTemplate);
+                    let notice = summary
+                        .notice
+                        .as_deref()
+                        .expect("explicit --lora-path without base .pslm must surface a notice");
+                    assert!(
+                        notice.contains("--lora-path") && notice.contains(".pslm"),
+                        "unexpected notice: {notice}"
+                    );
+                }
+                other => panic!("expected Completed summary with notice, got {other:?}"),
+            }
+
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30))
+                .expect("test terminal");
+            terminal
+                .draw(|f| {
+                    ResultsState::render_analysis_insights_tab_static(
+                        f,
+                        f.area(),
+                        query,
+                        detail_view,
+                    )
+                })
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            let rendered: String = buffer
+                .content()
+                .chunks(buffer.area.width as usize)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(rendered.contains("--lora-path"), "{rendered}");
+            assert!(rendered.contains("[Causal Template]"), "{rendered}");
+        } else {
+            panic!("expected Detail view");
+        }
+    }
+
+    #[test]
+    fn test_is_noninteractive_tracks_detail_async_work() {
+        let mut state = build_three_query_state();
+        assert!(!state.is_noninteractive());
+
+        state.switch_to_detail_view();
+        // Immediately after entering detail view, analysis is Delayed -> noninteractive = true
+        assert!(state.is_noninteractive());
+
+        if let ViewMode::Detail { detail_view, .. } = &mut state.view_mode {
+            detail_view.analysis_status = AnalysisStatus::Running;
+        }
+        assert!(state.is_noninteractive());
+
+        if let ViewMode::Detail { detail_view, .. } = &mut state.view_mode {
+            detail_view.analysis_status = AnalysisStatus::Completed;
+            detail_view.summary_status = SummaryStatus::Generating;
+        }
+        assert!(state.is_noninteractive());
+
+        if let ViewMode::Detail { detail_view, .. } = &mut state.view_mode {
+            detail_view.summary_status = SummaryStatus::Completed(RootCauseSummary {
+                text: "done".to_string(),
+                source: SummarySource::CausalTemplate,
+                notice: None,
+            });
+        }
+        assert!(!state.is_noninteractive());
+
+        state.switch_to_list_view();
+        assert!(!state.is_noninteractive());
+    }
+
+    #[test]
+    fn test_switch_to_list_view_cancels_summary() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut state = build_three_query_state();
+        state.switch_to_detail_view();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let ViewMode::Detail { detail_view, .. } = &mut state.view_mode {
+            detail_view.summary_cancel = Some(Arc::clone(&cancel));
+            detail_view.summary_status = SummaryStatus::Generating;
+        }
+
+        state.switch_to_list_view();
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_insights_tab_renders_root_cause_summary_and_ranked_issues() {
+        let ts = fixed_ts(1_700_000_000);
+        // Build a large SeqScan node that triggers findings from default analyzers
+        let mut large_scan = PlanNode::new(
+            NodeType::Scan(ScanType::SeqScan {
+                table: TableReference {
+                    schema: None,
+                    name: "orders".to_string(),
+                    alias: None,
+                },
+            }),
+            PlanCost {
+                startup_cost: 0.0,
+                min_total_cost: 12000.0,
+                max_total_cost: 12000.0,
+                estimated_rows: 500_000,
+                estimated_width: 64,
+            },
+            "Seq Scan on orders (cost=0.00..12000.00 rows=500000 width=64)".to_string(),
+        );
+        large_scan.actuals = Some(pg_plansight_core::PlanActuals {
+            actual_time_ms: Some(450.0),
+            actual_rows: Some(500_000),
+            actual_loops: Some(1),
+        });
+
+        let mut pq = make_processed_query(
+            "SELECT * FROM orders WHERE status = ?",
+            20,
+            450.0,
+            400.0,
+            500.0,
+            25.0,
+            ts,
+        );
+        pq.representative_plan.parsed = ParsedPlan::new(large_scan);
+        pq.representative_plan.parsed.execution_time_ms = Some(450.0);
+
+        let mut queries = HashMap::new();
+        queries.insert("fp_orders".to_string(), pq);
+
+        let llm_config = LlmConfig {
+            model_path: None,
+            lora_path: None,
+            no_llm: true,
+            llm_threads: 4,
+        };
+        let mut state = ResultsState::from_imported_data_with_llm_config(
+            queries,
+            Some(ts),
+            Some(ts),
+            llm_config,
+        );
+        state.switch_to_detail_view();
+
+        // Trigger analysis synchronously (no tokio runtime) and switch to Tab 5
+        let hydrated = match &state.view_mode {
+            ViewMode::Detail {
+                query_fingerprint, ..
+            } => query_fingerprint.clone(),
+            ViewMode::List => panic!("expected Detail view"),
+        };
+        let hydrated = state.hydrate_query(&hydrated).expect("query hydrates");
+        if let ViewMode::Detail {
+            query_fingerprint,
+            detail_view,
+        } = &mut state.view_mode
+        {
+            detail_view.selected_tab = AnalysisTab::AnalysisInsights;
+            let query = &*hydrated;
+            ResultsState::start_analysis_static(detail_view, query, state.total_db_time_ms);
+            ResultsState::update_analysis_static(
+                detail_view,
+                query_fingerprint,
+                query,
+                state.total_db_time_ms,
+                &state.llm_config,
+                &mut state.summary_cache,
+            );
+
+            assert_eq!(detail_view.analysis_status, AnalysisStatus::Completed);
+            let result = detail_view
+                .analysis_result
+                .as_ref()
+                .expect("analysis result populated");
+            assert!(
+                !result.combined_result.summary.top_issues.is_empty(),
+                "expected at least one impact-ranked top issue"
+            );
+
+            #[cfg(feature = "llm-summary")]
+            {
+                assert!(matches!(
+                    detail_view.summary_status,
+                    SummaryStatus::Completed(RootCauseSummary {
+                        source: SummarySource::CausalTemplate,
+                        ..
+                    })
+                ));
+                assert!(state.summary_cache.contains_key("fp_orders"));
+            }
+
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+                .expect("test terminal");
+            terminal
+                .draw(|f| {
+                    ResultsState::render_analysis_insights_tab_static(
+                        f,
+                        f.area(),
+                        query,
+                        detail_view,
+                    )
+                })
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            let rendered: String = buffer
+                .content()
+                .chunks(buffer.area.width as usize)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            assert!(rendered.contains("Root-Cause Summary"), "{rendered}");
+            #[cfg(feature = "llm-summary")]
+            assert!(rendered.contains("[Causal Template]"), "{rendered}");
+            assert!(rendered.contains("[#1 Impact:"), "{rendered}");
+        } else {
+            panic!("expected Detail view");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_start_analysis_static_runs_async_and_delivers_result() {
+        let mut state = build_three_query_state();
+        state.switch_to_detail_view();
+
+        let (fp, mut detail_view) = match std::mem::replace(&mut state.view_mode, ViewMode::List) {
+            ViewMode::Detail {
+                query_fingerprint,
+                detail_view,
+            } => (query_fingerprint, detail_view),
+            ViewMode::List => panic!("expected Detail view"),
+        };
+
+        let hydrated = state.hydrate_query(&fp).expect("query hydrates");
+        let query = &*hydrated;
+        ResultsState::start_analysis_static(&mut detail_view, query, state.total_db_time_ms);
+        assert_eq!(detail_view.analysis_status, AnalysisStatus::Running);
+        assert!(detail_view.analysis_receiver.is_some());
+
+        // Await the oneshot receiver directly to verify spawn_blocking delivery
+        let rx = detail_view
+            .analysis_receiver
+            .take()
+            .expect("receiver present");
+        let delivered = rx.await.expect("channel ok").expect("analysis ok");
+        assert!(!delivered.analyzer_results.is_empty());
     }
 }

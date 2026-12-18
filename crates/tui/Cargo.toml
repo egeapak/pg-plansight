@@ -17,6 +17,10 @@ categories = ["command-line-utilities", "database"]
 name = "pg-plansight"
 path = "src/main.rs"
 
+[features]
+default = ["llm-summary"]
+llm-summary = ["dep:pg-plansight-ml-llm"]
+
 [dependencies]
 # Core parsing functionality
 # Version alongside the path so these crates are actually publishable:
@@ -24,10 +28,11 @@ path = "src/main.rs"
 pg-plansight-core = { path = "../core", version = "0.2.0" }
 pg-plansight-storage = { path = "../storage", version = "0.2.0" }
 pg-plansight-pg-client = { path = "../pg-client", version = "0.2.0" }
+pg-plansight-ml-llm = { path = "../ml-llm", version = "0.2.0", optional = true }
 
 # TUI dependencies
 arboard = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["env"] }
 crossterm = { workspace = true }
 ratatui = { workspace = true }
 syntect = { workspace = true }

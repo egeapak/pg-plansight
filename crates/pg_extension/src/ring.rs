@@ -12,6 +12,7 @@ use pgrx::prelude::*;
 #[cfg(feature = "pg12")]
 use pgrx::PgSharedMemoryInitialization;
 use pgrx::{PGRXSharedMemory, PgLwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Max stored bytes of query text per record (truncated beyond this).
@@ -62,6 +63,9 @@ pub struct Ring {
     /// Unix epoch seconds of the last drain (0.0 = never). Lets operators tell
     /// "nothing matched" from "the worker isn't draining".
     last_drain_epoch: f64,
+    /// Cross-process generation counter bumped by `plansight_reset()` so the
+    /// background worker invalidates its process-local drift model cache.
+    drift_reset_gen: AtomicU64,
     // --- Self-overhead accounting (resettable via plansight_reset_stats). The
     // nanoseconds spent in the ExecutorEnd capture body (gate + render + ring
     // push / sync persist) — i.e. the latency we add to a captured query. Does
@@ -85,6 +89,7 @@ impl Default for Ring {
             dropped_total: 0,
             captured_total: 0,
             last_drain_epoch: 0.0,
+            drift_reset_gen: AtomicU64::new(0),
             ovh_count: 0,
             ovh_sum_ns: 0,
             ovh_sumsq_ns: 0,
@@ -109,18 +114,36 @@ pub static RING: PgLwLock<Ring> = PgLwLock::new();
 /// `shared_preload_libraries`). Touching `RING` without it panics inside
 /// pgrx's lock ("PgLwLock was not initialized"), so SQL functions must check
 /// this first and raise a proper PostgreSQL error instead.
-static SHMEM_INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHMEM_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// True when the shared-memory ring is available (library preloaded).
 pub fn is_available() -> bool {
-    SHMEM_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed)
+    SHMEM_INITIALIZED.load(Ordering::Relaxed)
 }
 
 /// Register the ring in shared memory. Call from `_PG_init` during
 /// `shared_preload_libraries` processing (the macro installs the shmem hooks).
 pub fn init_shmem() {
     pgrx::pg_shmem_init!(RING);
-    SHMEM_INITIALIZED.store(true, std::sync::atomic::Ordering::Relaxed);
+    SHMEM_INITIALIZED.store(true, Ordering::Relaxed);
+}
+
+/// Bump the shared-memory drift reset generation counter (called by
+/// `plansight_reset()`). No-op if shared memory was not initialized.
+pub fn bump_drift_reset_gen() {
+    if is_available() {
+        RING.share().drift_reset_gen.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Read the current shared-memory drift reset generation counter. Returns `0`
+/// if shared memory was not initialized.
+pub fn drift_reset_gen() -> u64 {
+    if is_available() {
+        RING.share().drift_reset_gen.load(Ordering::Acquire)
+    } else {
+        0
+    }
 }
 
 fn copy_truncated(dst: &mut [u8], src: &[u8]) -> u32 {
@@ -402,5 +425,14 @@ mod tests {
         let _ = r.take_recs_into(&mut recs);
         assert_eq!(recs[0].sql_len as usize, SQL_CAP);
         assert_eq!(recs[0].plan_len as usize, PLAN_CAP);
+    }
+
+    #[test]
+    fn drift_reset_gen_increments_atomically() {
+        assert!(!is_available());
+        let r = empty_ring();
+        assert_eq!(r.drift_reset_gen.load(Ordering::Acquire), 0);
+        r.drift_reset_gen.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(r.drift_reset_gen.load(Ordering::Acquire), 1);
     }
 }

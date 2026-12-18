@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 use tokio::task::JoinHandle;
 
-use crate::ui::app::{App, AppState, StateChange};
+use crate::ui::app::{App, AppState, LlmConfig, StateChange};
 use crate::ui::state::results_state::ResultsState;
 use hashbrown::HashMap;
 use pg_plansight_core::{
@@ -65,6 +65,7 @@ pub struct LogParsingState {
     log_file_paths: Vec<PathBuf>,
     date_filter: DateFilter,
     log_line_prefix: LogLinePrefix,
+    llm_config: LlmConfig,
     parsing_task: Option<JoinHandle<()>>,
     progress_receiver: Option<mpsc::Receiver<ParseProgress>>,
     file_progress: Vec<FileProgress>,
@@ -93,10 +94,25 @@ pub struct LogParsingState {
 }
 
 impl LogParsingState {
+    #[allow(dead_code)]
     pub fn new(
         log_file_paths: Vec<PathBuf>,
         date_filter: DateFilter,
         log_line_prefix: LogLinePrefix,
+    ) -> Self {
+        Self::new_with_llm_config(
+            log_file_paths,
+            date_filter,
+            log_line_prefix,
+            LlmConfig::default(),
+        )
+    }
+
+    pub fn new_with_llm_config(
+        log_file_paths: Vec<PathBuf>,
+        date_filter: DateFilter,
+        log_line_prefix: LogLinePrefix,
+        llm_config: LlmConfig,
     ) -> Self {
         let log_file_paths = expand_files(&log_file_paths);
         let file_progress: Vec<FileProgress> = log_file_paths
@@ -114,6 +130,7 @@ impl LogParsingState {
             log_file_paths,
             date_filter,
             log_line_prefix,
+            llm_config,
             parsing_task: None,
             progress_receiver: None,
             file_progress,
@@ -557,22 +574,45 @@ impl LogParsingState {
                 return;
             }
 
+            // Compute total DB time across all query groups for workload_time_share
+            let total_db_time_ms: f64 = processed_queries
+                .values()
+                .map(|q| q.statistics.total_duration_ms)
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .sum();
+
+            // The canonical analyzer set lives in core so the TUI and
+            // the pg extension report identical findings.
+            let analysis_engine = pg_plansight_core::analysis::engine::AnalysisEngineBuilder::new()
+                .with_default_analyzers()
+                .build();
+
             // Run the analysis engine on each query group's representative plan
             processed_queries
                 .par_iter_mut()
                 .for_each(|(_, processed_query)| {
-                    use pg_plansight_core::analysis::{
-                        AnalysisContext, engine::AnalysisEngineBuilder,
+                    use pg_plansight_core::analysis::{AnalysisContext, WorkloadImpactContext};
+
+                    let query_total = processed_query.statistics.total_duration_ms;
+                    let workload_time_share = if total_db_time_ms.is_finite()
+                        && total_db_time_ms > 0.0
+                        && query_total.is_finite()
+                    {
+                        (query_total / total_db_time_ms).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let workload_ctx = WorkloadImpactContext {
+                        execution_count: processed_query.statistics.count as u64,
+                        mean_duration_ms: processed_query.statistics.mean_duration_ms,
+                        p95_duration_ms: processed_query.statistics.percentiles.p95,
+                        total_time_share: workload_time_share,
                     };
 
-                    // The canonical analyzer set lives in core so the TUI and
-                    // the pg extension report identical findings.
-                    let analysis_engine = AnalysisEngineBuilder::new()
-                        .with_default_analyzers()
-                        .build();
-
-                    // Create analysis context
-                    let context = AnalysisContext::new();
+                    // Create analysis context with workload impact statistics
+                    let context = AnalysisContext::new()
+                        .with_query_duration(processed_query.representative_plan.duration_ms)
+                        .with_workload_context(workload_ctx);
 
                     // Run analysis on the representative plan
                     let result = analysis_engine
@@ -962,20 +1002,22 @@ impl AppState for LogParsingState {
                 if self.awaiting_user_input {
                     // User pressed Enter, transition to results
                     if let Some(processed_queries) = self.processed_queries.take() {
-                        let results_state = ResultsState::new_with_processed_queries(
+                        let results_state = ResultsState::new_with_processed_queries_and_llm_config(
                             processed_queries,
                             self.date_range_start,
                             self.date_range_end,
+                            self.llm_config.clone(),
                         );
                         return StateChange::Change(Box::new(results_state));
                     }
                     if let Some(Ok(grouped)) = self.final_result.take() {
                         // Fallback: grouped plans that post-processing has not
                         // annotated yet (no complexity/metadata/regression).
-                        let results_state = ResultsState::new_with_processed_queries(
+                        let results_state = ResultsState::new_with_processed_queries_and_llm_config(
                             grouped.groups,
                             self.date_range_start,
                             self.date_range_end,
+                            self.llm_config.clone(),
                         );
                         return StateChange::Change(Box::new(results_state));
                     }
@@ -1066,6 +1108,7 @@ mod tests {
             log_file_paths: vec![],
             date_filter: DateFilter::new(None, None),
             log_line_prefix: LogLinePrefix::default(),
+            llm_config: LlmConfig::default(),
             parsing_task: None,
             progress_receiver: None,
             file_progress: vec![],
@@ -1099,6 +1142,7 @@ mod tests {
             log_file_paths: vec![],
             date_filter: DateFilter::new(None, None),
             log_line_prefix: LogLinePrefix::default(),
+            llm_config: LlmConfig::default(),
             parsing_task: None,
             progress_receiver: None,
             file_progress: vec![],
@@ -1134,6 +1178,7 @@ mod tests {
             log_file_paths: vec![],
             date_filter: DateFilter::new(None, None),
             log_line_prefix: LogLinePrefix::default(),
+            llm_config: LlmConfig::default(),
             parsing_task: None,
             progress_receiver: None,
             file_progress: vec![],
@@ -1172,6 +1217,7 @@ mod tests {
             log_file_paths: vec![],
             date_filter: DateFilter::new(None, None),
             log_line_prefix: LogLinePrefix::default(),
+            llm_config: LlmConfig::default(),
             parsing_task: None,
             progress_receiver: None,
             file_progress: vec![],
@@ -1218,6 +1264,7 @@ mod tests {
             log_file_paths: vec![],
             date_filter: DateFilter::new(None, None),
             log_line_prefix: LogLinePrefix::default(),
+            llm_config: LlmConfig::default(),
             parsing_task: None,
             progress_receiver: None,
             file_progress: vec![],

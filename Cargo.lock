@@ -3008,6 +3008,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "mimalloc",
  "pg-plansight-core",
+ "pg-plansight-ml-llm",
  "pg-plansight-pg-client",
  "pg-plansight-storage",
  "ratatui",
@@ -3025,7 +3026,12 @@ name = "pg-plansight-bench-harness"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "clap",
+ "pg-plansight-core",
  "postgres",
+ "serde",
+ "serde_json",
  "testcontainers",
 ]
 
@@ -3091,6 +3097,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "urlencoding",
+]
+
+[[package]]
+name = "pg-plansight-ml-llm"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "hashbrown 0.17.1",
+ "pg-plansight-core",
+ "rayon",
+ "xxhash-rust",
 ]
 
 [[package]]
