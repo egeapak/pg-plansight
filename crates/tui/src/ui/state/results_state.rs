@@ -336,10 +336,12 @@ impl ResultsState {
             column: self.sort_state.order.to_sort_column(),
             ascending: self.sort_state.ascending,
         };
-        match self
-            .store
-            .query_page(&self.active_filter, &spec, self.window_offset, self.page_size)
-        {
+        match self.store.query_page(
+            &self.active_filter,
+            &spec,
+            self.window_offset,
+            self.page_size,
+        ) {
             Ok(page) => {
                 self.sorted_query_fingerprints =
                     page.items.iter().map(|i| i.group_key.clone()).collect();
@@ -1275,8 +1277,7 @@ impl ResultsState {
                 match self.focused_pane {
                     FocusedPane::QueryList => {
                         let max_index = self.get_unique_query_count().saturating_sub(1);
-                        self.selected_query_index =
-                            (self.selected_query_index + 20).min(max_index);
+                        self.selected_query_index = (self.selected_query_index + 20).min(max_index);
                         self.ensure_selection_in_window();
                         self.query_scroll = 0;
                         self.plan_scroll = 0;

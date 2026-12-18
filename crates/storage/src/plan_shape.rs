@@ -63,7 +63,9 @@ pub fn node_relation_name(node_type: &NodeType) -> Option<&str> {
 /// Extract index name from a node, if applicable.
 pub fn node_index_name(node_type: &NodeType) -> Option<&str> {
     match node_type {
-        NodeType::Scan(ScanType::IndexScan { index: Some(idx), .. })
+        NodeType::Scan(ScanType::IndexScan {
+            index: Some(idx), ..
+        })
         | NodeType::Scan(ScanType::BitmapIndexScan { index: Some(idx) }) => Some(&idx.name),
         _ => None,
     }
@@ -158,14 +160,7 @@ pub fn flatten_plan_nodes(
     plan: &ParsedPlan,
 ) -> Vec<FlattenedPlanNode> {
     let mut out = Vec::new();
-    flatten_rec(
-        fingerprint,
-        database,
-        &plan.root,
-        None,
-        0,
-        &mut out,
-    );
+    flatten_rec(fingerprint, database, &plan.root, None, 0, &mut out);
     out
 }
 

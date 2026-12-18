@@ -3,9 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
-use pg_plansight_core::{
-    LATENCY_BUCKET_BOUNDS_SECONDS, LATENCY_BUCKET_COUNT, looks_parameterised,
-};
+use pg_plansight_core::{LATENCY_BUCKET_BOUNDS_SECONDS, LATENCY_BUCKET_COUNT, looks_parameterised};
 use pg_plansight_pg_client::tokio_postgres::{self, Client};
 use pg_plansight_storage::{
     BundleManifest, BundleReader, BundleWriteOptions, BundleWriter, HistogramRecord,
@@ -73,6 +71,18 @@ pub async fn archive_history(
     redact: bool,
     dry_run: bool,
 ) -> Result<ArchiveSummary> {
+    // Relative values such as `30d` are parsed separately against the wall
+    // clock, so the same value for both flags can differ by a few microseconds.
+    // Treat a gap under one second as equal and clamp to the histogram cutoff.
+    let prune_inactive_statements = match prune_inactive_statements {
+        Some(inactive_before)
+            if inactive_before > histogram_older_than
+                && inactive_before - histogram_older_than < chrono::Duration::seconds(1) =>
+        {
+            Some(histogram_older_than)
+        }
+        other => other,
+    };
     if let Some(inactive_before) = prune_inactive_statements
         && inactive_before > histogram_older_than
     {
@@ -83,29 +93,76 @@ pub async fn archive_history(
         );
     }
 
+    // Never replace an existing archive: its rows may already be pruned from
+    // PostgreSQL, so overwriting it would lose that history for good.
+    if out_dir.exists() {
+        bail!(
+            "archive target {} already exists; choose a new --out path (for example one \
+             per run) so earlier archives are never overwritten",
+            out_dir.display()
+        );
+    }
+
     let client = pg_plansight_pg_client::connect(dsn).await?;
 
+    // One REPEATABLE READ transaction covers read, archive and prune. The
+    // DELETEs only see rows in the snapshot that was archived. If a concurrent
+    // capture changes one of those rows, PostgreSQL raises a serialization
+    // failure, the transaction rolls back, and nothing is pruned.
     client
-        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         .await
-        .context("starting repeatable-read archival snapshot")?;
+        .context("starting repeatable-read archival transaction")?;
 
-    let snapshot_ts_text: String = client
-        .query_one("SELECT now()::text", &[])
-        .await
-        .context("reading snapshot timestamp")?
-        .get(0);
-
-    let fetch_res = fetch_archival_in_tx(
+    let res = archive_in_tx(
         &client,
+        out_dir,
+        histogram_older_than,
+        prune_inactive_statements,
+        redact,
+        dry_run,
+    )
+    .await;
+
+    match res {
+        Ok(summary) if !dry_run => {
+            client
+                .batch_execute("COMMIT")
+                .await
+                .context("committing archival prune")?;
+            Ok(summary)
+        }
+        Ok(summary) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Ok(summary)
+        }
+        Err(e) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            // Nothing was pruned, and `out_dir` did not exist before this run,
+            // so remove the partial archive and let a retry use the same path.
+            if out_dir.exists() {
+                let _ = std::fs::remove_dir_all(out_dir);
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn archive_in_tx(
+    client: &Client,
+    out_dir: &Path,
+    histogram_older_than: DateTime<Utc>,
+    prune_inactive_statements: Option<DateTime<Utc>>,
+    redact: bool,
+    dry_run: bool,
+) -> Result<ArchiveSummary> {
+    let (statements, histograms) = fetch_archival_in_tx(
+        client,
         histogram_older_than,
         prune_inactive_statements,
         redact,
     )
-    .await;
-    let _ = client.batch_execute("ROLLBACK").await;
-
-    let (statements, histograms) = fetch_res?;
+    .await?;
     let expected_stmts = statements.len() as u64;
     let expected_hists = histograms.len() as u64;
 
@@ -134,14 +191,25 @@ pub async fn archive_history(
         &write_opts,
     )?;
 
-    // Verify archive integrity before pruning PostgreSQL tables.
-    let verified = BundleReader::open(out_dir)
-        .context("verifying archived Parquet bundle before pruning")?;
-    if verified.manifest().tables.statements.rows != expected_stmts
-        || verified.manifest().tables.histograms.rows != expected_hists
-    {
+    // Verify the archive from disk before pruning: checksums match and the
+    // Parquet files read back with the expected row counts.
+    let verified =
+        BundleReader::open(out_dir).context("verifying archived Parquet bundle before pruning")?;
+    verified
+        .verify_checksums()
+        .context("verifying archived Parquet bundle checksums before pruning")?;
+    let read_stmts = verified
+        .read_statements()
+        .context("reading back archived statements before pruning")?
+        .len() as u64;
+    let read_hists = verified
+        .read_histograms()
+        .context("reading back archived histograms before pruning")?
+        .len() as u64;
+    if read_stmts != expected_stmts || read_hists != expected_hists {
         bail!(
-            "archive verification failed (expected {expected_stmts} statements / {expected_hists} histograms); aborting prune"
+            "archive verification failed (expected {expected_stmts} statements / \
+             {expected_hists} histograms, read back {read_stmts} / {read_hists}); aborting prune"
         );
     }
     ensure_index(&verified, true)?;
@@ -155,54 +223,35 @@ pub async fn archive_history(
         });
     }
 
-    let hist_cutoff = histogram_older_than.timestamp() as f64
-        + f64::from(histogram_older_than.timestamp_subsec_nanos()) / 1e9;
     let histograms_pruned = client
         .execute(
             "DELETE FROM plansight.query_histogram WHERE bucket < to_timestamp($1)",
-            &[&hist_cutoff],
+            &[&dt_to_epoch(histogram_older_than)],
         )
         .await
         .context("pruning plansight.query_histogram")?;
+    if histograms_pruned != expected_hists {
+        bail!(
+            "histogram prune would delete {histograms_pruned} rows but {expected_hists} were \
+             archived; rolling back"
+        );
+    }
 
     let statements_pruned = if let Some(inactive_before) = prune_inactive_statements {
-        let inactive_epoch = inactive_before.timestamp() as f64
-            + f64::from(inactive_before.timestamp_subsec_nanos()) / 1e9;
-        // Race-free guard: skip any statement updated after the archival snapshot.
-        // Fall back cleanly if the extension is still on 0.2.0 (without updated_at).
-        let has_updated_at: bool = client
-            .query_one(
-                "SELECT EXISTS (
-                    SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = 'plansight'
-                      AND table_name = 'statements'
-                      AND column_name = 'updated_at'
-                )",
-                &[],
+        let pruned = client
+            .execute(
+                "DELETE FROM plansight.statements WHERE last_seen < to_timestamp($1)",
+                &[&dt_to_epoch(inactive_before)],
             )
             .await
-            .map(|r| r.get(0))
-            .unwrap_or(false);
-
-        if has_updated_at {
-            client
-                .execute(
-                    "DELETE FROM plansight.statements
-                     WHERE last_seen < to_timestamp($1)
-                       AND updated_at <= $2::timestamptz",
-                    &[&inactive_epoch, &snapshot_ts_text],
-                )
-                .await
-                .context("pruning inactive plansight.statements")?
-        } else {
-            client
-                .execute(
-                    "DELETE FROM plansight.statements WHERE last_seen < to_timestamp($1)",
-                    &[&inactive_epoch],
-                )
-                .await
-                .context("pruning inactive plansight.statements")?
+            .context("pruning inactive plansight.statements")?;
+        if pruned != expected_stmts {
+            bail!(
+                "statement prune would delete {pruned} rows but {expected_stmts} were archived; \
+                 rolling back"
+            );
         }
+        pruned
     } else {
         0
     };
@@ -270,7 +319,7 @@ async fn fetch_snapshot_in_tx(
             max_time_ms
         FROM plansight.query_histogram
         WHERE ($1::text IS NULL OR database = $1)
-          AND ($2::double precision IS NULL OR bucket >= to_timestamp($2))
+          AND ($2::double precision IS NULL OR bucket >= to_timestamp(floor($2 / 3600.0) * 3600.0))
           AND ($3::double precision IS NULL OR bucket <= to_timestamp($3))
     ";
 
@@ -405,13 +454,17 @@ fn pg_row_to_statement(row: &tokio_postgres::Row, redact: bool) -> StatementReco
 
     let (complexity_score, complexity_class) = complexity_json
         .as_deref()
-        .and_then(|s| serde_json::from_str::<pg_plansight_core::sql_analysis::ComplexityScore>(s).ok())
+        .and_then(|s| {
+            serde_json::from_str::<pg_plansight_core::sql_analysis::ComplexityScore>(s).ok()
+        })
         .map(|c| (Some(c.total_score), Some(format!("{:?}", c.classification))))
         .unwrap_or((None, None));
 
     let (operation, workload_type) = metadata_json
         .as_deref()
-        .and_then(|s| serde_json::from_str::<pg_plansight_core::sql_analysis::QueryMetadata>(s).ok())
+        .and_then(|s| {
+            serde_json::from_str::<pg_plansight_core::sql_analysis::QueryMetadata>(s).ok()
+        })
         .map(|m| {
             (
                 Some(format!("{:?}", m.operation)),
@@ -420,28 +473,28 @@ fn pg_row_to_statement(row: &tokio_postgres::Row, redact: bool) -> StatementReco
         })
         .unwrap_or((None, None));
 
-    let (total_findings, critical_findings, high_findings, plan_assessment) =
-        if let Some(pa_str) = plan_analysis_json_raw.as_deref()
-            && let Some(er) = deserialize_plan_analysis(pa_str)
-        {
-            let sum = &er.combined_result.summary;
-            let crit = *sum
-                .severity_counts
-                .get(&pg_plansight_core::analysis::Severity::Critical)
-                .unwrap_or(&0) as u32;
-            let high = *sum
-                .severity_counts
-                .get(&pg_plansight_core::analysis::Severity::High)
-                .unwrap_or(&0) as u32;
-            (
-                Some(sum.total_findings as u32),
-                Some(crit),
-                Some(high),
-                Some(format!("{:?}", sum.performance_assessment)),
-            )
-        } else {
-            (None, None, None, None)
-        };
+    let (total_findings, critical_findings, high_findings, plan_assessment) = if let Some(pa_str) =
+        plan_analysis_json_raw.as_deref()
+        && let Some(er) = deserialize_plan_analysis(pa_str)
+    {
+        let sum = &er.combined_result.summary;
+        let crit = *sum
+            .severity_counts
+            .get(&pg_plansight_core::analysis::Severity::Critical)
+            .unwrap_or(&0) as u32;
+        let high = *sum
+            .severity_counts
+            .get(&pg_plansight_core::analysis::Severity::High)
+            .unwrap_or(&0) as u32;
+        (
+            Some(sum.total_findings as u32),
+            Some(crit),
+            Some(high),
+            Some(format!("{:?}", sum.performance_assessment)),
+        )
+    } else {
+        (None, None, None, None)
+    };
 
     // Compute plan_shape_hash from the representative plan if present.
     let shape_hash = if !representative_plan_raw.trim().is_empty() {
@@ -583,7 +636,9 @@ fn estimate_percentile_ms(
         let prev = cumulative;
         cumulative += n;
         let upper_ms = if idx < LATENCY_BUCKET_BOUNDS_SECONDS.len() {
-            (LATENCY_BUCKET_BOUNDS_SECONDS[idx] * 1000.0).min(hi_clamp).max(lower_ms)
+            (LATENCY_BUCKET_BOUNDS_SECONDS[idx] * 1000.0)
+                .min(hi_clamp)
+                .max(lower_ms)
         } else {
             hi_clamp.max(lower_ms)
         };

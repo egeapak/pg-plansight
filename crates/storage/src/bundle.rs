@@ -4,9 +4,7 @@ use crate::manifest::{
     BUNDLE_FORMAT_VERSION, BundleManifest, BundleTables, MANIFEST_FILENAME, TableManifest,
 };
 use crate::plan_shape::{FlattenedPlanNode, flatten_plan_nodes, plan_shape_hash};
-use crate::schema::{
-    executions_schema, histograms_schema, plan_nodes_schema, statements_schema,
-};
+use crate::schema::{executions_schema, histograms_schema, plan_nodes_schema, statements_schema};
 use anyhow::{Context, Result, bail};
 use arrow_array::builder::{
     BooleanBuilder, FixedSizeListBuilder, Float64Builder, Int64Builder, StringBuilder,
@@ -25,7 +23,9 @@ use parquet::schema::types::ColumnPath;
 use pg_plansight_core::analysis::engine::EngineResult;
 use pg_plansight_core::analysis::{AnalysisContext, CombinedAnalysisResult, Severity};
 use pg_plansight_core::models::PlanSourceFormat;
-use pg_plansight_core::parsing::{JsonPlanParser, ParseMetadata, PlanFactory, PlanParserCore, TextPlanBuilder};
+use pg_plansight_core::parsing::{
+    JsonPlanParser, ParseMetadata, PlanFactory, PlanParserCore, TextPlanBuilder,
+};
 use pg_plansight_core::{
     AnalysisExport, AnalysisPeriod, ExecutionRecord, ExportedPlanFormat, HourlyMetrics,
     LATENCY_BUCKET_COUNT, NodeType, ParsedPlan, PerformancePercentiles, PlanCost, PlanNode,
@@ -201,10 +201,7 @@ impl StatementRecord {
             .complexity_score
             .as_ref()
             .map(|c| format!("{:?}", c.classification));
-        let operation = pq
-            .metadata
-            .as_ref()
-            .map(|m| format!("{:?}", m.operation));
+        let operation = pq.metadata.as_ref().map(|m| format!("{:?}", m.operation));
         let workload_type = pq
             .metadata
             .as_ref()
@@ -242,35 +239,41 @@ impl StatementRecord {
             .as_ref()
             .and_then(|r| serde_json::to_string(r).ok());
 
-        let (original_query, normalized_query, formatted_query, plan, plan_format, plan_analysis_json) =
-            if redact {
-                let norm = pq.normalized_query();
-                let safe_norm = if looks_parameterised(norm) {
-                    Some(norm.to_string())
-                } else {
-                    None
-                };
-                (None, safe_norm, None, None, None, None)
+        let (
+            original_query,
+            normalized_query,
+            formatted_query,
+            plan,
+            plan_format,
+            plan_analysis_json,
+        ) = if redact {
+            let norm = pq.normalized_query();
+            let safe_norm = if looks_parameterised(norm) {
+                Some(norm.to_string())
             } else {
-                let raw_plan = pq.raw_plan();
-                let plan_opt = if raw_plan.is_empty() {
-                    None
-                } else {
-                    Some(raw_plan.to_string())
-                };
-                let pa_json = pq
-                    .plan_analysis
-                    .as_ref()
-                    .and_then(|pa| serde_json::to_string(pa).ok());
-                (
-                    Some(pq.original_query().to_string()),
-                    Some(pq.normalized_query().to_string()),
-                    Some(pq.formatted_query().to_string()),
-                    plan_opt,
-                    Some(plan_format_str.to_string()),
-                    pa_json,
-                )
+                None
             };
+            (None, safe_norm, None, None, None, None)
+        } else {
+            let raw_plan = pq.raw_plan();
+            let plan_opt = if raw_plan.is_empty() {
+                None
+            } else {
+                Some(raw_plan.to_string())
+            };
+            let pa_json = pq
+                .plan_analysis
+                .as_ref()
+                .and_then(|pa| serde_json::to_string(pa).ok());
+            (
+                Some(pq.original_query().to_string()),
+                Some(pq.normalized_query().to_string()),
+                Some(pq.formatted_query().to_string()),
+                plan_opt,
+                Some(plan_format_str.to_string()),
+                pa_json,
+            )
+        };
 
         Self {
             fingerprint,
@@ -573,11 +576,8 @@ impl BundleWriter {
         let mut plan_nodes = Vec::new();
 
         for pq in queries.values() {
-            let stmt = StatementRecord::from_processed_query(
-                pq,
-                options.slo_threshold_ms,
-                options.redact,
-            );
+            let stmt =
+                StatementRecord::from_processed_query(pq, options.slo_threshold_ms, options.redact);
             let fp = stmt.fingerprint.clone();
             let db = stmt.database.clone();
 
@@ -613,12 +613,7 @@ impl BundleWriter {
         }
 
         Self::write_records(
-            target_dir,
-            statements,
-            histograms,
-            executions,
-            plan_nodes,
-            options,
+            target_dir, statements, histograms, executions, plan_nodes, options,
         )
     }
 
@@ -649,6 +644,16 @@ impl BundleWriter {
         options: &BundleWriteOptions,
     ) -> Result<BundleManifest> {
         let target_dir = target_dir.as_ref();
+
+        // Only ever replace an existing `.plansight` bundle. Anything else at the
+        // target path (a regular file, or a directory such as `~/backups`) would be
+        // deleted by the atomic swap below, so refuse instead.
+        if target_dir.exists() && !crate::manifest::is_bundle_dir(target_dir) {
+            anyhow::bail!(
+                "refusing to overwrite {}: it exists and is not a .plansight bundle",
+                target_dir.display()
+            );
+        }
 
         // Normalize empty database strings to None across all tables, and enforce
         // redaction even when callers invoke write_records directly.
@@ -926,14 +931,43 @@ impl BundleReader {
         &self.manifest
     }
 
+    /// Re-hash every table file that has a recorded `checksum_xxh3` and fail if
+    /// any file does not match the manifest.
+    pub fn verify_checksums(&self) -> Result<()> {
+        let tables = &self.manifest.tables;
+        let all = [
+            ("statements", Some(&tables.statements)),
+            ("histograms", Some(&tables.histograms)),
+            ("executions", tables.executions.as_ref()),
+            ("plan_nodes", tables.plan_nodes.as_ref()),
+        ];
+        for (name, table) in all {
+            let Some(table) = table else { continue };
+            let Some(expected) = table.checksum_xxh3.as_deref() else {
+                continue;
+            };
+            let [file] = table.files.as_slice() else {
+                bail!(
+                    "{name} table lists {} files but has a single checksum",
+                    table.files.len()
+                );
+            };
+            let actual = file_xxh3_hex(&self.dir.join(file))
+                .with_context(|| format!("hashing {name} file {file}"))?;
+            if actual != expected {
+                bail!("{name} file {file} checksum mismatch (expected {expected}, got {actual})");
+            }
+        }
+        Ok(())
+    }
+
     /// Read all rows from `statements.parquet` along with their `(row_group, row_offset)`
     /// locators for index building.
     pub fn read_statements_with_locators(&self) -> Result<Vec<(StatementRecord, usize, usize)>> {
         let mut out = Vec::with_capacity(self.manifest.tables.statements.rows as usize);
         for rel in &self.manifest.tables.statements.files {
             let path = self.dir.join(rel);
-            let file = File::open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
+            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
             let num_row_groups = builder.metadata().num_row_groups();
             drop(builder);
@@ -968,7 +1002,11 @@ impl BundleReader {
 
     /// Hydrate a single [`StatementRecord`] by its exact `(row_group, row_offset)`
     /// locator stored in `index.sqlite` — reads only that one row group.
-    pub fn read_statement_at(&self, row_group: usize, row_offset: usize) -> Result<StatementRecord> {
+    pub fn read_statement_at(
+        &self,
+        row_group: usize,
+        row_offset: usize,
+    ) -> Result<StatementRecord> {
         let rel = self
             .manifest
             .tables
@@ -977,8 +1015,7 @@ impl BundleReader {
             .first()
             .context("bundle has no statements.parquet file")?;
         let path = self.dir.join(rel);
-        let file = File::open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
+        let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
             .with_row_groups(vec![row_group])
             .build()?;
@@ -1004,8 +1041,7 @@ impl BundleReader {
         let mut out = Vec::with_capacity(self.manifest.tables.histograms.rows as usize);
         for rel in &self.manifest.tables.histograms.files {
             let path = self.dir.join(rel);
-            let file = File::open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
+            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
             let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
             for batch in reader {
                 let batch = batch?;
@@ -1030,8 +1066,7 @@ impl BundleReader {
         let mut out = Vec::new();
         for rel in &exec_manifest.files {
             let path = self.dir.join(rel);
-            let file = File::open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
+            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
 
             // Row-group pruning using min/max statistics on `executed_at` (col 2).
@@ -1065,7 +1100,9 @@ impl BundleReader {
                 let db_col = batch.column(1).as_dictionary::<Int32Type>();
                 let db_vals = db_col.values().as_string::<i32>();
                 let ts_col = batch.column(2).as_primitive::<TimestampMicrosecondType>();
-                let dur_col = batch.column(3).as_primitive::<arrow_array::types::Float64Type>();
+                let dur_col = batch
+                    .column(3)
+                    .as_primitive::<arrow_array::types::Float64Type>();
 
                 for i in 0..batch.num_rows() {
                     if fp_col.value(i) != fingerprint {
@@ -1079,7 +1116,10 @@ impl BundleReader {
                     if row_db != database {
                         continue;
                     }
-                    let ts = Utc.timestamp_micros(ts_col.value(i)).single().unwrap_or_else(Utc::now);
+                    let ts = Utc
+                        .timestamp_micros(ts_col.value(i))
+                        .single()
+                        .unwrap_or_else(Utc::now);
                     if let Some((start, end)) = time_window
                         && (ts < start || ts > end)
                     {
@@ -1101,7 +1141,8 @@ impl BundleReader {
         let statements = self.read_statements()?;
         let histograms = self.read_histograms()?;
 
-        let mut hist_by_key: HashMap<(String, Option<String>), Vec<HistogramRecord>> = HashMap::new();
+        let mut hist_by_key: HashMap<(String, Option<String>), Vec<HistogramRecord>> =
+            HashMap::new();
         for h in histograms {
             hist_by_key
                 .entry((h.fingerprint.clone(), h.database.clone()))
@@ -1109,7 +1150,8 @@ impl BundleReader {
                 .push(h);
         }
 
-        let mut exec_by_key: HashMap<(String, Option<String>), Vec<ExecutionRecord>> = HashMap::new();
+        let mut exec_by_key: HashMap<(String, Option<String>), Vec<ExecutionRecord>> =
+            HashMap::new();
         if let Some(exec_manifest) = &self.manifest.tables.executions {
             for rel in &exec_manifest.files {
                 let path = self.dir.join(rel);
@@ -1121,7 +1163,9 @@ impl BundleReader {
                     let db_col = batch.column(1).as_dictionary::<Int32Type>();
                     let db_vals = db_col.values().as_string::<i32>();
                     let ts_col = batch.column(2).as_primitive::<TimestampMicrosecondType>();
-                    let dur_col = batch.column(3).as_primitive::<arrow_array::types::Float64Type>();
+                    let dur_col = batch
+                        .column(3)
+                        .as_primitive::<arrow_array::types::Float64Type>();
                     for i in 0..batch.num_rows() {
                         let fp = fp_col.value(i).to_string();
                         let db = if db_col.is_null(i) {
@@ -1184,7 +1228,7 @@ fn write_statements_parquet(
     let schema = statements_schema();
     let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(zstd_level))
-        .set_max_row_group_size(STATEMENTS_ROW_GROUP_ROWS)
+        .set_max_row_group_row_count(Some(STATEMENTS_ROW_GROUP_ROWS))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_column_bloom_filter_enabled(ColumnPath::from("fingerprint"), true)
         .set_column_bloom_filter_fpp(ColumnPath::from("fingerprint"), 0.01)
@@ -1381,7 +1425,7 @@ fn write_histograms_parquet(
     let schema = histograms_schema();
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(zstd_level))
-        .set_max_row_group_size(HISTOGRAMS_ROW_GROUP_ROWS)
+        .set_max_row_group_row_count(Some(HISTOGRAMS_ROW_GROUP_ROWS))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_column_bloom_filter_enabled(ColumnPath::from("fingerprint"), true)
         .set_column_bloom_filter_fpp(ColumnPath::from("fingerprint"), 0.01)
@@ -1441,7 +1485,7 @@ fn write_executions_parquet(
     let schema = executions_schema();
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(zstd_level))
-        .set_max_row_group_size(EXECUTIONS_ROW_GROUP_ROWS)
+        .set_max_row_group_row_count(Some(EXECUTIONS_ROW_GROUP_ROWS))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_column_bloom_filter_enabled(ColumnPath::from("fingerprint"), true)
         .set_column_bloom_filter_fpp(ColumnPath::from("fingerprint"), 0.01)
@@ -1489,7 +1533,7 @@ fn write_plan_nodes_parquet(
     let schema = plan_nodes_schema();
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(zstd_level))
-        .set_max_row_group_size(PLAN_NODES_ROW_GROUP_ROWS)
+        .set_max_row_group_row_count(Some(PLAN_NODES_ROW_GROUP_ROWS))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_column_bloom_filter_enabled(ColumnPath::from("fingerprint"), true)
         .set_column_bloom_filter_fpp(ColumnPath::from("fingerprint"), 0.01)

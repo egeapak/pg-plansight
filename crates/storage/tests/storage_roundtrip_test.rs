@@ -138,7 +138,10 @@ fn parquet_bundle_roundtrip_fts_search_and_hydration() {
     map.insert(k2.clone(), q2);
 
     let opts = BundleWriteOptions::default();
-    assert!(opts.include_executions, "executions must be auto-enabled by default");
+    assert!(
+        opts.include_executions,
+        "executions must be auto-enabled by default"
+    );
     let manifest = BundleWriter::write_processed_queries(&bundle_path, &map, &opts).unwrap();
     assert!(is_bundle_dir(&bundle_path));
     assert_eq!(manifest.query_count, 2);
@@ -302,4 +305,70 @@ fn diff_query_store_detects_regressions_and_new_queries() {
         ExportFormat::detect_from_path(std::path::Path::new("out.plansight")),
         ExportFormat::Parquet
     );
+}
+
+#[test]
+fn write_records_refuses_to_replace_non_bundle_directory() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("backups");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("keep.txt"), b"important").unwrap();
+
+    let err = BundleWriter::write_records(
+        &target,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        &BundleWriteOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not a .plansight bundle"), "{err}");
+    assert!(target.join("keep.txt").is_file());
+
+    // An existing bundle can still be replaced.
+    let bundle = tmp.path().join("ok.plansight");
+    for _ in 0..2 {
+        BundleWriter::write_records(
+            &bundle,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &BundleWriteOptions::default(),
+        )
+        .unwrap();
+    }
+    assert!(is_bundle_dir(&bundle));
+}
+
+#[test]
+fn verify_checksums_detects_corrupted_table_file() {
+    let tmp = TempDir::new().unwrap();
+    let bundle = tmp.path().join("c.plansight");
+    BundleWriter::write_records(
+        &bundle,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        &BundleWriteOptions::default(),
+    )
+    .unwrap();
+    BundleReader::open(&bundle)
+        .unwrap()
+        .verify_checksums()
+        .unwrap();
+
+    let path = bundle.join("histograms.parquet");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(&path, bytes).unwrap();
+
+    let err = BundleReader::open(&bundle)
+        .unwrap()
+        .verify_checksums()
+        .unwrap_err();
+    assert!(err.to_string().contains("checksum mismatch"), "{err}");
 }

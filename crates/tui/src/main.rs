@@ -62,7 +62,9 @@ impl CliSortColumn {
 
 #[derive(Parser)]
 #[command(name = "pg_plansight")]
-#[command(about = "A TUI and analytics CLI for PostgreSQL auto_explain logs and pg_plansight extension")]
+#[command(
+    about = "A TUI and analytics CLI for PostgreSQL auto_explain logs and pg_plansight extension"
+)]
 #[command(version)]
 #[command(args_conflicts_with_subcommands = true)]
 #[command(arg_required_else_help = true)]
@@ -236,7 +238,7 @@ enum Commands {
         /// PostgreSQL connection string (DSN)
         #[arg(long)]
         pg_dsn: String,
-        /// Output .plansight bundle directory
+        /// Output .plansight bundle directory (must not exist yet; use a new path per run)
         #[arg(short, long)]
         out: PathBuf,
         /// Archive and prune histogram buckets older than this time (e.g., 30d or RFC3339)
@@ -340,12 +342,9 @@ async fn non_interactive_export(
                 source_files,
                 ..Default::default()
             };
-            let manifest = BundleWriter::write_processed_queries(
-                &export_path,
-                &processed_queries,
-                &opts,
-            )
-            .map_err(io::Error::other)?;
+            let manifest =
+                BundleWriter::write_processed_queries(&export_path, &processed_queries, &opts)
+                    .map_err(io::Error::other)?;
             let reader = BundleReader::open(&export_path).map_err(io::Error::other)?;
             ensure_index(&reader, true).map_err(io::Error::other)?;
             if redact {
@@ -379,23 +378,24 @@ async fn non_interactive_export(
     Ok(())
 }
 
-fn print_query_items(items: &[pg_plansight_storage::QueryListItem], format: OutputFormat, is_diff: bool) -> io::Result<()> {
+fn print_query_items(
+    items: &[pg_plansight_storage::QueryListItem],
+    format: OutputFormat,
+    is_diff: bool,
+) -> io::Result<()> {
     match format {
         OutputFormat::Json => {
             let json = serde_json::to_string_pretty(items).map_err(io::Error::other)?;
             println!("{json}");
         }
         OutputFormat::Csv => {
-            let csv_escape = |s: &str| {
-                s.replace(['\r', '\n'], " ").replace('"', "\"\"")
-            };
+            let csv_escape = |s: &str| s.replace(['\r', '\n'], " ").replace('"', "\"\"");
             if is_diff {
-                println!("fingerprint,database,status,plan_changed,baseline_mean_ms,mean_ms,delta_pct,calls,p99_ms,query");
+                println!(
+                    "fingerprint,database,status,plan_changed,baseline_mean_ms,mean_ms,delta_pct,calls,p99_ms,query"
+                );
                 for it in items {
-                    let status = it
-                        .diff_status
-                        .map(|s| format!("{s:?}"))
-                        .unwrap_or_default();
+                    let status = it.diff_status.map(|s| format!("{s:?}")).unwrap_or_default();
                     println!(
                         "{},{},{},{},{:.2},{:.2},{:.2},{},{:.2},\"{}\"",
                         it.fingerprint,
@@ -755,7 +755,7 @@ async fn run_subcommand(cmd: Commands) -> io::Result<()> {
                 dry_run,
             )
             .await
-            .map_err(io::Error::other)?;
+            .map_err(|e| io::Error::other(format!("{e:#}")))?;
             println!(
                 "Archive complete ({}): archived {} statements / {} histograms; pruned {} statements / {} histograms",
                 out.display(),

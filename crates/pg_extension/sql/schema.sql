@@ -53,16 +53,8 @@ CREATE TABLE plansight.statements (
     -- Non-cumulative latency bucket counts (see plansight.latency_bucket_bounds()
     -- plus an overflow bucket). NULL for rows captured before 0.2.0.
     latency_buckets    bigint[],
-    -- Monotonically refreshed on every UPSERT; drives keyset-paginated
-    -- incremental Parquet snapshots and race-free inactive-statement archival.
-    updated_at         timestamptz      NOT NULL DEFAULT now(),
     PRIMARY KEY (fingerprint, database)
 );
-
-CREATE INDEX statements_updated_at_idx
-    ON plansight.statements (updated_at, database, fingerprint);
-CREATE INDEX statements_last_seen_idx
-    ON plansight.statements (last_seen);
 
 -- Per-fingerprint execution histogram, bucketed by hour. Additive, so it folds
 -- across ingests and across the eventual background-worker flushes. Doubles as
@@ -260,31 +252,3 @@ SELECT
          THEN (plansight.latency_bucket_bounds())[p.i99] ELSE 'Infinity'::double precision END AS p99_le_seconds
 FROM totals t
 JOIN percentiles p USING (database, fingerprint);
-
--- Safe archival pruning helpers (locked down in privileges.sql).
--- Pruning query_histogram never affects cumulative Prometheus metrics views.
-CREATE FUNCTION plansight_prune_histogram(older_than timestamptz) RETURNS bigint
-    LANGUAGE plpgsql
-    AS $$
-    DECLARE
-        deleted_count bigint;
-    BEGIN
-        DELETE FROM plansight.query_histogram WHERE bucket < older_than;
-        GET DIAGNOSTICS deleted_count = ROW_COUNT;
-        RETURN deleted_count;
-    END;
-    $$;
-
--- Pruning statements only removes rows inactive before inactive_before
--- (cascading to query_histogram). Active cumulative counters are untouched.
-CREATE FUNCTION plansight_prune_statements(inactive_before timestamptz) RETURNS bigint
-    LANGUAGE plpgsql
-    AS $$
-    DECLARE
-        deleted_count bigint;
-    BEGIN
-        DELETE FROM plansight.statements WHERE last_seen < inactive_before;
-        GET DIAGNOSTICS deleted_count = ROW_COUNT;
-        RETURN deleted_count;
-    END;
-    $$;

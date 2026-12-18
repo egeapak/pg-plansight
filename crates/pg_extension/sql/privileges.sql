@@ -14,8 +14,6 @@ REVOKE ALL ON FUNCTION plansight_reset() FROM PUBLIC;
 REVOKE ALL ON FUNCTION plansight_ingest(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION plansight_pgss_view() FROM PUBLIC;
 REVOKE ALL ON FUNCTION plansight_reset_stats() FROM PUBLIC;
-REVOKE ALL ON FUNCTION plansight_prune_histogram(timestamptz) FROM PUBLIC;
-REVOKE ALL ON FUNCTION plansight_prune_statements(timestamptz) FROM PUBLIC;
 
 -- Metrics over plansight_capture_stats(); here because it needs the function.
 CREATE VIEW plansight.metrics_capture AS

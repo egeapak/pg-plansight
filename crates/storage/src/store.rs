@@ -420,7 +420,10 @@ impl InMemoryQueryStore {
         }
     }
 
-    fn entry_to_item(e: &InMemoryEntry, time_window: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Option<QueryListItem> {
+    fn entry_to_item(
+        e: &InMemoryEntry,
+        time_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> Option<QueryListItem> {
         let stats = &e.query.statistics;
         let (count, total_ms, min_ms, max_ms, mean_ms) = if let Some((start, end)) = time_window {
             let mut c = 0usize;
@@ -471,14 +474,15 @@ impl InMemoryQueryStore {
         })
     }
 
-    fn matches_filter(&self, e: &InMemoryEntry, item: &QueryListItem, filter: &QueryFilter) -> bool {
+    fn matches_filter(
+        &self,
+        e: &InMemoryEntry,
+        item: &QueryListItem,
+        filter: &QueryFilter,
+    ) -> bool {
         if !filter.databases.is_empty() {
             let db = e.database.as_deref().unwrap_or("");
-            if !filter
-                .databases
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(db))
-            {
+            if !filter.databases.iter().any(|d| d.eq_ignore_ascii_case(db)) {
                 return false;
             }
         }
@@ -747,7 +751,8 @@ impl QueryStore for IndexedParquetStore {
         let mut bind_vals: Vec<SqlValue> = Vec::new();
 
         if let Some(fts) = build_fts5_match(&filter.fts_terms) {
-            where_clauses.push("qg.id IN (SELECT rowid FROM query_fts WHERE query_fts MATCH ?)".to_string());
+            where_clauses
+                .push("qg.id IN (SELECT rowid FROM query_fts WHERE query_fts MATCH ?)".to_string());
             bind_vals.push(SqlValue::Text(fts));
         }
 
@@ -881,7 +886,10 @@ impl QueryStore for IndexedParquetStore {
 
             let mut stmt = conn.prepare(&page_sql)?;
             let items = stmt
-                .query_map(rusqlite::params_from_iter(page_params.iter()), row_to_list_item)?
+                .query_map(
+                    rusqlite::params_from_iter(page_params.iter()),
+                    row_to_list_item,
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             return Ok(QueryPage {
@@ -936,7 +944,10 @@ impl QueryStore for IndexedParquetStore {
 
         let mut stmt = conn.prepare(&page_sql)?;
         let items = stmt
-            .query_map(rusqlite::params_from_iter(page_params.iter()), row_to_list_item)?
+            .query_map(
+                rusqlite::params_from_iter(page_params.iter()),
+                row_to_list_item,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(QueryPage {
@@ -973,7 +984,11 @@ impl QueryStore for IndexedParquetStore {
         // Read hourly rollups from SQLite (tiny indexed lookup).
         let histograms = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let db_opt = if db.is_empty() { None } else { Some(db.clone()) };
+            let db_opt = if db.is_empty() {
+                None
+            } else {
+                Some(db.clone())
+            };
             let mut out = Vec::new();
             if let Some((start, end)) = time_window {
                 let mut stmt = conn.prepare(
@@ -998,7 +1013,10 @@ impl QueryStore for IndexedParquetStore {
                     out.push(HistogramRecord {
                         fingerprint: fp.clone(),
                         database: db_opt.clone(),
-                        bucket_start: Utc.timestamp_micros(ts_us).single().unwrap_or_else(Utc::now),
+                        bucket_start: Utc
+                            .timestamp_micros(ts_us)
+                            .single()
+                            .unwrap_or_else(Utc::now),
                         count: calls.max(0) as u64,
                         total_duration_ms: tot,
                         min_duration_ms: mn,
@@ -1026,7 +1044,10 @@ impl QueryStore for IndexedParquetStore {
                     out.push(HistogramRecord {
                         fingerprint: fp.clone(),
                         database: db_opt.clone(),
-                        bucket_start: Utc.timestamp_micros(ts_us).single().unwrap_or_else(Utc::now),
+                        bucket_start: Utc
+                            .timestamp_micros(ts_us)
+                            .single()
+                            .unwrap_or_else(Utc::now),
                         count: calls.max(0) as u64,
                         total_duration_ms: tot,
                         min_duration_ms: mn,
@@ -1040,13 +1061,19 @@ impl QueryStore for IndexedParquetStore {
 
         // Hydrate full SQL, plan, and analysis JSON from only the single target Parquet row group.
         let stmt_rec = self.bundle.read_statement_at(rg, offset)?;
-        let db_opt = if db.is_empty() { None } else { Some(db.as_str()) };
+        let db_opt = if db.is_empty() {
+            None
+        } else {
+            Some(db.as_str())
+        };
         let executions = self
             .bundle
             .read_executions_for(&fp, db_opt, time_window)
             .unwrap_or_default();
 
-        Ok(Arc::new(stmt_rec.to_processed_query(&histograms, executions)))
+        Ok(Arc::new(
+            stmt_rec.to_processed_query(&histograms, executions),
+        ))
     }
 
     fn facet_values(&self, _filter: &QueryFilter) -> Result<FacetSummary> {
@@ -1133,7 +1160,10 @@ impl DiffQueryStore {
         let baseline = IndexedParquetStore::open(baseline_dir)?;
         let target = IndexedParquetStore::open(target_dir)?;
 
-        let base_idx = baseline.bundle().dir().join(crate::manifest::INDEX_FILENAME);
+        let base_idx = baseline
+            .bundle()
+            .dir()
+            .join(crate::manifest::INDEX_FILENAME);
         let targ_idx = target.bundle().dir().join(crate::manifest::INDEX_FILENAME);
 
         let conn = Connection::open_in_memory()?;
@@ -1315,7 +1345,11 @@ impl QueryStore for DiffQueryStore {
                         item.database.as_deref().unwrap_or("")
                     )
                     .to_lowercase();
-                    if !filter.fts_terms.iter().all(|t| hay.contains(&t.to_lowercase())) {
+                    if !filter
+                        .fts_terms
+                        .iter()
+                        .all(|t| hay.contains(&t.to_lowercase()))
+                    {
                         return false;
                     }
                 }

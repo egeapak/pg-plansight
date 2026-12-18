@@ -399,8 +399,7 @@ ON CONFLICT (fingerprint, database) DO UPDATE SET
     -- Keep the representative's queryId; never overwrite a known id with NULL.
     query_id            = CASE WHEN EXCLUDED.max_time_ms >= plansight.statements.max_time_ms
                               THEN COALESCE(EXCLUDED.query_id, plansight.statements.query_id)
-                              ELSE COALESCE(plansight.statements.query_id, EXCLUDED.query_id) END,
-    updated_at          = now()
+                              ELSE COALESCE(plansight.statements.query_id, EXCLUDED.query_id) END
 "#;
 
 /// UPSERT for one (fingerprint, database, hour-bucket) histogram row. Additive.

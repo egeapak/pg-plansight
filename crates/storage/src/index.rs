@@ -203,10 +203,7 @@ fn is_index_fresh(idx_path: &Path, expected_sig: &str) -> bool {
 pub fn build_index(bundle: &BundleReader, target_path: &Path) -> Result<()> {
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = target_path.with_extension(format!(
-        "sqlite.tmp-{}-{seq}",
-        std::process::id()
-    ));
+    let tmp_path = target_path.with_extension(format!("sqlite.tmp-{}-{seq}", std::process::id()));
     if tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
     }
@@ -273,12 +270,10 @@ pub fn build_index(bundle: &BundleReader, target_path: &Path) -> Result<()> {
             "INSERT INTO query_tables (query_id, schema_name, table_name, access_type)
              VALUES (?1, ?2, ?3, ?4)",
         )?;
-        let mut insert_index = tx.prepare_cached(
-            "INSERT INTO query_indexes (query_id, index_name) VALUES (?1, ?2)",
-        )?;
-        let mut insert_node = tx.prepare_cached(
-            "INSERT INTO query_plan_nodes (query_id, node_type) VALUES (?1, ?2)",
-        )?;
+        let mut insert_index =
+            tx.prepare_cached("INSERT INTO query_indexes (query_id, index_name) VALUES (?1, ?2)")?;
+        let mut insert_node = tx
+            .prepare_cached("INSERT INTO query_plan_nodes (query_id, node_type) VALUES (?1, ?2)")?;
         let mut insert_finding = tx.prepare_cached(
             "INSERT INTO query_findings (query_id, analyzer, finding_type, severity)
              VALUES (?1, ?2, ?3, ?4)",
@@ -290,7 +285,8 @@ pub fn build_index(bundle: &BundleReader, target_path: &Path) -> Result<()> {
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
 
-        let mut id_by_key: HashMap<(String, String), i64> = HashMap::with_capacity(statements.len());
+        let mut id_by_key: HashMap<(String, String), i64> =
+            HashMap::with_capacity(statements.len());
 
         for (rec, rg, offset) in &statements {
             let db_str = rec.database.as_deref().unwrap_or("");
@@ -462,7 +458,10 @@ fn extract_record_facets(rec: &StatementRecord, redacted: bool) -> ExtractedFace
         }
     }
 
-    if !redacted && let Some(plan_text) = &rec.plan && !plan_text.trim().is_empty() {
+    if !redacted
+        && let Some(plan_text) = &rec.plan
+        && !plan_text.trim().is_empty()
+    {
         let pq = rec.to_processed_query(&[], Vec::new());
         let pf = extract_plan_facets(pq.parsed_plan());
         for t in pf.tables {
