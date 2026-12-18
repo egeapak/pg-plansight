@@ -6,7 +6,9 @@
 use crate::analysis::consolidated_config::ComplexityAnalysisConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{Expr, Function, JoinOperator, Query, Select, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{
+    Expr, Function, InTarget, JoinOperator, Query, Select, SelectItem, SetExpr, Statement,
+};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use std::collections::BTreeSet;
@@ -364,7 +366,11 @@ impl ComplexityAnalyzer {
                 breakdown.subquery_info.total_subqueries += 1;
                 self.analyze_query_body(&subquery.body, breakdown, depth + 1)?;
             }
-            Expr::InSubquery { expr, subquery, .. } => {
+            Expr::In {
+                expr,
+                target: InTarget::Subquery(subquery),
+                ..
+            } => {
                 breakdown.subquery_info.in_subqueries += 1;
                 breakdown.subquery_info.total_subqueries += 1;
                 self.analyze_expression(expr, breakdown, depth)?;
