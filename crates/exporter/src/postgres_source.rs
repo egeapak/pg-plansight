@@ -160,77 +160,17 @@ fn mark_down(state: &RwLock<Snapshot>) {
 }
 
 async fn connect(dsn: &str) -> Result<Client> {
-    let config = connection_config(dsn)?;
-    if socket_only(&config) || config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
-        // tokio-postgres builds the TLS connector for every host before it looks
-        // at sslmode, and rustls rejects the empty server name of a socket.
-        let (client, connection) = config
-            .connect(tokio_postgres::NoTls)
-            .await
-            .context("cannot connect to PostgreSQL")?;
-        tokio::spawn(async move { report_connection_end(connection.await) });
-        return Ok(client);
-    }
-    // Under SslMode::Prefer, tokio-postgres itself falls back to plaintext when
-    // the server replies 'N' to SSLRequest. We deliberately do NOT retry with
-    // NoTls when TLS handshake/certificate verification or authentication fails,
-    // as that would downgrade MITM/cert failures or retransmit passwords in
-    // cleartext. Operators wanting unencrypted TCP can set sslmode=disable.
-    let (client, connection) = config
-        .connect(tls_connector()?)
-        .await
-        .context("cannot connect to PostgreSQL")?;
-    tokio::spawn(async move { report_connection_end(connection.await) });
-    Ok(client)
+    pg_plansight_pg_client::connect(dsn).await
 }
 
-fn report_connection_end(result: Result<(), tokio_postgres::Error>) {
-    if let Err(e) = result {
-        warn!("pg_plansight extension source: connection ended: {e}");
-    }
-}
-
+#[cfg(test)]
 fn socket_only(config: &tokio_postgres::Config) -> bool {
-    use tokio_postgres::config::Host;
-    !config.get_hosts().is_empty()
-        && config
-            .get_hosts()
-            .iter()
-            .all(|host| matches!(host, Host::Unix(_)))
+    pg_plansight_pg_client::socket_only(config)
 }
 
+#[cfg(test)]
 fn connection_config(dsn: &str) -> Result<tokio_postgres::Config> {
-    dsn.parse().context("invalid postgres.dsn")
-}
-
-fn tls_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect> {
-    let native = rustls_native_certs::load_native_certs();
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in native.certs {
-        // A malformed system certificate must not stop the connection.
-        let _ = roots.add(certificate);
-    }
-    if roots.is_empty() && !native.errors.is_empty() {
-        let msgs: Vec<String> = native.errors.iter().map(|e| e.to_string()).collect();
-        anyhow::bail!(
-            "failed to load system root certificates for TLS: {}",
-            msgs.join("; ")
-        );
-    } else if !native.errors.is_empty() {
-        warn!(
-            count = native.errors.len(),
-            "Some system root certificates could not be loaded; continuing with {} loaded roots",
-            roots.len()
-        );
-    }
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("selecting TLS protocol versions")?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
+    pg_plansight_pg_client::connection_config(dsn)
 }
 
 async fn fetch(client: &Client, max_series: usize) -> Result<Snapshot> {

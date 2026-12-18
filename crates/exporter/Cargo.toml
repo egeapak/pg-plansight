@@ -52,14 +52,12 @@ tonic = { version = "0.14", optional = true }
 
 # `[postgres]` source: reads the pg_plansight extension's metrics views. TLS is
 # rustls with the ring provider (no libssl, so the glibc floor is unaffected).
+pg-plansight-pg-client = { path = "../pg-client", version = "0.2.0", optional = true }
 tokio-postgres = { workspace = true, optional = true }
-tokio-postgres-rustls = { version = "0.13", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-rustls-native-certs = { version = "0.8", optional = true }
 
 # State persistence. rusqlite 0.41's bundled libsqlite3-sys 0.39 pulls in
 # SQLite 3.54+ (RUSTSEC-2026-0459).
-rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
+rusqlite = { workspace = true }
 
 # Configuration and CLI
 serde = { workspace = true }
@@ -91,10 +89,8 @@ mimalloc = { workspace = true }
 default = ["prometheus", "postgres-source"]
 postgres-source = [
     "prometheus",
+    "dep:pg-plansight-pg-client",
     "dep:tokio-postgres",
-    "dep:tokio-postgres-rustls",
-    "dep:rustls",
-    "dep:rustls-native-certs",
 ]
 prometheus = ["dep:prometheus", "dep:axum", "dep:tower", "dep:tower-http"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tonic"]

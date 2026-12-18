@@ -47,6 +47,12 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
+# tiny-keccak is CC0-1.0 (a public-domain dedication). It reaches the tree only
+# through arrow-array -> ahash (compile-time-rng) -> const-random, which the
+# Parquet bundle storage needs. Allow it for that one crate, not globally.
+exceptions = [
+    { allow = ["CC0-1.0"], crate = "tiny-keccak" },
+]
 # Licenses are added here only when a real dependency needs one, so an unused
 # allowance is treated as noise to clean up rather than something to keep.
 
