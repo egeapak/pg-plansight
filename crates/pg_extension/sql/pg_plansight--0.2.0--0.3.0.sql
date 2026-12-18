@@ -2,6 +2,7 @@
  *
  * Adds online multivariate drift detection: `plansight.query_drift` table,
  * `query_drift_score_idx` index, and `plansight.drifting_queries` view.
+ * Runs the install-time configuration check, as every update does.
  */
 
 -- ---------------------------------------------------------------------------
@@ -50,3 +51,28 @@ FROM plansight.statements_summary s
 JOIN plansight.query_drift d
   ON d.fingerprint = s.fingerprint AND d.database = s.database
 ORDER BY d.drift_score DESC;
+
+-- Install-time configuration check (CREATE EXTENSION and ALTER EXTENSION UPDATE):
+-- warnings and info reach the client as WARNING / NOTICE, and an error-level
+-- finding (capture is enabled but cannot work) aborts the statement. The same
+-- findings are available later from plansight_check().
+DO $plansight_check$
+DECLARE
+    finding record;
+    problems text := '';
+BEGIN
+    FOR finding IN SELECT severity, category, message FROM plansight_check() LOOP
+        IF finding.severity = 'error' THEN
+            problems := problems || E'\n  - ' || finding.category || ': ' || finding.message;
+        ELSIF finding.severity = 'warning' THEN
+            RAISE WARNING 'pg_plansight: %: %', finding.category, finding.message;
+        ELSIF finding.severity = 'info' THEN
+            RAISE NOTICE 'pg_plansight: %: %', finding.category, finding.message;
+        END IF;
+    END LOOP;
+    IF problems <> '' THEN
+        RAISE EXCEPTION 'pg_plansight: configuration errors:%', problems
+            USING HINT = 'Fix the settings above (see plansight_check()) and retry.';
+    END IF;
+END
+$plansight_check$;

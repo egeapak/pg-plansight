@@ -3,7 +3,7 @@
 # and its RPMs used non-PGDG paths). Installs the released v0.1.0 extension,
 # captures data, upgrades the package in place, and checks that the old SQL
 # objects keep working under the new module and that ALTER EXTENSION UPDATE
-# lands on 0.2.0 without losing the captured statistics.
+# lands on the current version (through every script in the chain) without losing the captured statistics.
 . "$(dirname "$0")/lib.sh"
 
 [ "$FAMILY" = deb ] || { echo "upgrade test is deb-only"; exit 0; }
