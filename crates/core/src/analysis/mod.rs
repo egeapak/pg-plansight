@@ -199,7 +199,7 @@ impl AnalysisReport {
 }
 
 /// Environment context provided to analyzers
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalysisContext {
     /// Available memory for work operations (in KB)
     pub work_mem_kb: usize,

@@ -1,14 +1,8 @@
-use std::collections::HashMap;
 use std::time::Instant;
-use syntect::highlighting::ThemeSet;
-use syntect::parsing::SyntaxSet;
 use tokio::sync::oneshot;
 
 use crate::plan_renderer::PlanRenderer;
-use pg_plansight_core::analysis::{
-    consolidated_config::AnalysisConfiguration,
-    engine::{AnalysisEngine, AnalysisEngineBuilder, EngineResult},
-};
+use pg_plansight_core::analysis::engine::EngineResult;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnalysisStatus {
@@ -29,8 +23,9 @@ pub enum AnalysisTab {
     AnalysisInsights,
 }
 
-/// View-specific state for query detail display
-/// This struct only contains UI state, not the actual query data
+/// View-specific state for query detail display.
+/// Holds only lightweight UI state; syntax highlighting and query data are
+/// owned by the parent [`ResultsState`].
 pub struct QueryDetailView {
     // UI state
     pub query_scroll: u16,
@@ -48,32 +43,11 @@ pub struct QueryDetailView {
     pub analysis_receiver: Option<oneshot::Receiver<Result<EngineResult, String>>>,
     pub analysis_delay_timer: Option<Instant>,
 
-    // Cached rendering data
-    #[allow(dead_code)]
-    pub highlighted_sql_cache: HashMap<String, ratatui::text::Text<'static>>,
-
-    // Rendering helpers (shared with parent)
-    #[allow(dead_code)]
-    pub syntax_set: SyntaxSet,
-    #[allow(dead_code)]
-    pub theme_set: ThemeSet,
-    #[allow(dead_code)]
-    pub analysis_engine: AnalysisEngine,
-    #[allow(dead_code)]
-    pub analysis_config: AnalysisConfiguration,
     pub plan_renderer: PlanRenderer,
 }
 
 impl QueryDetailView {
     pub fn new() -> Self {
-        // The canonical analyzer set: hand-assembled lists here had already
-        // diverged from the list view (this one was missing BufferWalAnalyzer),
-        // so the two views reported different findings for the same query.
-        let analysis_config = AnalysisConfiguration::default();
-        let analysis_engine = AnalysisEngineBuilder::new()
-            .with_default_analyzers()
-            .build();
-
         Self {
             query_scroll: 0,
             plan_scroll: 0,
@@ -85,11 +59,6 @@ impl QueryDetailView {
             analysis_result: None,
             analysis_receiver: None,
             analysis_delay_timer: None,
-            highlighted_sql_cache: HashMap::new(),
-            syntax_set: SyntaxSet::load_defaults_newlines(),
-            theme_set: ThemeSet::load_defaults(),
-            analysis_engine,
-            analysis_config,
             plan_renderer: PlanRenderer::new(),
         }
     }
