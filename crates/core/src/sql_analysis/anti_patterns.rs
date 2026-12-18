@@ -7,8 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArguments, LimitClause, Query, Select, SelectItem, SetExpr,
-    SetOperator, SetQuantifier, Statement, TableFactor, Value,
+    BinaryOperator, Expr, FunctionArguments, InTarget, LimitClause, Query, Select, SelectItem,
+    SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -251,22 +251,20 @@ impl AntiPatternAnalyzer {
                 self.walk_expr(expr, ctx, outer, scope, outer_for_children);
             }
             // Detector 4: NOT IN (list or subquery).
-            Expr::InList { expr, negated, .. } => {
-                if *negated {
-                    ctx.push_not_in();
-                }
-                self.walk_expr(expr, ctx, outer, scope, outer_for_children);
-            }
-            Expr::InSubquery {
+            Expr::In {
                 expr,
-                subquery,
+                target,
                 negated,
+                ..
             } => {
-                if *negated {
+                let list_or_subquery = matches!(target, InTarget::List(_) | InTarget::Subquery(_));
+                if *negated && list_or_subquery {
                     ctx.push_not_in();
                 }
                 self.walk_expr(expr, ctx, outer, scope, outer_for_children);
-                self.walk_set_expr(&subquery.body, ctx, outer_for_children);
+                if let InTarget::Subquery(subquery) = target {
+                    self.walk_set_expr(&subquery.body, ctx, outer_for_children);
+                }
             }
             // Detector 3: function/cast-wrapped column in a comparison.
             Expr::BinaryOp { left, op, right } => {
