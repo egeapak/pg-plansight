@@ -11,10 +11,57 @@ titles — `just changelog X.Y.Z`, see `cliff.toml` — or curated by hand and
 promoted from `[Unreleased]`. Do not do both for one release: the generator
 inserts its section *below* `[Unreleased]` without moving hand-written notes,
 so running it over a curated block strands the real notes and publishes a bare
-list of commit titles. 0.1.0 and 0.2.0 are both curated. Remember to add the
+list of commit titles. 0.1.0, 0.2.0 and 0.3.0 are all curated. Remember to add the
 comparison link at the bottom of this file when you promote a section.
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- **Online drift detection.** A small per-query autoencoder scores how far each
+  statement's latency, row and plan profile moves from its own baseline, and names
+  the feature that moved most. The extension stores it in `plansight.query_drift`
+  and ranks it in the `plansight.drifting_queries` view (`plansight.drift_enabled`
+  GUC). The exporter publishes `<namespace>_query_drift_score` and
+  `<namespace>_query_drift_feature_id` (new `[drift]` config section; its SQLite
+  state moves to schema v3).
+- **Finding impact ranker.** Plan findings carry `impact_score` and `impact_rank`,
+  and `top_issues` is sorted by impact in the TUI and in the extension's
+  `plan_analysis` JSON.
+- **Root-cause summaries** in the TUI Insights tab from the new
+  `pg-plansight-ml-llm` crate: a template summary works with no model files, and
+  `--model-path` / `--lora-path` load a local model. `pg-plansight train` trains a
+  LoRA adapter on saved queries.
+- **Parquet bundles and a searchable index.** The new `pg-plansight-storage` crate
+  writes compressed `.plansight` bundles with an SQLite FTS5 index. The CLI gains
+  `query` (alias `search`), `diff`, `index`, `pull` and `archive` subcommands and a
+  `--pg-dsn` live TUI mode; the TUI gains `/` search and hourly time-window slicing.
+  Export picks the format from the path (`.json` stays JSON format 3).
+- **PostgreSQL 19 support** for the extension and its packages.
+- The shared PostgreSQL client moved into the new `pg-plansight-pg-client` crate.
+
+### Changed
+
+- `pg-plansight-exporter check-config` runs offline by default; pass `--check-db`
+  to probe PostgreSQL.
+- RPM upgrades restart a running exporter, as deb upgrades already did.
+
+### Fixed
+
+- Publish-readiness hardening across the exporter, core, TUI and extension: no
+  cleartext retry after a TLS or authentication error under `sslmode=prefer`, the
+  DSN is redacted from debug output, config values are validated, and
+  `plansight_check()` reads `compute_query_id` and quoted `shared_preload_libraries`
+  entries correctly.
+
+### Upgrading the extension
+
+- Run `ALTER EXTENSION pg_plansight UPDATE` in each database after restarting onto
+  0.3.0. `sql/pg_plansight--0.2.0--0.3.0.sql` adds `plansight.query_drift` and
+  `plansight.drifting_queries` and runs the configuration check. Until the update
+  runs, the new module captures statistics as before and skips drift scoring.
 
 ## [0.2.0] - 2026-10-18
 
@@ -400,6 +447,7 @@ Initial public release.
 - Minimum Supported Rust Version (MSRV): Rust 1.96.
 - The extension is built with pgrx 0.19.1.
 
-[Unreleased]: https://github.com/egeapak/pg-plansight/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/egeapak/pg-plansight/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/egeapak/pg-plansight/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/egeapak/pg-plansight/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/egeapak/pg-plansight/releases/tag/v0.1.0

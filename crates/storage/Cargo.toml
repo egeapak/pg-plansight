@@ -1,6 +1,6 @@
 [package]
 name = "pg-plansight-storage"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Compressed Parquet/Arrow bundle storage and SQLite FTS5 searchable index for pg-plansight"
 license = "MIT"
@@ -10,7 +10,7 @@ repository = "https://github.com/egeapak/pg-plansight"
 rust-version = "1.96"
 
 [dependencies]
-pg-plansight-core = { path = "../core", version = "0.2.0" }
+pg-plansight-core = { path = "../core", version = "0.3.0" }
 anyhow = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }

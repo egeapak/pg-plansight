@@ -22,7 +22,7 @@ The export file contains:
 ```json
 {
   "format_version": 3,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "exported_at": "2025-11-07T15:30:45Z",
   "analysis_period": {
     "start": "2025-06-12T00:00:00Z",
