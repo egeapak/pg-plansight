@@ -16,7 +16,7 @@ comparison link at the bottom of this file when you promote a section.
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-18
+## [0.3.0] - 2026-12-20
 
 ### Added
 
