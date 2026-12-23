@@ -21,7 +21,7 @@ path = "src/bin/remediation_eval.rs"
 
 [dependencies]
 pg-plansight-core = { path = "../core" }
-testcontainers = { version = "0.28", features = ["blocking"] }
+testcontainers = { version = "0.29", features = ["blocking"] }
 postgres = "0.19"
 anyhow = "1"
 serde = { workspace = true }
