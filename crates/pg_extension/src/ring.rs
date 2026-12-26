@@ -126,6 +126,12 @@ static DROPPED_EARLY: PgAtomic<AtomicU64> = unsafe { PgAtomic::new(c"pg_plansigh
 /// Address of the worker's latch, or 0 when an early wake-up is of no use.
 #[cfg(not(feature = "pg12"))]
 static WORKER_LATCH: PgAtomic<AtomicUsize> = unsafe { PgAtomic::new(c"pg_plansight_worker_latch") };
+/// Captures discarded because they came from a database the worker does not
+/// write to.
+#[cfg(not(feature = "pg12"))]
+static FOREIGN: PgAtomic<AtomicU64> = unsafe { PgAtomic::new(c"pg_plansight_foreign") };
+#[cfg(feature = "pg12")]
+static FOREIGN: PgAtomic<AtomicU64> = PgAtomic::new();
 /// Unix epoch milliseconds of the last drain.
 #[cfg(not(feature = "pg12"))]
 static LAST_DRAIN_MS: PgAtomic<AtomicU64> = unsafe { PgAtomic::new(c"pg_plansight_last_drain_ms") };
@@ -157,6 +163,7 @@ pub fn init_shmem() {
     pgrx::pg_shmem_init!(DROPPED_EARLY);
     pgrx::pg_shmem_init!(WORKER_LATCH);
     pgrx::pg_shmem_init!(LAST_DRAIN_MS);
+    pgrx::pg_shmem_init!(FOREIGN);
     SHMEM_INITIALIZED.store(true, Ordering::Relaxed);
 }
 
@@ -394,6 +401,11 @@ pub fn stats() -> (u32, u64, u64, f64) {
     )
 }
 
+/// Cumulative captures discarded because they came from another database.
+pub fn foreign_total() -> u64 {
+    FOREIGN.get().load(Ordering::Relaxed)
+}
+
 /// Drain the pending records that belong to the CALLER's database (cold path,
 /// in the worker). Returns the captures for `MyDatabaseId`, the cumulative
 /// dropped count (the worker computes the per-cycle delta), and the number of
@@ -444,6 +456,7 @@ pub fn drain() -> (Vec<Capture>, u64, u64) {
             query_id: r.query_id,
         })
         .collect();
+    FOREIGN.get().fetch_add(foreign, Ordering::Relaxed);
     (out, dropped, foreign)
 }
 

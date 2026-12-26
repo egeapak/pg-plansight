@@ -1,11 +1,13 @@
 /*
- * Executor nesting tracking, in C.
+ * The executor hooks, in C: nesting tracking and the frames around capture.
  *
  * WHY THIS IS NOT RUST
  * --------------------
- * These two hooks sit directly on the executor's error path: every ERROR a
+ * These hooks sit directly on the executor's error path: every ERROR a
  * statement raises (unique violation, check constraint, division by zero, ...)
- * unwinds through ExecutorRun.
+ * unwinds through ExecutorRun, and an error while a plan starts or shuts down
+ * unwinds through ExecutorStart or ExecutorEnd. For those two, the capture work
+ * itself is Rust, called before or after the chained hook but never around it.
  *
  * pgrx cannot carry a PostgreSQL error across a Rust frame without losing
  * information. `#[pg_guard]` expands to `pgrx_extern_c_guard`, which catches
@@ -48,8 +50,45 @@
 
 static int plansight_nesting_level = 0;
 
+/* The capture work, in hook.rs. */
+typedef uint32 (*plansight_start_before_fn) (QueryDesc *queryDesc, int eflags);
+typedef void (*plansight_start_after_fn) (QueryDesc *queryDesc, uint32 decision);
+typedef void (*plansight_end_before_fn) (QueryDesc *queryDesc);
+
+static plansight_start_before_fn plansight_start_before = NULL;
+static plansight_start_after_fn plansight_start_after = NULL;
+static plansight_end_before_fn plansight_end_before = NULL;
+
+static ExecutorStart_hook_type plansight_prev_ExecutorStart = NULL;
+static ExecutorEnd_hook_type plansight_prev_ExecutorEnd = NULL;
+
 static ExecutorRun_hook_type plansight_prev_ExecutorRun = NULL;
 static ExecutorFinish_hook_type plansight_prev_ExecutorFinish = NULL;
+
+static void
+plansight_ExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+	/* On the C stack, so statements that start in between cannot mix it up. */
+	uint32		decision = plansight_start_before(queryDesc, eflags);
+
+	if (plansight_prev_ExecutorStart)
+		plansight_prev_ExecutorStart(queryDesc, eflags);
+	else
+		standard_ExecutorStart(queryDesc, eflags);
+
+	plansight_start_after(queryDesc, decision);
+}
+
+static void
+plansight_ExecutorEnd(QueryDesc *queryDesc)
+{
+	plansight_end_before(queryDesc);
+
+	if (plansight_prev_ExecutorEnd)
+		plansight_prev_ExecutorEnd(queryDesc);
+	else
+		standard_ExecutorEnd(queryDesc);
+}
 
 /*
  * PostgreSQL 18 dropped ExecutorRun's `execute_once` parameter.
@@ -122,12 +161,24 @@ plansight_ExecutorFinish(QueryDesc *queryDesc)
 }
 
 /*
- * Chain the two nesting hooks. Called from _PG_init (Rust) while
+ * Chain the executor hooks. Called from _PG_init (Rust) while
  * shared_preload_libraries is being processed, so no locking is needed.
  */
 void
-plansight_install_nesting_hooks(void)
+plansight_install_executor_hooks(plansight_start_before_fn start_before,
+								 plansight_start_after_fn start_after,
+								 plansight_end_before_fn end_before)
 {
+	plansight_start_before = start_before;
+	plansight_start_after = start_after;
+	plansight_end_before = end_before;
+
+	plansight_prev_ExecutorStart = ExecutorStart_hook;
+	ExecutorStart_hook = plansight_ExecutorStart;
+
+	plansight_prev_ExecutorEnd = ExecutorEnd_hook;
+	ExecutorEnd_hook = plansight_ExecutorEnd;
+
 	plansight_prev_ExecutorRun = ExecutorRun_hook;
 	ExecutorRun_hook = plansight_ExecutorRun;
 

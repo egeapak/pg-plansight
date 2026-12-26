@@ -4,6 +4,7 @@
  * `query_drift_score_idx` index, and `plansight.drifting_queries` view.
  * Adds the parse markers to `plansight.ingest_offset`, and stops PUBLIC from
  * calling `plansight_format` and `plansight_fingerprint`.
+ * Adds `foreign_total` to `plansight_capture_stats()` and `plansight.metrics_capture`.
  * Runs the install-time configuration check, as every update does.
  */
 
@@ -63,6 +64,34 @@ ALTER TABLE plansight.ingest_offset
 -- These run the SQL parser on arbitrary input inside the server process.
 REVOKE ALL ON FUNCTION plansight_format(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION plansight_fingerprint(text) FROM PUBLIC;
+
+-- plansight_capture_stats() gains foreign_total. The result type of a function
+-- cannot change in place, and plansight.metrics_capture depends on it.
+DROP VIEW plansight.metrics_capture;
+DROP FUNCTION plansight_capture_stats();
+CREATE FUNCTION plansight_capture_stats() RETURNS TABLE (
+    capture_mode       text,
+    sample_rate        double precision,
+    min_duration_ms    double precision,
+    synchronous        boolean,
+    ring_capacity      bigint,
+    ring_pending       bigint,
+    captured_total     bigint,
+    dropped_total      bigint,
+    last_drain_epoch   double precision,
+    overhead_calls     bigint,
+    overhead_mean_us   double precision,
+    overhead_min_us    double precision,
+    overhead_max_us    double precision,
+    overhead_stddev_us double precision,
+    foreign_total      bigint
+)
+STRICT
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'plansight_capture_stats_wrapper';
+CREATE VIEW plansight.metrics_capture AS
+SELECT * FROM plansight_capture_stats();
+GRANT SELECT ON plansight.metrics_capture TO pg_read_all_stats;
 
 -- Install-time configuration check (CREATE EXTENSION and ALTER EXTENSION UPDATE):
 -- findings reach the client as WARNING or NOTICE. They never fail the statement: a
