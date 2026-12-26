@@ -3,7 +3,8 @@ use super::super::traversal::{NodeVisitor, PlanTraversal};
 use super::super::{
     AnalysisContext, AnalysisReport, Analyzer, Finding, FindingType, NodePath, Severity,
 };
-use crate::{ParsedPlan, PlanNode};
+use super::plan_structure::reads_all_input_first;
+use crate::{NodeType, ParsedPlan, PlanNode, UtilityType};
 
 /// A node's estimate is "significantly off" once its misestimate ratio leaves
 /// the band [0.5, 2.0] (i.e. ratio >= 2.0).
@@ -156,6 +157,9 @@ struct EstimationVisitor {
     max_misestimate_ratio: f64,
     root_misestimate_ratio: f64,
     worst_path: Option<NodePath>,
+    /// For each ancestor of the current node: can a `Limit` stop its children
+    /// before they return all of their rows?
+    cut_short: Vec<bool>,
 }
 
 impl EstimationVisitor {
@@ -168,15 +172,62 @@ impl EstimationVisitor {
             max_misestimate_ratio: 0.0,
             root_misestimate_ratio: 0.0,
             worst_path: None,
+            cut_short: Vec::new(),
         }
     }
 }
 
+/// True for a `Limit` that stopped its input early.
+///
+/// The row estimate of a `Limit` is the limit only when its input is estimated
+/// to be larger. Otherwise the limit is not known, and only a `Limit` that
+/// returned more rows than estimated counts. A `Limit` that returned fewer rows
+/// than estimated ran out of input, so the input was read to the end.
+fn limit_was_reached(node: &PlanNode) -> bool {
+    // InitPlans come before the input.
+    let estimate_is_limit = node
+        .children
+        .last()
+        .is_some_and(|input| input.cost.estimated_rows > node.cost.estimated_rows);
+    matches!(node.node_type, NodeType::Utility(UtilityType::Limit { .. }))
+        && node
+            .actuals
+            .as_ref()
+            .and_then(|a| a.actual_rows)
+            .is_some_and(|rows| {
+                rows > node.cost.estimated_rows
+                    || (estimate_is_limit && rows == node.cost.estimated_rows)
+            })
+}
+
 impl NodeVisitor for EstimationVisitor {
+    fn enter_node(&mut self, node: &PlanNode, _path: &NodePath, _context: &AnalysisContext) {
+        let inherited = self.cut_short.last().copied().unwrap_or(false);
+        self.cut_short
+            .push(limit_was_reached(node) || (inherited && !reads_all_input_first(node)));
+    }
+
+    fn exit_node(&mut self, _node: &PlanNode, _path: &NodePath, _context: &AnalysisContext) {
+        self.cut_short.pop();
+    }
+
     fn visit_node(&mut self, node: &PlanNode, path: &NodePath, _context: &AnalysisContext) {
-        let Some(actual) = node.actuals.as_ref().and_then(|a| a.actual_rows) else {
+        let Some(actuals) = node.actuals.as_ref() else {
             return;
         };
+        let Some(actual) = actuals.actual_rows else {
+            return;
+        };
+        // JSON plans print 0 rows and 0 loops for a node that never ran.
+        if actuals.actual_loops == Some(0) {
+            return;
+        }
+        // Fewer rows than planned is normal for a node that a `Limit` stopped.
+        // The last entry is this node's own, so look at its parent's.
+        let parent = self.cut_short.len().checked_sub(2);
+        if parent.is_some_and(|i| self.cut_short[i]) && actual < node.cost.estimated_rows {
+            return;
+        }
         self.nodes_with_actuals += 1;
 
         let actual_f = actual.max(1) as f64;
@@ -296,5 +347,75 @@ mod tests {
         let report = analyze(plan);
         assert!(report.findings.is_empty());
         assert_eq!(report.metrics.get("nodes_with_actuals"), Some(&0.0));
+    }
+
+    fn limit(estimated: u64, actual: u64, child: PlanNode) -> PlanNode {
+        let mut n = node(estimated, Some(actual));
+        n.node_type = NodeType::Utility(UtilityType::Limit {
+            limit_count: None,
+            offset_count: None,
+        });
+        n.original_text = "Limit".to_string();
+        n.add_child(child);
+        n
+    }
+
+    /// Two streaming nodes that returned 3 of 10,000 planned rows.
+    fn stopped_early() -> PlanNode {
+        let mut parent = node(10_000, Some(3));
+        parent.add_child(node(10_000, Some(3)));
+        parent
+    }
+
+    #[test]
+    fn test_never_executed_nodes_are_not_measured() {
+        let mut root = node(1000, Some(1000));
+        for _ in 0..4 {
+            let mut never_ran = node(5000, Some(0));
+            never_ran.actuals.as_mut().unwrap().actual_loops = Some(0);
+            root.add_child(never_ran);
+        }
+        let report = analyze(ParsedPlan::new(root));
+        assert!(report.findings.is_empty());
+        assert_eq!(report.metrics.get("nodes_with_actuals"), Some(&1.0));
+    }
+
+    #[test]
+    fn test_nodes_stopped_by_limit_are_not_overestimates() {
+        let report = analyze(ParsedPlan::new(limit(3, 3, stopped_early())));
+        assert!(report.findings.is_empty());
+        assert_eq!(report.metrics.get("nodes_overestimated"), Some(&0.0));
+    }
+
+    #[test]
+    fn test_limit_that_ran_out_of_input_keeps_overestimates() {
+        // LIMIT 100 got 3 rows, so the input really has only 3 rows.
+        let report = analyze(ParsedPlan::new(limit(100, 3, stopped_early())));
+        assert_eq!(report.metrics.get("nodes_overestimated"), Some(&3.0));
+    }
+
+    #[test]
+    fn test_limit_above_a_small_estimate_keeps_overestimates() {
+        // LIMIT 100 above an input of one row: the limit was not reached.
+        let mut filter = node(1, Some(1));
+        filter.add_child(node(10_000, Some(3)));
+        let report = analyze(ParsedPlan::new(limit(1, 1, filter)));
+        assert_eq!(report.metrics.get("nodes_overestimated"), Some(&1.0));
+    }
+
+    #[test]
+    fn test_input_of_sort_below_limit_is_still_checked() {
+        let mut sort = node(10_000, Some(3));
+        sort.original_text = "Sort  (cost=0.00..1.00 rows=10000 width=4)".to_string();
+        sort.add_child(node(10_000, Some(20)));
+        let report = analyze(ParsedPlan::new(limit(3, 3, sort)));
+        // Only the scan: the sort itself was stopped, its input was not.
+        assert_eq!(report.metrics.get("nodes_overestimated"), Some(&1.0));
+    }
+
+    #[test]
+    fn test_underestimate_below_limit_is_kept() {
+        let report = analyze(ParsedPlan::new(limit(500, 500, node(10, Some(500)))));
+        assert_eq!(report.metrics.get("nodes_underestimated"), Some(&1.0));
     }
 }

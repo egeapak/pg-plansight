@@ -19,6 +19,8 @@ pub mod index_efficiency;
 pub mod plan_shape;
 pub mod sort_memory;
 
+mod plan_structure;
+
 // Re-export all analyzers for convenience
 pub use buffer_analysis::BufferWalAnalyzer;
 pub use estimation_health::EstimationHealthAnalyzer;

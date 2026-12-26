@@ -247,10 +247,10 @@ impl<'a> JoinAnalysisVisitor<'a> {
                     severity,
                     format!("Hash join memory pressure ({:.1}x work_mem)", memory_pressure_ratio),
                     format!(
-                        "Hash join estimated to use {:.1} KB memory ({:.1}x work_mem of {} KB). Processing {} rows (left: {} rows×{}B, right: {} rows×{}B) will likely cause {}.",
+                        "Hash join estimated to use {:.1} KB memory ({:.1}x work_mem of {}). Processing {} rows (left: {} rows×{}B, right: {} rows×{}B) will likely cause {}.",
                         estimated_memory_kb,
                         memory_pressure_ratio,
-                        self.context.work_mem_kb,
+                        self.context.work_mem_label(),
                         estimated_rows,
                         left_rows, node.children.first().map(|c| c.cost.estimated_width).unwrap_or(100),
                         right_rows, node.children.get(1).map(|c| c.cost.estimated_width).unwrap_or(100),

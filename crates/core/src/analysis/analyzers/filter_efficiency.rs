@@ -101,10 +101,18 @@ impl FilterEfficiencyVisitor {
 
     fn detect(&mut self, node: &PlanNode, path: &NodePath) {
         let props = node.properties();
-        let kept = node.actuals.as_ref().and_then(|a| a.actual_rows);
+        // PostgreSQL prints these counts as averages per loop. The thresholds
+        // are about the whole execution, so use totals.
+        let loops = node
+            .actuals
+            .as_ref()
+            .and_then(|a| a.actual_loops)
+            .map_or(1, |loops| u64::from(loops).max(1));
+        let total = |per_loop: u64| per_loop.saturating_mul(loops);
+        let kept = node.actuals.as_ref().and_then(|a| a.actual_rows).map(total);
 
         // --- Rule 1: low-selectivity (or large-absolute) WHERE filter --------
-        if let Some(removed) = props.rows_removed_by_filter() {
+        if let Some(removed) = props.rows_removed_by_filter().map(total) {
             self.total_rows_removed = self.total_rows_removed.saturating_add(removed);
 
             if removed >= MIN_ROWS_REMOVED {
@@ -171,7 +179,7 @@ impl FilterEfficiencyVisitor {
         }
 
         // --- Rule 2: weak index (high recheck) --------------------------------
-        if let Some(recheck) = props.rows_removed_by_index_recheck()
+        if let Some(recheck) = props.rows_removed_by_index_recheck().map(total)
             && recheck >= MIN_ROWS_REMOVED
         {
             self.total_rows_removed = self.total_rows_removed.saturating_add(recheck);
@@ -195,7 +203,7 @@ impl FilterEfficiencyVisitor {
         }
 
         // --- Rule 3: expensive join filter ------------------------------------
-        if let Some(jf) = props.rows_removed_by_join_filter()
+        if let Some(jf) = props.rows_removed_by_join_filter().map(total)
             && jf >= MIN_ROWS_REMOVED
         {
             self.total_rows_removed = self.total_rows_removed.saturating_add(jf);
@@ -398,5 +406,20 @@ mod tests {
 
         let report = analyze(node);
         assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn test_counts_are_multiplied_by_loops() {
+        // 900 rows removed and 10 kept per loop, in 2,000 loops.
+        let mut node = with_actual_rows(scan_node(), 10);
+        node.actuals.as_mut().unwrap().actual_loops = Some(2_000);
+        node.properties_mut().set("Rows Removed by Filter", "900");
+
+        let report = analyze(node);
+        assert_eq!(report.findings.len(), 1);
+        let finding = &report.findings[0];
+        assert_eq!(finding.severity, Severity::Critical);
+        assert_eq!(finding.evidence["rows_removed"], 1_800_000.0);
+        assert_eq!(finding.evidence["rows_kept"], 20_000.0);
     }
 }

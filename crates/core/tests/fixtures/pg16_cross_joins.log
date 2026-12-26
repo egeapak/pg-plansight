@@ -1,0 +1,16 @@
+2026-12-26 17:55:52.057 UTC [31772] LOG:  duration: 14.113 ms  plan:
+	Query Text: select count(*) from small a, small b where b.m <> 'b';
+	Aggregate  (cost=1361.50..1361.51 rows=1 width=8) (actual time=14.104..14.105 rows=1 loops=1)
+	  ->  Nested Loop  (cost=0.00..1136.50 rows=90000 width=0) (actual time=0.038..10.302 rows=90000 loops=1)
+	        ->  Seq Scan on small a  (cost=0.00..5.00 rows=300 width=0) (actual time=0.005..0.028 rows=300 loops=1)
+	        ->  Materialize  (cost=0.00..7.25 rows=300 width=0) (actual time=0.000..0.013 rows=300 loops=300)
+	              ->  Seq Scan on small b  (cost=0.00..5.75 rows=300 width=0) (actual time=0.004..0.028 rows=300 loops=1)
+	                    Filter: (m <> 'b'::app.mood)
+2026-12-26 17:55:52.071 UTC [31772] LOG:  duration: 14.110 ms  plan:
+	Query Text: select count(*) from small a, small b where app.g(b.v) >= 0;
+	Aggregate  (cost=536.00..536.01 rows=1 width=8) (actual time=14.105..14.106 rows=1 loops=1)
+	  ->  Nested Loop  (cost=0.00..461.00 rows=30000 width=0) (actual time=0.031..10.279 rows=90000 loops=1)
+	        ->  Seq Scan on small a  (cost=0.00..5.00 rows=300 width=0) (actual time=0.003..0.025 rows=300 loops=1)
+	        ->  Materialize  (cost=0.00..81.25 rows=100 width=0) (actual time=0.000..0.013 rows=300 loops=300)
+	              ->  Seq Scan on small b  (cost=0.00..80.75 rows=100 width=0) (actual time=0.025..0.102 rows=300 loops=1)
+	                    Filter: (app.g(v) >= 0)

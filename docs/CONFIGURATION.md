@@ -46,6 +46,8 @@ The knobs below apply to **`hook`** mode.
 | `log_path` | string | — | Sighup | auto_explain log file to tail (`log` mode) |
 | `flush_interval` | int 1–3600 s | `10` | Sighup | seconds between worker drains |
 | `metrics_window_minutes` | int 1–1440 | `15` | Sighup | rolling window length for `plansight.metrics_recent` (backed by `plansight.metrics_window`) |
+| `max_statements` | int ≥ 0 | `0` | Sighup | most rows kept in `plansight.statements`; the worker removes the least recently seen ones (with their histogram and drift rows), about once a minute; `0` = no limit |
+| `histogram_retention_days` | int 0–36500 | `0` | Sighup | days of hourly history kept in `plansight.query_histogram`; `0` = no limit |
 | `min_duration_ms` | float ≥ 0 | `1.0` | Suset | skip capturing executions faster than this |
 | `slo_threshold_ms` | float ≥ 0 | `0` | Suset | count executions slower than this as SLO breaches (`statements.slo_breaches`); `0` disables |
 | `sample_rate` | float 0.0–1.0 | `0.8` | Suset | fraction of executions captured; **decided before instrumentation, so unsampled queries pay ~nothing** |
