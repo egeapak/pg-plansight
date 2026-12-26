@@ -60,12 +60,12 @@ comparison link at the bottom of this file when you promote a section.
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
 - **Log parsing is about 3 to 4 times faster.** Each query text is parsed once and not three
   times, and a plan tree is built only for the execution that represents its group. The
-  results are the same.
+  results are the same. (#112)
 - Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
   `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
   `FingerprintCache`, `PlanSource::Text::plan_lines`, `QueryPlan::plan_text`, `plan_lines` and
   `as_text_plan`, and the fingerprint cache of `PostgreSQLLogParser` are removed. Use
-  `QueryPlan::raw_plan` for the plan text.
+  `QueryPlan::raw_plan` for the plan text. (#112)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
@@ -106,7 +106,7 @@ comparison link at the bottom of this file when you promote a section.
 - On a standby server, `hook` mode does no capture work and `plansight_check()` no longer fails.
   `plansight_check()` reports `auto_explain` as active only when the library is loaded. (#101)
 - A log with only auto_explain entries no longer loses one entry per 256 MiB. The size limit
-  for one entry counted the entries before it too.
+  for one entry counted the entries before it too. (#112)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
