@@ -177,27 +177,21 @@ impl EstimationVisitor {
     }
 }
 
-/// True for a `Limit` that stopped its input early.
+/// True for a `Limit` that can have stopped its input early: it returned all the
+/// rows it was planned to return.
 ///
-/// The row estimate of a `Limit` is the limit only when its input is estimated
-/// to be larger. Otherwise the limit is not known, and only a `Limit` that
-/// returned more rows than estimated counts. A `Limit` that returned fewer rows
-/// than estimated ran out of input, so the input was read to the end.
+/// The plan does not show the limit itself. When the input is estimated to be
+/// no larger than the `Limit`, the limit may not have been reached. That case
+/// counts as reached too, because a missed finding is better than a false one.
+/// A `Limit` that returned fewer rows ran out of input, so its input was read
+/// to the end.
 fn limit_was_reached(node: &PlanNode) -> bool {
-    // InitPlans come before the input.
-    let estimate_is_limit = node
-        .children
-        .last()
-        .is_some_and(|input| input.cost.estimated_rows > node.cost.estimated_rows);
     matches!(node.node_type, NodeType::Utility(UtilityType::Limit { .. }))
         && node
             .actuals
             .as_ref()
             .and_then(|a| a.actual_rows)
-            .is_some_and(|rows| {
-                rows > node.cost.estimated_rows
-                    || (estimate_is_limit && rows == node.cost.estimated_rows)
-            })
+            .is_some_and(|rows| rows >= node.cost.estimated_rows)
 }
 
 impl NodeVisitor for EstimationVisitor {
@@ -395,12 +389,12 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_above_a_small_estimate_keeps_overestimates() {
-        // LIMIT 100 above an input of one row: the limit was not reached.
-        let mut filter = node(1, Some(1));
-        filter.add_child(node(10_000, Some(3)));
-        let report = analyze(ParsedPlan::new(limit(1, 1, filter)));
-        assert_eq!(report.metrics.get("nodes_overestimated"), Some(&1.0));
+    fn test_limit_with_an_equal_input_estimate_can_cut_nodes_short() {
+        // LIMIT 1 above a join estimated at one row, which stopped the scan.
+        let mut join = node(1, Some(1));
+        join.add_child(node(200_000, Some(1)));
+        let report = analyze(ParsedPlan::new(limit(1, 1, join)));
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
     }
 
     #[test]

@@ -45,10 +45,10 @@ comparison link at the bottom of this file when you promote a section.
   continue the history of the old ones.
 - **Multi-line queries in text logs keep their exact text.** The parser kept the
   tab that PostgreSQL adds to each log line. The fingerprint changes for a query in
-  which a dollar-quoted string or a quoted identifier spans lines, and for a
-  multi-line query that does not parse.
+  which a dollar-quoted string, a `U&'...'` string or a quoted identifier spans
+  lines, and for a multi-line query that does not parse.
 - **Entries no longer disappear** when a line of a multi-line query opens a `[` or
-  `{` without closing it. The parser now logs a warning when it drops an entry.
+  `{` without closing it. The parser now logs a warning when it drops entries.
 - **Text and JSON plans give the same node types and findings.** Outer, semi and
   anti joins, `HashAggregate`, `GroupAggregate` and `Gather` were not recognised in
   text plans, and JSON plans had no buffer, WAL or sort findings. Hash aggregates
