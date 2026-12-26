@@ -58,6 +58,14 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- **Drift detection sees a switch to another table or index as a plan change** (`plan_flip`).
+  Before, only the node types and the tree shape counted. Stored drift models keep their
+  training after the upgrade and learn the usual plan again from the next execution. An
+  older version cannot read a model that this version saved, and starts that model again.
+  A query that reads another partition on each run can report plan changes more often.
+- `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
+  in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. In
+  bundles, the plan hash of such plans changes once.
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
