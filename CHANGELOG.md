@@ -44,8 +44,6 @@ comparison link at the bottom of this file when you promote a section.
   plans gives a warning and exit code 0. (#87)
 - The TUI shows read errors and the reason for an empty result, stacks its panes below 120
   columns, and shows measured time, rows and loops for each plan node. (#87)
-- SQL over fixed limits (256 KiB of text, or very long chains of operators or joins) is not
-  parsed. It is grouped by its exact text, so its fingerprint can change. (#86)
 - Text and JSON plans give the same node types and findings. The plan shape hash changes for
   the affected plans, so drift detection can report one plan change per query after the
   upgrade. (#89)
@@ -56,9 +54,17 @@ comparison link at the bottom of this file when you promote a section.
 
 - Extension `hook` mode no longer makes parallel queries fail with
   `could not find key ... in shm TOC`. (#83)
-- A very long SQL statement no longer overflows the stack. Before, it could stop the CLI, the
-  exporter, or the whole PostgreSQL server through `plansight_fingerprint()`. (#86)
 - Error messages of the CLI include the cause. (#87)
+
+### Security
+
+- **Long SQL no longer crashes the process.** A long operator chain, a long
+  `UNION` chain, or many joins without a condition overflowed the stack. In the
+  extension, any role could restart the whole server this way, and one such query
+  in the log crashed the CLI, the exporter and the log-mode worker. Statements over
+  256 KiB, 1,500 chained operators, 200 joins, or 16 joins without a condition are
+  now treated as SQL that does not parse: they are grouped by their exact text.
+  The fingerprint of such a statement can change. (#86)
 
 ## [0.3.0] - 2026-12-20
 

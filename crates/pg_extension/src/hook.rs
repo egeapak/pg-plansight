@@ -30,7 +30,8 @@
 //!   any locks/pins the failed render held.
 //! - **Re-entrancy guard:** the synchronous UPSERT is itself a query that
 //!   re-enters these hooks; a thread-local flag suppresses capturing it.
-//! - **Leader only:** parallel workers are skipped to avoid double counting.
+//! - **Leader only:** parallel workers never sample or instrument on their own;
+//!   they follow the leader's instrument options, and only the leader records.
 //! - **Reusable render context:** the plan is rendered into a long-lived
 //!   per-backend memory context that is reset (not freed) after each capture, so
 //!   the StringInfo buffer is reused instead of palloc/repalloc-grown every time
@@ -414,8 +415,13 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
     // and cannot be recovered later. Top-level only by default (NESTING_LEVEL is
     // 0 outside any other executor); bare EXPLAIN (no ANALYZE) never runs, so
     // skip it. The re-entrancy guard suppresses our own UPSERT's queries.
+    //
+    // A parallel worker never decides for itself: the leader hands it the
+    // instrument options, and adding to them makes the worker look up shared
+    // memory the leader did not allocate, which fails the user's query.
     let top_level = nesting_level() == 0;
     let eligible = capture_mode() == CaptureMode::Hook
+        && pg_sys::ParallelWorkerNumber < 0
         && !query_desc.is_null()
         && !CAPTURING.with(Cell::get)
         && (eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32) == 0
