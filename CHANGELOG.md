@@ -16,6 +16,33 @@ comparison link at the bottom of this file when you promote a section.
 
 ## [Unreleased]
 
+### Added
+
+- **Signed build provenance** for release packages. Check a download with
+  `gh attestation verify <file> --repo egeapak/pg-plansight`. (#85)
+- The CLI and exporter packages include their README. (#85)
+- The exporter's PostgreSQL connection accepts `sslrootcert` for a private CA and
+  `sslmode=verify-ca` / `verify-full`, reads `PGPASSWORD` when the DSN has no password,
+  and warns when a remote connection may be unencrypted. (#84)
+
+### Changed
+
+- **Exporter scan type, join type and plan cost metrics count executions.** They counted
+  poll cycles before, so the values changed with `poll_interval`. The values go up after
+  the upgrade: check the alerts and dashboards that use them. (#84)
+- Exporter `process` and `process-rest` stop with an error when Prometheus is the only
+  backend. Before, they marked the logs as read and lost the metrics. (#84)
+- Exporter `check-config` rejects a backend that the build does not include, and an
+  `opentelemetry` backend without its section. `daemon` without `--config` logs the
+  defaults in use. (#84)
+- Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
+  corrected setup steps for the extension. (#85)
+
+### Fixed
+
+- Extension `hook` mode no longer makes parallel queries fail with
+  `could not find key ... in shm TOC`. (#83)
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
