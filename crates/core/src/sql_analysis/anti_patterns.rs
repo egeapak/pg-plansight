@@ -5,13 +5,12 @@
 //! the SQL string via the `sqlparser` AST; on parse failure it returns no
 //! findings rather than erroring.
 
+use super::guarded_parse::parse_statements;
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArguments, InTarget, LimitClause, Query, Select, SelectItem,
     SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, Value,
 };
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 /// Severity of a detected anti-pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +66,7 @@ impl AntiPatternAnalyzer {
     /// Analyze a SQL string and return all detected anti-patterns.
     /// Returns an empty `Vec` when the SQL cannot be parsed.
     pub fn analyze(&self, sql: &str) -> Vec<AntiPattern> {
-        let dialect = PostgreSqlDialect {};
-        let statements = match Parser::parse_sql(&dialect, sql) {
+        let statements = match parse_statements(sql) {
             Ok(s) => s,
             Err(_) => return Vec::new(), // robustness: never propagate parse errors
         };

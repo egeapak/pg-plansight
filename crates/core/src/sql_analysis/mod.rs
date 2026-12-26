@@ -9,6 +9,7 @@
 
 pub mod anti_patterns;
 pub mod complexity;
+pub(crate) mod guarded_parse;
 pub mod metadata;
 pub mod normalization;
 pub mod regression;

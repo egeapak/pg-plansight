@@ -29,7 +29,19 @@ pub trait MetricsBackend: Send + Sync {
     // Plan analysis metrics
     fn increment_plan_node_type(&self, labels: &HashMap<&str, String>);
     fn increment_scan_type(&self, labels: &HashMap<&str, String>);
+    /// Add `count` scan-type increments in one call; the default loops.
+    fn increment_scan_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
+        for _ in 0..count {
+            self.increment_scan_type(labels);
+        }
+    }
     fn increment_join_type(&self, labels: &HashMap<&str, String>);
+    /// Add `count` join-type increments in one call; the default loops.
+    fn increment_join_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
+        for _ in 0..count {
+            self.increment_join_type(labels);
+        }
+    }
 
     // Exporter self-monitoring metrics
     fn set_exporter_up(&self, up: i64);
