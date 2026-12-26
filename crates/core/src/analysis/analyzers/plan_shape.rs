@@ -158,14 +158,39 @@ struct CostScale {
     /// For a nested loop: position of the inner input, and the factor from its
     /// printed cost to its cost in all loops.
     inner: Option<(usize, f64)>,
+    /// Factor that keeps the inputs together within the cost of this node. It is
+    /// below 1.0 when the node does not read all of its input, for example a
+    /// `Limit`.
+    share_read: f64,
 }
 
 impl CostScale {
+    fn new(node: &PlanNode, scale: f64) -> Self {
+        let mut cost_scale = Self {
+            node: scale,
+            inner: inner_loop_factor(node),
+            share_read: 1.0,
+        };
+        let inputs_cost = cost_scale.inputs_cost(node);
+        if inputs_cost > node.cost.total_cost() {
+            cost_scale.share_read = node.cost.total_cost() / inputs_cost;
+        }
+        cost_scale
+    }
+
     fn child(&self, index: usize) -> f64 {
         match self.inner {
-            Some((inner, factor)) if inner == index => factor,
-            _ => 1.0,
+            Some((inner, factor)) if inner == index => factor * self.share_read,
+            _ => self.share_read,
         }
+    }
+
+    fn inputs_cost(&self, node: &PlanNode) -> f64 {
+        node.children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| child.cost.total_cost() * self.child(index))
+            .sum()
     }
 }
 
@@ -218,10 +243,7 @@ impl NodeVisitor for PlanShapeVisitor {
             (Some(parent), Some(&index)) => parent.node * parent.child(index),
             _ => 1.0,
         };
-        self.ancestors.push(CostScale {
-            node: scale,
-            inner: inner_loop_factor(node),
-        });
+        self.ancestors.push(CostScale::new(node, scale));
     }
 
     fn exit_node(&mut self, _node: &PlanNode, _path: &NodePath, _context: &AnalysisContext) {
@@ -247,13 +269,7 @@ impl NodeVisitor for PlanShapeVisitor {
         let Some(scale) = self.ancestors.last() else {
             return;
         };
-        let children_cost: f64 = node
-            .children
-            .iter()
-            .enumerate()
-            .map(|(index, child)| child.cost.total_cost() * scale.child(index))
-            .sum();
-        let self_cost = (node.cost.total_cost() - children_cost).max(0.0) * scale.node;
+        let self_cost = (node.cost.total_cost() - scale.inputs_cost(node)).max(0.0) * scale.node;
         if self_cost > self.max_self_cost {
             self.max_self_cost = self_cost;
             self.dominant_description = node.description();
@@ -445,6 +461,25 @@ mod tests {
         materialize.add_child(scan(100.0));
         let report = analyze(nested_loop(10_000.0, 1_000, 100.0, materialize));
         assert!(report.findings[0].affected_nodes[0].path.is_empty());
+    }
+
+    #[test]
+    fn test_input_of_limit_never_exceeds_the_plan_cost() {
+        // The Limit reads a small part of a scan with a total cost of 90,000.
+        let mut limit = PlanNode::new(
+            NodeType::Utility(UtilityType::Limit {
+                limit_count: None,
+                offset_count: None,
+            }),
+            cost(30.0),
+            "Limit".to_string(),
+        );
+        limit.add_child(scan(90_000.0));
+        let report = analyze(nested_loop(3_200.0, 100, 100.0, limit));
+        let finding = &report.findings[0];
+        assert_eq!(finding.affected_nodes[0].path, vec![1, 0]);
+        let fraction = finding.evidence["dominant_cost_fraction"];
+        assert!((0.93..=0.94).contains(&fraction), "{fraction}");
     }
 
     #[test]

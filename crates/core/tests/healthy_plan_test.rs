@@ -12,12 +12,19 @@ use pg_plansight_core::log_parser::PostgreSQLLogParser;
 const PLANS: &str = include_str!("fixtures/pg16_healthy_plans.log");
 const CROSS_JOIN: &str = "small a, small b";
 
-/// The query text and the findings of each plan in the fixture.
+/// Cross joins with a schema-qualified type or function in the inner filter.
+const CROSS_JOINS: &str = include_str!("fixtures/pg16_cross_joins.log");
+
+/// The query text and the findings of each healthy plan.
 fn findings() -> Vec<(String, Vec<Finding>)> {
+    analyze(PLANS, 8)
+}
+
+fn analyze(log: &str, plan_count: usize) -> Vec<(String, Vec<Finding>)> {
     let plans = PostgreSQLLogParser::new()
-        .parse_string_with_progress(PLANS, |_, _| {})
+        .parse_string_with_progress(log, |_, _| {})
         .expect("fixture must parse");
-    assert_eq!(plans.len(), 8);
+    assert_eq!(plans.len(), plan_count);
 
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()
@@ -42,6 +49,18 @@ fn index_nested_loops_are_not_cartesian_products() {
             .iter()
             .any(|f| f.finding_type == FindingType::CartesianProduct);
         assert_eq!(flagged, query.contains(CROSS_JOIN), "{query}");
+    }
+}
+
+#[test]
+fn cross_joins_with_schema_qualified_filters_are_reported() {
+    for (query, findings) in analyze(CROSS_JOINS, 2) {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.finding_type == FindingType::CartesianProduct),
+            "{query}"
+        );
     }
 }
 

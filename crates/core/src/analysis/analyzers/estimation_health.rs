@@ -177,16 +177,27 @@ impl EstimationVisitor {
     }
 }
 
-/// True for a `Limit` that returned all the rows it was planned to return, so
-/// it stopped its input early. A `Limit` that returned fewer rows ran out of
-/// input, and then the input was read to the end.
+/// True for a `Limit` that stopped its input early.
+///
+/// The row estimate of a `Limit` is the limit only when its input is estimated
+/// to be larger. Otherwise the limit is not known, and only a `Limit` that
+/// returned more rows than estimated counts. A `Limit` that returned fewer rows
+/// than estimated ran out of input, so the input was read to the end.
 fn limit_was_reached(node: &PlanNode) -> bool {
+    // InitPlans come before the input.
+    let estimate_is_limit = node
+        .children
+        .last()
+        .is_some_and(|input| input.cost.estimated_rows > node.cost.estimated_rows);
     matches!(node.node_type, NodeType::Utility(UtilityType::Limit { .. }))
         && node
             .actuals
             .as_ref()
             .and_then(|a| a.actual_rows)
-            .is_some_and(|rows| rows >= node.cost.estimated_rows)
+            .is_some_and(|rows| {
+                rows > node.cost.estimated_rows
+                    || (estimate_is_limit && rows == node.cost.estimated_rows)
+            })
 }
 
 impl NodeVisitor for EstimationVisitor {
@@ -381,6 +392,15 @@ mod tests {
         // LIMIT 100 got 3 rows, so the input really has only 3 rows.
         let report = analyze(ParsedPlan::new(limit(100, 3, stopped_early())));
         assert_eq!(report.metrics.get("nodes_overestimated"), Some(&3.0));
+    }
+
+    #[test]
+    fn test_limit_above_a_small_estimate_keeps_overestimates() {
+        // LIMIT 100 above an input of one row: the limit was not reached.
+        let mut filter = node(1, Some(1));
+        filter.add_child(node(10_000, Some(3)));
+        let report = analyze(ParsedPlan::new(limit(1, 1, filter)));
+        assert_eq!(report.metrics.get("nodes_overestimated"), Some(&1.0));
     }
 
     #[test]

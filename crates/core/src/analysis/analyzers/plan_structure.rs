@@ -7,10 +7,26 @@ use std::sync::LazyLock;
 /// A string literal, which may contain text that looks like a column.
 static STRING_LITERAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"'(?:[^']|'')*'").unwrap());
 
-/// The qualifier of a qualified column: `u` in `u.id`, `Users` in `"Users".id`.
-static QUALIFIER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:"((?:[^"]|"")+)"|\b([A-Za-z_][\w$]*))\.["A-Za-z_]"#).unwrap()
+/// A qualified name: `u.id`, `"Users"."Id"`. Schemas qualify types, functions
+/// and collations in the same way, so the pattern also captures what tells them
+/// apart: the `::` or `COLLATE` before the name, or the `(` after it.
+static QUALIFIED_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?P<before>::|\bCOLLATE )?(?:"(?P<quoted>(?:[^"]|"")+)"|\b(?P<plain>[A-Za-z_][\w$]*))\.(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)(?P<call>\()?"#,
+    )
+    .unwrap()
 });
+
+/// The relation names that qualify the columns in a condition.
+fn column_qualifiers(condition: &str) -> Vec<String> {
+    let condition = STRING_LITERAL.replace_all(condition, "''");
+    QUALIFIED_NAME
+        .captures_iter(&condition)
+        .filter(|name| name.name("before").is_none() && name.name("call").is_none())
+        .filter_map(|name| name.name("quoted").or(name.name("plain")))
+        .map(|qualifier| qualifier.as_str().to_string())
+        .collect()
+}
 
 /// Properties that can hold a reference to another relation.
 const CONDITION_PROPERTIES: [&str; 9] = [
@@ -81,14 +97,11 @@ pub(super) fn refers_to_outer_relation(inner: &PlanNode) -> bool {
         CONDITION_PROPERTIES
             .iter()
             .filter_map(|key| node.get_property(key))
-            .any(|condition| {
-                let condition = STRING_LITERAL.replace_all(&condition, "''");
-                QUALIFIER.captures_iter(&condition).any(|captures| {
-                    let qualifier = captures.get(1).or(captures.get(2)).unwrap().as_str();
-                    !own_names
-                        .iter()
-                        .any(|name| name.trim_matches('"') == qualifier)
-                })
+            .flat_map(|condition| column_qualifiers(&condition))
+            .any(|qualifier| {
+                !own_names
+                    .iter()
+                    .any(|name| name.trim_matches('"') == qualifier)
             })
     })
 }
@@ -147,6 +160,8 @@ mod tests {
             "(user_id = u.id)",
             "(o.user_id = u.id)",
             r#"(o.user_id = "Users"."Id")"#,
+            "(app.g(u.id) = user_id)",
+            "((u.mood)::app.mood = m)",
         ] {
             let node = scan(Some("o"), &[("Index Cond", condition)]);
             assert!(refers_to_outer_relation(&node), "{condition}");
@@ -160,6 +175,12 @@ mod tests {
             "(o.total > 1.5)",
             "(orders.total > '0'::numeric)",
             "(note = 'see u.id, it''s there'::text)",
+            "(m <> 'b'::app.mood)",
+            "(m = ANY ('{a,b}'::app.mood[]))",
+            r#"(m <> 'b'::"App"."Mood")"#,
+            "(app.g(v) >= 0)",
+            r#"("App"."G"(v) >= 0)"#,
+            "(name > 'x'::text COLLATE app.german)",
         ] {
             let node = scan(Some("o"), &[("Filter", condition)]);
             assert!(!refers_to_outer_relation(&node), "{condition}");
