@@ -53,7 +53,7 @@ comparison link at the bottom of this file when you promote a section.
 - `CREATE EXTENSION` and `ALTER EXTENSION UPDATE` report configuration errors as `WARNING`
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
-- Groups with fewer than about 8 executions no longer report a regression. (#90)
+- Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
@@ -69,21 +69,21 @@ comparison link at the bottom of this file when you promote a section.
 - When the extension's capture ring is full, queries skip the plan capture and its cost. The
   worker empties the ring earlier, and does not capture its own statements. (#98)
 - Regression detection no longer reports regressions in stable latencies. It needs a
-  statistically significant slowdown. (#90)
+  statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
   startup costs on healthy plans. The severity of inefficient filters is correct inside loops
-  and parallel workers, which can add findings. (#96)
+  and parallel workers, which can add findings. (#96, #100)
 - Error messages of the CLI include the cause. (#87)
 - **One query group per statement on PostgreSQL 16 and later.** The parser added
   the `Query Parameters:` line to the query text, so each set of parameter values
   became its own group. The new group has a different fingerprint, so it does not
-  continue the history of the old ones. (#95)
+  continue the history of the old ones. (#95, #99)
 - **Multi-line queries in text logs keep their exact text.** The parser kept the
   tab that PostgreSQL adds to each log line. The fingerprint changes for a query in
-  which a dollar-quoted string, a `U&'...'` string or a quoted identifier spans lines, and for a
-  multi-line query that does not parse. (#95)
+  which a dollar-quoted string, a `U&'...'` string or a quoted identifier spans
+  lines, and for a multi-line query that does not parse. (#95, #99)
 - **Entries no longer disappear** when a line of a multi-line query opens a `[` or
-  `{` without closing it. The parser now logs a warning when it drops an entry. (#95)
+  `{` without closing it. The parser now logs a warning when it drops entries. (#95, #99)
 - **Text and JSON plans give the same node types and findings.** Outer, semi and
   anti joins, `HashAggregate`, `GroupAggregate` and `Gather` were not recognised in
   text plans, and JSON plans had no buffer, WAL or sort findings. Hash aggregates
