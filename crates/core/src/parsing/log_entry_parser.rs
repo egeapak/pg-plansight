@@ -8,6 +8,7 @@ use crate::parsing::errors::{ParseError, ParseResult};
 use crate::parsing::format_detection::looks_like_json_start;
 use crate::parsing::plan_builders::{JsonLineOutcome, JsonPlanBuilder, QueryPlanBuilder};
 use regex::Regex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// State machine for parsing log entries
 #[derive(Debug, PartialEq)]
@@ -57,7 +58,17 @@ impl LogParsingState {
         // The query text stays out of the message: it can hold user data.
         result
             .inspect_err(|e| {
-                tracing::warn!(entry = %timestamp, error = %e, "Dropping auto_explain entry");
+                // A damaged log can hold many such entries, so warn at 1, 2, 4, 8, ...
+                static DROPPED: AtomicU64 = AtomicU64::new(0);
+                let dropped = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped.is_power_of_two() {
+                    tracing::warn!(
+                        entry = %timestamp,
+                        error = %e,
+                        dropped_since_start = dropped,
+                        "Dropping auto_explain entry"
+                    );
+                }
             })
             .ok()
     }
@@ -117,9 +128,13 @@ impl LogParsingState {
                     // closed JSON turns out not to be a plan document.
                     Self::start_json(builder.convert_to_json(), content)
                 } else if plan_regex.is_match(trimmed) {
+                    if let QueryPlanBuilder::Untyped(builder) = &mut builder {
+                        cut_trailing_parameters(&mut builder.query_text);
+                    }
                     Self::advance_text(builder.convert_to_text(), line_trimmed)
-                } else if is_parameters_line(content) && !builder.query_is_open() {
-                    let open = ends_inside_value(content, false);
+                } else if let Some(open) =
+                    parameters_line(content).filter(|_| !builder.query_is_open())
+                {
                     ContinuationOutcome::to(LogParsingState::SkippingParameters(builder, open))
                 } else {
                     // Continue accumulating query text.
@@ -147,7 +162,7 @@ impl LogParsingState {
                     // appears only after a quote.
                     if !json_builder.query_text.is_empty()
                         && !trimmed.starts_with('"')
-                        && (plan_regex.is_match(trimmed) || is_parameters_line(content))
+                        && (plan_regex.is_match(trimmed) || parameters_line(content).is_some())
                     {
                         return LogParsingState::ParsingQuery(QueryPlanBuilder::Untyped(
                             json_builder.into_query_builder(),
@@ -227,10 +242,89 @@ impl LogParsingState {
     }
 }
 
+const PARAMETERS_PREFIX: &str = "Query Parameters: ";
+
 /// Whether this line starts the parameter list that PostgreSQL 16 and later
 /// print between the query and the plan: `Query Parameters: $1 = '42', $2 = NULL`.
-fn is_parameters_line(content: &str) -> bool {
-    content.starts_with("Query Parameters: $")
+/// The value tells whether the line ends inside a quoted value.
+fn parameters_line(content: &str) -> Option<bool> {
+    match read_parameter_list(content.strip_prefix(PARAMETERS_PREFIX)?) {
+        ListEnd::Complete => Some(false),
+        ListEnd::InsideValue => Some(true),
+        ListEnd::Invalid => None,
+    }
+}
+
+#[derive(PartialEq)]
+enum ListEnd {
+    /// The text is exactly one parameter list.
+    Complete,
+    /// The text ends inside a quoted value.
+    InsideValue,
+    /// The text is something else.
+    Invalid,
+}
+
+/// Read `$1 = '42', $2 = NULL`. PostgreSQL writes every list in this form.
+fn read_parameter_list(mut text: &str) -> ListEnd {
+    loop {
+        let Some(rest) = text.strip_prefix('$') else {
+            return ListEnd::Invalid;
+        };
+        let Some(rest) = rest
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .strip_prefix(" = ")
+        else {
+            return ListEnd::Invalid;
+        };
+        let after_value = if let Some(mut value) = rest.strip_prefix('\'') {
+            loop {
+                let Some(quote) = value.find('\'') else {
+                    return ListEnd::InsideValue;
+                };
+                value = &value[quote + 1..];
+                match value.strip_prefix('\'') {
+                    Some(rest) => value = rest, // A doubled quote
+                    None => break value,
+                }
+            }
+        } else if let Some(rest) = rest.strip_prefix("NULL") {
+            rest
+        } else {
+            return ListEnd::Invalid;
+        };
+        if after_value.is_empty() {
+            return ListEnd::Complete;
+        }
+        let Some(next) = after_value.strip_prefix(", ") else {
+            return ListEnd::Invalid;
+        };
+        text = next;
+    }
+}
+
+/// Remove a parameter list from the end of the query text.
+///
+/// The scanner that looks for open literals does not know every string form,
+/// for example the ones of `standard_conforming_strings = off`. It can take the
+/// real parameter line for a part of the query. A complete statement never ends
+/// with a parameter list, because an enclosing literal or comment must close
+/// after it. So a list at the end is always the section and not the query.
+fn cut_trailing_parameters(query_text: &mut String) {
+    // The limit keeps the work linear for hostile input.
+    const MAX_CANDIDATES: usize = 64;
+
+    let start = query_text
+        .match_indices(PARAMETERS_PREFIX)
+        .filter(|(at, _)| query_text[..*at].ends_with('\n'))
+        .take(MAX_CANDIDATES)
+        .find(|(at, prefix)| {
+            read_parameter_list(&query_text[at + prefix.len()..]) == ListEnd::Complete
+        })
+        .map(|(at, _)| at);
+    if let Some(at) = start {
+        query_text.truncate(at - 1); // The line break before the list goes too.
+    }
 }
 
 /// Whether a parameter line ends inside a quoted value. PostgreSQL doubles the

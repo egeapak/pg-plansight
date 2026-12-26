@@ -104,6 +104,38 @@ fn parameter_line_inside_a_literal_or_comment_is_query_text() {
     }
 }
 
+/// These string forms are valid in PostgreSQL, but the scanner misreads them.
+/// The parameter values must stay out of the query text, and no entry may be
+/// lost.
+#[test]
+fn unusual_string_forms_neither_leak_values_nor_lose_the_entry() {
+    let sql = [
+        // The second line continues the E string and inherits its escapes.
+        "SELECT a, E'a'\n'b\\'c' FROM t WHERE a = $1 AND b <> $2",
+        // standard_conforming_strings = off
+        "SELECT 'x\\'y' FROM t WHERE a = $1 AND b <> $2",
+        "SELECT 'x\\'y\nQuery Parameters: $1 = z' FROM t WHERE a = $1 AND b <> $2",
+    ];
+    for params in [
+        "\tQuery Parameters: $1 = '17', $2 = 'secret17'\n",
+        "\tQuery Parameters: $1 = NULL, $2 = 'it''s\n\tQuery Parameters: $1 = ''fake'''\n",
+        // Comment and quote characters in a value do not matter.
+        "\tQuery Parameters: $1 = '-- /* $$', $2 = '\n\t[1'\n",
+    ] {
+        let bodies: Vec<String> = sql
+            .iter()
+            .map(|sql| {
+                format!(
+                    "\tQuery Text: {}\n{params}{PLAN}",
+                    sql.replace('\n', "\n\t")
+                )
+            })
+            .collect();
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        assert_eq!(queries(&bodies), sql, "{params}");
+    }
+}
+
 #[test]
 fn plan_line_inside_a_parameter_value_is_not_the_plan() {
     let log = format!(
