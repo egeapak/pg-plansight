@@ -13,6 +13,7 @@ use std::{io, path::PathBuf};
 use tokio::time::Duration;
 
 use super::state::log_parsing_state::LogParsingState;
+use crate::log_inputs::LogInputs;
 
 pub enum StateChange {
     Keep,
@@ -199,12 +200,23 @@ impl App {
         paths: Vec<PathBuf>,
         date_filter: DateFilter,
         log_line_prefix: LogLinePrefix,
+        warnings: Vec<String>,
     ) -> io::Result<()> {
-        let state = LogParsingState::new_with_llm_config(
-            paths,
+        let inputs = LogInputs::expand(&paths);
+        if inputs.files.is_empty() {
+            // Report this in the shell instead of opening an empty screen.
+            let mut message = "no log files to parse".to_string();
+            for error in &inputs.errors {
+                message.push_str(&format!("\n  {error}"));
+            }
+            return Err(io::Error::new(io::ErrorKind::NotFound, message));
+        }
+        let state = LogParsingState::from_inputs(
+            inputs,
             date_filter,
             log_line_prefix,
             self.llm_config.clone(),
+            warnings,
         );
 
         self.run(Box::new(state)).await
@@ -215,14 +227,29 @@ impl App {
         use pg_plansight_core::AnalysisExport;
         use pg_plansight_storage::{IndexedParquetStore, is_bundle_dir};
 
+        let not_an_export = "--import needs a .plansight bundle or a JSON file from --export; \
+                             to analyze a log file, pass its path without --import";
+
         let state = if is_bundle_dir(&import_path) {
             let store = IndexedParquetStore::open(&import_path)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             ResultsState::from_store_with_llm_config(Box::new(store), self.llm_config.clone())
         } else {
             // Load legacy JSON v1-v3 export file
-            let export = AnalysisExport::from_file(&import_path)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if import_path.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is a directory. {not_an_export}", import_path.display()),
+                ));
+            }
+            let export = AnalysisExport::from_file(&import_path).map_err(|e| {
+                let e = if e.is::<serde_json::Error>() {
+                    e.context(not_an_export)
+                } else {
+                    e
+                };
+                io::Error::new(io::ErrorKind::InvalidData, e)
+            })?;
 
             let processed_queries = export.to_processed_queries();
             let processed_queries: hashbrown::HashMap<_, _> =
