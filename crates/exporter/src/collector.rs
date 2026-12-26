@@ -1,6 +1,6 @@
 use crate::config::Config;
-use crate::metrics::MetricsBackend;
-use crate::state::{DriftModelEntry, FileState, QueryKey, StateManager};
+use crate::metrics::{DriftMetrics, MetricsBackend, QueryLabels, QueryMetrics};
+use crate::state::{DriftModelEntry, FileState, QueryKey, SeenTimestamps, StateManager};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use pg_plansight_core::{
@@ -158,6 +158,49 @@ async fn is_compressed_file(path: &Path) -> bool {
     match file.read_exact(&mut magic).await {
         Ok(_) => magic[..2] == [0x1f, 0x8b] || magic == *b"BZh",
         Err(_) => false,
+    }
+}
+
+/// Add `executions` to the scan or join type of `node` and of every node below it.
+fn count_nodes(
+    node: &pg_plansight_core::PlanNode,
+    executions: u64,
+    scans: &mut Vec<(&'static str, u64)>,
+    joins: &mut Vec<(&'static str, u64)>,
+) {
+    use pg_plansight_core::{JoinType, NodeType, ScanType};
+
+    fn add(counts: &mut Vec<(&'static str, u64)>, label: &'static str, n: u64) {
+        match counts.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, count)) => *count += n,
+            None => counts.push((label, n)),
+        }
+    }
+
+    match &node.node_type {
+        NodeType::Scan(scan_type) => {
+            let label = match scan_type {
+                ScanType::SeqScan { .. } => "seq_scan",
+                ScanType::IndexScan { .. } => "index_scan",
+                ScanType::BitmapHeapScan { .. } => "bitmap_heap_scan",
+                ScanType::BitmapIndexScan { .. } => "bitmap_index_scan",
+                ScanType::ParallelBitmapHeapScan { .. } => "parallel_bitmap_heap_scan",
+            };
+            add(scans, label, executions);
+        }
+        NodeType::Join(join_type) => {
+            let label = match join_type {
+                JoinType::NestedLoop { .. } | JoinType::NestedLoopLeftJoin { .. } => "nested_loop",
+                JoinType::HashJoin { .. } => "hash_join",
+                JoinType::MergeJoin { .. } => "merge_join",
+            };
+            add(joins, label, executions);
+        }
+        _ => {}
+    }
+
+    for child in &node.children {
+        count_nodes(child, executions, scans, joins);
     }
 }
 
@@ -323,20 +366,13 @@ impl LogCollector {
                 Ok(processed) => {
                     total_processed += processed;
                     if processed > 0 {
-                        let mut labels_map = std::collections::HashMap::new();
-                        labels_map.insert("log_path_pattern", pattern.to_string());
-                        labels_map.insert("status", "success".to_string());
-                        self.metrics
-                            .increment_logs_parsed_by(&labels_map, processed as u64);
+                        self.metrics.add_logs_parsed(&pattern, processed as u64);
                     }
                 }
                 Err(e) => {
                     total_errors += 1;
                     error!("Failed to process log file {}: {}", log_path.display(), e);
-                    let mut labels_map = std::collections::HashMap::new();
-                    labels_map.insert("log_path_pattern", pattern.to_string());
-                    labels_map.insert("error_type", "file_error".to_string());
-                    self.metrics.increment_parse_errors(&labels_map);
+                    self.metrics.increment_parse_errors(&pattern, "file_error");
                 }
             }
         }
@@ -365,9 +401,7 @@ impl LogCollector {
         crate::metrics::update_memory_usage(self.metrics.as_ref());
 
         let duration = start.elapsed().as_secs_f64();
-        let mut labels_map = std::collections::HashMap::new();
-        labels_map.insert("operation", "collect".to_string());
-        self.metrics.record_export_duration(&labels_map, duration);
+        self.metrics.record_export_duration("collect", duration);
 
         Ok(())
     }
@@ -391,11 +425,7 @@ impl LogCollector {
                     if processed > 0 {
                         files_with_remaining += 1;
                         total_processed += processed;
-                        let mut labels_map = std::collections::HashMap::new();
-                        labels_map.insert("log_path_pattern", pattern.to_string());
-                        labels_map.insert("status", "success".to_string());
-                        self.metrics
-                            .increment_logs_parsed_by(&labels_map, processed as u64);
+                        self.metrics.add_logs_parsed(&pattern, processed as u64);
                         info!(
                             "Processed {} remaining entries from {}",
                             processed,
@@ -412,10 +442,7 @@ impl LogCollector {
                         log_path.display(),
                         e
                     );
-                    let mut labels_map = std::collections::HashMap::new();
-                    labels_map.insert("log_path_pattern", pattern.to_string());
-                    labels_map.insert("error_type", "file_error".to_string());
-                    self.metrics.increment_parse_errors(&labels_map);
+                    self.metrics.increment_parse_errors(&pattern, "file_error");
                 }
             }
         }
@@ -444,9 +471,8 @@ impl LogCollector {
         crate::metrics::update_memory_usage(self.metrics.as_ref());
 
         let duration = start.elapsed().as_secs_f64();
-        let mut labels_map = std::collections::HashMap::new();
-        labels_map.insert("operation", "collect_remaining".to_string());
-        self.metrics.record_export_duration(&labels_map, duration);
+        self.metrics
+            .record_export_duration("collect_remaining", duration);
 
         Ok(())
     }
@@ -617,10 +643,7 @@ impl LogCollector {
                     runtime.parse_failures = runtime.parse_failures.saturating_add(1);
                     runtime.parse_failures
                 };
-                let mut labels_map = std::collections::HashMap::new();
-                labels_map.insert("log_path_pattern", pattern.to_string());
-                labels_map.insert("error_type", "parse_error".to_string());
-                self.metrics.increment_parse_errors(&labels_map);
+                self.metrics.increment_parse_errors(pattern, "parse_error");
 
                 if failures >= MAX_PARSE_FAILURES {
                     error!(
@@ -747,10 +770,7 @@ impl LogCollector {
                     log_path.display(),
                     e
                 );
-                let mut labels_map = std::collections::HashMap::new();
-                labels_map.insert("log_path_pattern", pattern.to_string());
-                labels_map.insert("error_type", "parse_error".to_string());
-                self.metrics.increment_parse_errors(&labels_map);
+                self.metrics.increment_parse_errors(pattern, "parse_error");
                 return Ok(0);
             }
         };
@@ -955,7 +975,7 @@ impl LogCollector {
         // `self.drift_models` after SQLite persistence succeeds. This avoids
         // both mid-batch cache eviction resetting active batch models and
         // double-stepping in-memory models when `upsert_drift_models` fails.
-        let drift_outputs: Option<Vec<(f64, f64)>> = if self.config.drift.enabled {
+        let drift_outputs: Option<Vec<DriftMetrics>> = if self.config.drift.enabled {
             let mut batch_models: std::collections::HashMap<QueryKey, DriftModel> =
                 std::collections::HashMap::with_capacity(keys.len());
             let mut missing_seen = std::collections::HashSet::new();
@@ -1016,7 +1036,10 @@ impl LogCollector {
                 let mut blob = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
                 model.encode(&mut blob);
                 to_upsert.push((key.0.clone(), key.1.clone(), blob));
-                outputs.push((f64::from(out.score), f64::from(out.top_feature as u8)));
+                outputs.push(DriftMetrics {
+                    score: f64::from(out.score),
+                    feature_id: f64::from(out.top_feature as u8),
+                });
             }
 
             if let Some(deferred) = &mut self.deferred {
@@ -1052,13 +1075,11 @@ impl LogCollector {
             let drift = drift_outputs.as_ref().map(|v| v[idx]);
 
             let (hash, database) = key;
-            self.update_query_metrics(
-                hash,
-                database,
+            self.record_query(
+                QueryLabels { hash, database },
                 query,
                 grand_total_ms,
-                first_seen,
-                last_seen,
+                (first_seen, last_seen),
                 drift,
             );
         }
@@ -1069,157 +1090,61 @@ impl LogCollector {
     /// Record one query's series. Infallible and synchronous by design: it
     /// only touches in-memory counters, and the emit pass must not be able to
     /// fail partway through (see `emit_query_metrics`).
-    #[allow(clippy::too_many_arguments)]
-    fn update_query_metrics(
+    fn record_query(
         &self,
-        query_hash: &str,
-        database: &str,
+        labels: QueryLabels<'_>,
         query: &ProcessedQuery,
         grand_total_ms: f64,
-        first_seen: DateTime<Utc>,
-        last_seen: DateTime<Utc>,
-        drift: Option<(f64, f64)>,
+        (first_seen, last_seen): SeenTimestamps,
+        drift: Option<DriftMetrics>,
     ) {
-        // First/last seen gauges (F9), keyed by {hash, database}.
-        {
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("normalized_query_hash", query_hash.to_string());
-            labels_map.insert("database", database.to_string());
-            self.metrics
-                .set_query_first_seen_seconds(&labels_map, first_seen.timestamp() as f64);
-            self.metrics
-                .set_query_last_seen_seconds(&labels_map, last_seen.timestamp() as f64);
-            if let Some((score, feature_id)) = drift {
-                self.metrics.set_query_drift_score(&labels_map, score);
-                self.metrics
-                    .set_query_drift_feature_id(&labels_map, feature_id);
-            }
-        }
+        use crate::metrics::derived::{coefficient_of_variation, time_share_pct};
 
-        // Query performance metrics. Build the label maps once; the loop only
-        // records values.
-        {
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("normalized_query_hash", query_hash.to_string());
-            labels_map.insert("database", database.to_string());
-            let mut exec_labels = labels_map.clone();
-            exec_labels.insert("status", "success".to_string());
-            for execution in &query.statistics.executions {
-                let duration_secs = execution.duration_ms / 1000.0;
-                self.metrics
-                    .record_query_duration(&labels_map, duration_secs);
-                self.metrics.increment_query_executions(&exec_labels);
-            }
-        }
+        let stats = &query.statistics;
+        let durations_secs: Vec<f64> = stats
+            .executions
+            .iter()
+            .map(|e| e.duration_ms / 1000.0)
+            .collect();
+        let slow: Vec<(&str, u64)> = self
+            .slow_thresholds
+            .iter()
+            .map(|(label, threshold_ms)| {
+                let count = stats
+                    .executions
+                    .iter()
+                    .filter(|e| e.duration_ms >= *threshold_ms)
+                    .count();
+                (label.as_str(), count as u64)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect();
 
-        // Slow query tracking
-        for (threshold_str, threshold_ms) in &self.slow_thresholds {
-            let threshold_ms = *threshold_ms;
-            let slow_count = query
-                .statistics
-                .executions
-                .iter()
-                .filter(|e| e.duration_ms >= threshold_ms)
-                .count();
+        // Plan metrics are weighted by the executions they stand for. Recording
+        // them once per group made the values depend on how many cycles the
+        // same executions were spread over. The grouper keeps one plan per
+        // group (the slowest), so it represents every execution.
+        let root = &query.parsed_plan().root;
+        let mut scans = Vec::new();
+        let mut joins = Vec::new();
+        count_nodes(root, durations_secs.len() as u64, &mut scans, &mut joins);
 
-            if slow_count > 0 {
-                let mut labels_map = std::collections::HashMap::new();
-                labels_map.insert("database", database.to_string());
-                labels_map.insert("threshold", threshold_str.to_string());
-                self.metrics
-                    .increment_slow_queries_by(&labels_map, slow_count as u64);
-            }
-        }
-
-        // Plan analysis metrics, weighted by the executions they stand for.
-        // Recording them once per group made the values depend on how many
-        // cycles the same executions were spread over. The grouper keeps one
-        // plan per group (the slowest), so it represents every execution.
-        {
-            let executions = query.statistics.executions.len() as u64;
-            let parsed_plan = query.parsed_plan();
-
-            // Extract plan cost from parsed plan
-            let cost = parsed_plan.root.cost.max_total_cost;
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("normalized_query_hash", query_hash.to_string());
-            labels_map.insert("database", database.to_string());
-            for _ in 0..executions {
-                self.metrics.record_query_plan_cost(&labels_map, cost);
-            }
-
-            self.count_node_metrics(&parsed_plan.root, database, executions);
-        }
-
-        // Derived per-query metrics (F7). share-of-total is scoped to the
-        // current emit_query_metrics batch (the "exported set" boundary).
-        {
-            let stats = &query.statistics;
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("normalized_query_hash", query_hash.to_string());
-            labels_map.insert("database", database.to_string());
-
-            let cv = crate::metrics::derived::coefficient_of_variation(
-                stats.mean_duration_ms,
-                stats.std_dev_ms,
-            );
-            let share =
-                crate::metrics::derived::time_share_pct(stats.total_duration_ms, grand_total_ms);
-            self.metrics.set_query_latency_cv(&labels_map, cv);
-            self.metrics
-                .set_query_total_time_share_pct(&labels_map, share);
-            self.metrics
-                .set_query_latency_p95_ms(&labels_map, stats.percentiles.p95);
-            self.metrics
-                .set_query_latency_p99_ms(&labels_map, stats.percentiles.p99);
-            // rows_per_call: deferred — no aggregate rows source available.
-        }
-    }
-
-    /// Count the scan and join nodes under `node`, once per execution.
-    /// Infallible and synchronous, as above.
-    fn count_node_metrics(
-        &self,
-        node: &pg_plansight_core::PlanNode,
-        database: &str,
-        executions: u64,
-    ) {
-        use pg_plansight_core::{JoinType, NodeType, ScanType};
-
-        // Count scan types
-        if let NodeType::Scan(scan_type) = &node.node_type {
-            let scan_label = match scan_type {
-                ScanType::SeqScan { .. } => "seq_scan",
-                ScanType::IndexScan { .. } => "index_scan",
-                ScanType::BitmapHeapScan { .. } => "bitmap_heap_scan",
-                ScanType::BitmapIndexScan { .. } => "bitmap_index_scan",
-                ScanType::ParallelBitmapHeapScan { .. } => "parallel_bitmap_heap_scan",
-            };
-
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("scan_type", scan_label.to_string());
-            labels_map.insert("database", database.to_string());
-            self.metrics.increment_scan_type_by(&labels_map, executions);
-        }
-
-        // Count join types
-        if let NodeType::Join(join_type) = &node.node_type {
-            let join_label = match join_type {
-                JoinType::NestedLoop { .. } | JoinType::NestedLoopLeftJoin { .. } => "nested_loop",
-                JoinType::HashJoin { .. } => "hash_join",
-                JoinType::MergeJoin { .. } => "merge_join",
-            };
-
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("join_type", join_label.to_string());
-            labels_map.insert("database", database.to_string());
-            self.metrics.increment_join_type_by(&labels_map, executions);
-        }
-
-        // Recursively process children
-        for child in &node.children {
-            self.count_node_metrics(child, database, executions);
-        }
+        self.metrics.record_query(&QueryMetrics {
+            labels,
+            durations_secs: &durations_secs,
+            plan_cost: root.cost.max_total_cost,
+            slow: &slow,
+            scans: &scans,
+            joins: &joins,
+            latency_cv: coefficient_of_variation(stats.mean_duration_ms, stats.std_dev_ms),
+            // Scoped to the current `emit_query_metrics` batch.
+            total_time_share_pct: time_share_pct(stats.total_duration_ms, grand_total_ms),
+            latency_p95_ms: stats.percentiles.p95,
+            latency_p99_ms: stats.percentiles.p99,
+            first_seen_secs: first_seen.timestamp() as f64,
+            last_seen_secs: last_seen.timestamp() as f64,
+            drift,
+        });
     }
 
     /// Infallible: called during the pre-emit filter pass, which must not be
@@ -1469,41 +1394,12 @@ mod tests {
         Config, FiltersConfig, LogParsingConfig, MetricsConfig, ServerConfig, StateConfig,
     };
     use crate::metrics::MetricsBackend;
-    use std::collections::HashMap;
     use tempfile::tempdir;
 
     /// A no-op metrics backend for testing that doesn't require Prometheus.
     struct NoopMetrics;
 
     impl MetricsBackend for NoopMetrics {
-        fn record_query_duration(&self, _labels: &HashMap<&str, String>, _duration_secs: f64) {}
-        fn increment_query_executions(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_slow_queries(&self, _labels: &HashMap<&str, String>) {}
-        fn record_query_plan_cost(&self, _labels: &HashMap<&str, String>, _cost: f64) {}
-        fn record_query_rows_examined(&self, _labels: &HashMap<&str, String>, _rows: f64) {}
-        fn record_database_avg_duration(&self, _labels: &HashMap<&str, String>, _duration: f64) {}
-        fn record_database_qps(&self, _labels: &HashMap<&str, String>, _qps: f64) {}
-        fn increment_database_unique_queries(&self, _labels: &HashMap<&str, String>, _count: u64) {}
-        fn increment_plan_node_type(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_scan_type(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_join_type(&self, _labels: &HashMap<&str, String>) {}
-        fn set_exporter_up(&self, _value: i64) {}
-        fn set_memory_usage(&self, _bytes: i64) {}
-        fn set_last_successful_parse(&self, _timestamp: i64) {}
-        fn increment_logs_parsed(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_parse_errors(&self, _labels: &HashMap<&str, String>) {}
-        fn record_export_duration(&self, _labels: &HashMap<&str, String>, _duration_secs: f64) {}
-        fn set_query_latency_cv(&self, _labels: &HashMap<&str, String>, _cv: f64) {}
-        fn set_query_total_time_share_pct(&self, _labels: &HashMap<&str, String>, _pct: f64) {}
-        fn set_query_latency_p95_ms(&self, _labels: &HashMap<&str, String>, _p95_ms: f64) {}
-        fn set_query_latency_p99_ms(&self, _labels: &HashMap<&str, String>, _p99_ms: f64) {}
-        fn set_query_first_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
-        fn set_query_last_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
-        fn set_query_drift_score(&self, _labels: &HashMap<&str, String>, _score: f64) {}
-        fn set_query_drift_feature_id(&self, _labels: &HashMap<&str, String>, _feature_id: f64) {}
-        fn shutdown(&self) -> anyhow::Result<()> {
-            Ok(())
-        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -1552,24 +1448,17 @@ mod tests {
         /// unbounded Prometheus label values if they carry a filename.
         log_labels: std::sync::Mutex<std::collections::HashSet<String>>,
         /// `(normalized_query_hash, database)` of every emitted execution.
-        execution_series: std::sync::Mutex<Vec<(String, String)>>,
-        /// `(normalized_query_hash, database, score)` of every emitted drift score.
-        drift_scores: std::sync::Mutex<Vec<(String, String, f64)>>,
-        /// `(normalized_query_hash, database, feature_id)` of every emitted drift feature id.
-        drift_feature_ids: std::sync::Mutex<Vec<(String, String, f64)>>,
+        execution_series: std::sync::Mutex<Vec<QueryKey>>,
+        /// Every emitted pair of drift gauges.
+        drift: std::sync::Mutex<Vec<(QueryKey, DriftMetrics)>>,
     }
 
     impl CountingMetrics {
-        fn note_log_labels(&self, labels: &HashMap<&str, String>) {
-            if let Some(value) = labels
-                .get("log_path_pattern")
-                .or_else(|| labels.get("file_path"))
-            {
-                self.log_labels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(value.clone());
-            }
+        fn note_log_label(&self, pattern: &str) {
+            self.log_labels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pattern.to_string());
         }
 
         fn distinct_log_labels(&self) -> usize {
@@ -1581,69 +1470,27 @@ mod tests {
     }
 
     impl MetricsBackend for CountingMetrics {
-        fn increment_query_executions(&self, labels: &HashMap<&str, String>) {
-            self.executions
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.execution_series
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    labels["normalized_query_hash"].clone(),
-                    labels["database"].clone(),
-                ));
-        }
-        fn increment_logs_parsed(&self, labels: &HashMap<&str, String>) {
-            self.note_log_labels(labels);
-        }
-        fn increment_parse_errors(&self, labels: &HashMap<&str, String>) {
-            self.note_log_labels(labels);
-        }
-        fn record_query_duration(&self, _labels: &HashMap<&str, String>, _duration_secs: f64) {}
-        fn increment_slow_queries(&self, _labels: &HashMap<&str, String>) {}
-        fn record_query_plan_cost(&self, _labels: &HashMap<&str, String>, _cost: f64) {}
-        fn record_query_rows_examined(&self, _labels: &HashMap<&str, String>, _rows: f64) {}
-        fn record_database_avg_duration(&self, _labels: &HashMap<&str, String>, _duration: f64) {}
-        fn record_database_qps(&self, _labels: &HashMap<&str, String>, _qps: f64) {}
-        fn increment_database_unique_queries(&self, _labels: &HashMap<&str, String>, _count: u64) {}
-        fn increment_plan_node_type(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_scan_type(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_join_type(&self, _labels: &HashMap<&str, String>) {}
-        fn set_exporter_up(&self, _value: i64) {}
-
-        fn set_memory_usage(&self, _bytes: i64) {}
-        fn set_last_successful_parse(&self, _timestamp: i64) {}
-        fn record_export_duration(&self, _labels: &HashMap<&str, String>, _duration_secs: f64) {}
-        fn set_query_latency_cv(&self, _labels: &HashMap<&str, String>, _cv: f64) {}
-        fn set_query_total_time_share_pct(&self, _labels: &HashMap<&str, String>, _pct: f64) {}
-        fn set_query_latency_p95_ms(&self, _labels: &HashMap<&str, String>, _p95_ms: f64) {}
-        fn set_query_latency_p99_ms(&self, _labels: &HashMap<&str, String>, _p99_ms: f64) {}
-        fn set_query_first_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
-        fn set_query_last_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
-        fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
-            self.drift_scores
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    labels["normalized_query_hash"].clone(),
-                    labels["database"].clone(),
-                    score,
-                ));
-        }
-        fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
-            self.drift_feature_ids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    labels["normalized_query_hash"].clone(),
-                    labels["database"].clone(),
-                    feature_id,
-                ));
-        }
-        fn shutdown(&self) -> anyhow::Result<()> {
-            Ok(())
-        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+        fn record_query(&self, query: &QueryMetrics<'_>) {
+            let key = || (query.labels.hash.into(), query.labels.database.into());
+            let executions = query.durations_secs.len();
+            self.executions
+                .fetch_add(executions as u64, std::sync::atomic::Ordering::Relaxed);
+            self.execution_series
+                .lock()
+                .unwrap()
+                .extend(std::iter::repeat_with(key).take(executions));
+            if let Some(drift) = query.drift {
+                self.drift.lock().unwrap().push((key(), drift));
+            }
+        }
+        fn add_logs_parsed(&self, log_path_pattern: &str, _count: u64) {
+            self.note_log_label(log_path_pattern);
+        }
+        fn increment_parse_errors(&self, log_path_pattern: &str, _error_type: &str) {
+            self.note_log_label(log_path_pattern);
         }
     }
 
@@ -2472,18 +2319,12 @@ mod tests {
         let (mut collector, metrics) = make_counting_collector(cfg.clone(), &db_path);
         collector.collect_metrics().await.unwrap();
 
-        let scores = metrics.drift_scores.lock().unwrap().clone();
-        let feature_ids = metrics.drift_feature_ids.lock().unwrap().clone();
-        assert_eq!(scores.len(), 1, "drift score should be emitted once");
-        assert_eq!(
-            feature_ids.len(),
-            1,
-            "drift feature id should be emitted once"
-        );
+        let emitted = metrics.drift.lock().unwrap().clone();
+        assert_eq!(emitted.len(), 1, "drift gauges should be emitted once");
+        let (key, drift) = emitted[0].clone();
         // During warmup (default 32), score is 0.0.
-        assert_eq!(scores[0].2, 0.0);
+        assert_eq!(drift.score, 0.0);
 
-        let key = (scores[0].0.clone(), scores[0].1.clone());
         let persisted = collector
             .state_manager
             .load_drift_models(std::slice::from_ref(&key))
@@ -2517,7 +2358,7 @@ mod tests {
 
         let (mut collector2, metrics2) = make_counting_collector(cfg, &db_path);
         collector2.collect_metrics().await.unwrap();
-        assert_eq!(metrics2.drift_scores.lock().unwrap().len(), 1);
+        assert_eq!(metrics2.drift.lock().unwrap().len(), 1);
 
         let repaired = collector2
             .state_manager
@@ -2545,8 +2386,7 @@ mod tests {
         let (mut collector, metrics) = make_counting_collector(cfg, &db_path);
         collector.collect_metrics().await.unwrap();
 
-        assert!(metrics.drift_scores.lock().unwrap().is_empty());
-        assert!(metrics.drift_feature_ids.lock().unwrap().is_empty());
+        assert!(metrics.drift.lock().unwrap().is_empty());
         assert!(collector.drift_models.is_empty());
     }
 
@@ -2586,11 +2426,11 @@ mod tests {
         collector.collect_metrics().await.unwrap();
 
         let keys: Vec<QueryKey> = metrics
-            .drift_scores
+            .drift
             .lock()
             .unwrap()
             .iter()
-            .map(|(h, db, _)| (h.clone(), db.clone()))
+            .map(|(key, _)| key.clone())
             .collect();
         assert_eq!(
             keys.len(),
@@ -2658,9 +2498,9 @@ mod tests {
             .unwrap();
 
         let key = {
-            let scores = metrics.drift_scores.lock().unwrap();
-            assert_eq!(scores.len(), 1);
-            (scores[0].0.clone(), scores[0].1.clone())
+            let emitted = metrics.drift.lock().unwrap();
+            assert_eq!(emitted.len(), 1);
+            emitted[0].0.clone()
         };
         assert_eq!(collector.drift_models[&key].n_updates, 1);
 
@@ -2697,7 +2537,7 @@ mod tests {
             );
         }
         assert_eq!(
-            metrics.drift_scores.lock().unwrap().len(),
+            metrics.drift.lock().unwrap().len(),
             1,
             "failed upserts must not emit drift gauges"
         );
