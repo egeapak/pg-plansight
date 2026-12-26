@@ -37,7 +37,7 @@ comparison link at the bottom of this file when you promote a section.
 - `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
 - `--log-timezone CST=+08:00` in the CLI, and `log_parsing.log_timezone` in the exporter, set
   the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
-  Time and `IST` always India, so times from other zones were wrong by hours. (#PRNUM)
+  Time and `IST` always India, so times from other zones were wrong by hours. (#107)
 
 ### Changed
 
@@ -64,7 +64,7 @@ comparison link at the bottom of this file when you promote a section.
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
 - Library: `parse_multiple_files_with_prefix_async` is now
-  `parse_multiple_files_with_format_async` and takes a `LogFormat`. (#PRNUM)
+  `parse_multiple_files_with_format_async` and takes a `LogFormat`. (#107)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
   corrected setup steps for the extension. (#85)
 
