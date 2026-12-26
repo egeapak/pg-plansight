@@ -44,6 +44,50 @@ use crate::parser_utils::{
 use crate::plan_parser::PlanParser;
 
 #[cfg(feature = "file-io")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    None,
+    Gzip,
+    Bzip2,
+}
+
+/// Read the compression from the first bytes, and leave `file` at its start.
+#[cfg(feature = "file-io")]
+fn detect_compression(file: &mut File) -> std::io::Result<Compression> {
+    let mut magic_bytes = [0u8; 3];
+    file.seek(SeekFrom::Start(0))?;
+    let compression = match file.read_exact(&mut magic_bytes) {
+        Ok(()) if magic_bytes[..2] == magic_number::GZIP => Compression::Gzip,
+        Ok(()) if magic_bytes == magic_number::BZIP2 => Compression::Bzip2,
+        _ => Compression::None,
+    };
+    file.seek(SeekFrom::Start(0))?;
+    Ok(compression)
+}
+
+/// Read a whole file from its start, decompressed.
+#[cfg(feature = "file-io")]
+fn decompressing_reader(file: File, compression: Compression) -> Box<dyn BufRead> {
+    // Multi* decoders handle concatenated members (cat a.gz b.gz, pigz,
+    // bgzip); the single-member decoders silently stop at the first
+    // member boundary. Cap decompressed output to defend against
+    // decompression bombs: a tiny compressed file can otherwise expand
+    // without bound.
+    const BUFFER: usize = 64 * 1024;
+    match compression {
+        Compression::None => Box::new(BufReader::with_capacity(BUFFER, file)),
+        Compression::Gzip => Box::new(BufReader::with_capacity(
+            BUFFER,
+            MultiGzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES),
+        )),
+        Compression::Bzip2 => Box::new(BufReader::with_capacity(
+            BUFFER,
+            MultiBzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES),
+        )),
+    }
+}
+
+#[cfg(feature = "file-io")]
 mod magic_number {
     pub const GZIP: [u8; 2] = [0x1f, 0x8b];
     pub const BZIP2: [u8; 3] = [0x42, 0x5a, 0x68]; // "BZh"
@@ -64,6 +108,10 @@ const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 
 /// Upper bound on one accumulated log entry (query text + plan lines).
 const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+
+/// Smallest part of a file that is worth its own parser.
+#[cfg(all(feature = "parallel", feature = "file-io"))]
+const MIN_RANGE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
 /// How much of a file [`probe_log_file`] reads before it gives up.
 #[cfg(feature = "file-io")]
@@ -168,6 +216,72 @@ impl PlanSink for QueryGrouper {
     }
 }
 
+/// What the read loop saw, apart from the plans.
+#[derive(Debug, Default, Clone, Copy)]
+struct LineCounts {
+    lines: u64,
+    /// Lines that start with a timestamp.
+    log_lines: u64,
+}
+
+impl LineCounts {
+    fn warn_if_not_a_log(self) {
+        if self.lines > 0 && self.log_lines == 0 {
+            warn!(
+                lines = self.lines,
+                "No line matched the expected PostgreSQL log format; check that \
+                 log_line_prefix starts with %m or %t (e.g. '%m [%p] ')"
+            );
+        }
+    }
+}
+
+/// Split `file` into at most `parts` byte ranges that each start at a log entry.
+///
+/// Every line that starts with a timestamp ends the entry before it, so parsing
+/// the ranges one by one gives the same plans as parsing the whole file.
+#[cfg(all(feature = "parallel", feature = "file-io"))]
+fn split_at_entries(file: &mut File, file_size: u64, parts: u64) -> std::io::Result<Vec<u64>> {
+    let mut starts = vec![0];
+    for part in 1..parts {
+        let from = file_size / parts * part;
+        // The search stops where the next one starts, so the file is read at
+        // most once, even if it holds no log line at all.
+        let until = file_size / parts * (part + 1);
+        if let Some(start) = next_entry_start(file, from, until)? {
+            starts.push(start);
+        }
+    }
+    Ok(starts)
+}
+
+/// The offset of the first line after `from` that starts with a timestamp.
+#[cfg(all(feature = "parallel", feature = "file-io"))]
+fn next_entry_start(file: &mut File, from: u64, until: u64) -> std::io::Result<Option<u64>> {
+    const TIMESTAMP_BYTES: u64 = "2025-01-01 00:00:00".len() as u64;
+    file.seek(SeekFrom::Start(from))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut position = from + reader.skip_until(b'\n')? as u64;
+    let mut head = Vec::new();
+    while position < until {
+        head.clear();
+        (&mut reader)
+            .take(TIMESTAMP_BYTES)
+            .read_until(b'\n', &mut head)?;
+        if head.is_empty() {
+            break;
+        }
+        if crate::parser_utils::is_log_line_start(&head) {
+            return Ok(Some(position));
+        }
+        position += head.len() as u64;
+        if head.last() != Some(&b'\n') {
+            position += reader.skip_until(b'\n')? as u64;
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug)]
 pub struct PostgreSQLLogParser {
     pub regex_patterns: RegexPatterns,
@@ -234,36 +348,8 @@ impl PostgreSQLLogParser {
         let mut file = File::open(&file_path)?;
         let file_size = file.metadata()?.len();
 
-        // Check magic bytes directly from the opened file
-        let mut magic_bytes = [0u8; 3];
-        let (is_gzip, is_bzip2) = match file.read_exact(&mut magic_bytes) {
-            Ok(_) => {
-                let is_gzip = magic_bytes[0..2] == magic_number::GZIP;
-                let is_bzip2 = magic_bytes == magic_number::BZIP2;
-                (is_gzip, is_bzip2)
-            }
-            Err(_) => (false, false),
-        };
-        // Reset file position to beginning
-        file.seek(SeekFrom::Start(0))?;
-
-        if is_gzip {
-            // Multi* decoders handle concatenated members (cat a.gz b.gz, pigz,
-            // bgzip); the single-member decoders silently stop at the first
-            // member boundary. Cap decompressed output to defend against
-            // decompression bombs: a tiny compressed file can otherwise expand
-            // without bound.
-            let decoder = MultiGzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES);
-            let reader = BufReader::with_capacity(64 * 1024, decoder);
-            Ok((Box::new(reader), file_size))
-        } else if is_bzip2 {
-            let decoder = MultiBzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES);
-            let reader = BufReader::with_capacity(64 * 1024, decoder);
-            Ok((Box::new(reader), file_size))
-        } else {
-            let reader = BufReader::with_capacity(64 * 1024, file);
-            Ok((Box::new(reader), file_size))
-        }
+        let compression = detect_compression(&mut file)?;
+        Ok((decompressing_reader(file, compression), file_size))
     }
 
     #[cfg(feature = "file-io")]
@@ -296,47 +382,19 @@ impl PostgreSQLLogParser {
             );
         }
 
-        // Check if file is compressed (only check if starting from beginning)
-        let (is_gzip, is_bzip2) = if start_offset == 0 {
-            let mut magic_bytes = [0u8; 3];
-            let (is_gzip, is_bzip2) = match file.read_exact(&mut magic_bytes) {
-                Ok(_) => {
-                    let is_gzip = magic_bytes[0..2] == magic_number::GZIP;
-                    let is_bzip2 = magic_bytes == magic_number::BZIP2;
-                    (is_gzip, is_bzip2)
-                }
-                Err(_) => (false, false),
-            };
-            file.seek(SeekFrom::Start(0))?;
-            (is_gzip, is_bzip2)
-        } else {
-            (false, false) // Can't seek into compressed files
-        };
-
         let effective_size = end_pos - start_offset;
 
-        if is_gzip || is_bzip2 {
-            // For compressed files, we can't seek to arbitrary positions
-            if start_offset > 0 {
-                anyhow::bail!("Cannot seek to offset {} in compressed file", start_offset);
+        // A compressed file can only be read from its start.
+        if start_offset == 0 {
+            let compression = detect_compression(&mut file)?;
+            if compression != Compression::None {
+                return Ok((decompressing_reader(file, compression), effective_size));
             }
-
-            if is_gzip {
-                let decoder = MultiGzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES);
-                let reader = BufReader::with_capacity(64 * 1024, decoder);
-                Ok((Box::new(reader), effective_size))
-            } else {
-                let decoder = MultiBzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES);
-                let reader = BufReader::with_capacity(64 * 1024, decoder);
-                Ok((Box::new(reader), effective_size))
-            }
-        } else {
-            // For uncompressed files, seek to start position and create limited reader
-            file.seek(SeekFrom::Start(start_offset))?;
-            let limited_reader = file.take(effective_size);
-            let reader = BufReader::with_capacity(64 * 1024, limited_reader);
-            Ok((Box::new(reader), effective_size))
         }
+
+        file.seek(SeekFrom::Start(start_offset))?;
+        let reader = BufReader::with_capacity(64 * 1024, file.take(effective_size));
+        Ok((Box::new(reader), effective_size))
     }
 
     /// Parse `reader`, delivering each completed plan to `sink`.
@@ -350,11 +408,26 @@ impl PostgreSQLLogParser {
     /// timestamps — cannot diverge between them.
     pub fn parse_into_sink<R: BufRead, F, S: PlanSink>(
         &mut self,
+        reader: R,
+        total_size: u64,
+        progress_callback: F,
+        sink: &mut S,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(f64, usize),
+    {
+        self.read_entries(reader, total_size, progress_callback, sink)?
+            .warn_if_not_a_log();
+        Ok(())
+    }
+
+    fn read_entries<R: BufRead, F, S: PlanSink>(
+        &mut self,
         mut reader: R,
         total_size: u64,
         mut progress_callback: F,
         sink: &mut S,
-    ) -> anyhow::Result<()>
+    ) -> anyhow::Result<LineCounts>
     where
         F: FnMut(f64, usize),
     {
@@ -543,19 +616,14 @@ impl PostgreSQLLogParser {
             sink.accept(plan.with_database(current_database.clone()));
         }
 
-        if line_count > 0 && matched_log_lines == 0 {
-            warn!(
-                lines = line_count,
-                "No line matched the expected PostgreSQL log format; check that \
-                 log_line_prefix starts with %m or %t (e.g. '%m [%p] ')"
-            );
-        }
-
         // Final progress update. It carries the plans accepted since the last
         // periodic update, so the deltas add up to the number of plans.
         progress_callback(1.0, sink.accepted().saturating_sub(plans_processed));
 
-        Ok(())
+        Ok(LineCounts {
+            lines: line_count,
+            log_lines: matched_log_lines,
+        })
     }
 
     /// Parse `reader` and return every plan.
@@ -713,8 +781,77 @@ impl PostgreSQLLogParser {
         self.parse_into_grouper(reader, content_size, progress_callback, grouper)
     }
 
-    /// Parse every file in parallel, folding results into per-file groupers and
-    /// merging them in file order.
+    /// Parse one file, splitting it into ranges that are parsed in parallel if it
+    /// is large and not compressed. The result is the same as for one pass.
+    #[cfg(all(feature = "parallel", feature = "file-io"))]
+    fn parse_file_in_ranges(
+        file_path: &Path,
+        date_filter: &DateFilter,
+        log_line_prefix: &LogLinePrefix,
+        min_range_bytes: u64,
+        progress_callback: impl Fn(f64, usize) + Sync,
+    ) -> anyhow::Result<QueryGrouper> {
+        let mut file = File::open(file_path)?;
+        let file_size = file.metadata()?.len();
+        let parts = (file_size / min_range_bytes).min(4 * rayon::current_num_threads() as u64);
+        let mut starts = vec![0];
+        if parts > 1
+            && rayon::current_num_threads() > 1
+            && detect_compression(&mut file)? == Compression::None
+        {
+            starts = split_at_entries(&mut file, file_size, parts)?;
+        }
+
+        let new_parser = || Self::new().with_log_line_prefix(log_line_prefix.clone());
+        let new_grouper = || QueryGrouper::new().with_filter(date_filter.clone());
+        if starts.len() == 1 {
+            let mut grouper = new_grouper();
+            new_parser().parse_file_into_grouper(file_path, progress_callback, &mut grouper)?;
+            return Ok(grouper);
+        }
+
+        // Bytes parsed in all ranges. The lock covers the callback too, so that
+        // the reported progress never goes back.
+        let parsed_bytes = std::sync::Mutex::new(0u64);
+        let (grouper, counts) = starts
+            .par_iter()
+            .enumerate()
+            .map(|(index, &start)| {
+                // The last range has no end, so it includes lines that the
+                // server adds in the meantime.
+                let end = starts.get(index + 1).copied();
+                let (reader, range_size) = Self::create_reader_with_range(file_path, start, end)?;
+                let mut grouper = new_grouper();
+                let mut reported = 0;
+                let counts = new_parser().read_entries(
+                    reader,
+                    range_size,
+                    |progress, plans| {
+                        let done = (range_size as f64 * progress) as u64;
+                        let mut total = parsed_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                        *total += done - reported;
+                        reported = done;
+                        progress_callback((*total as f64 / file_size as f64).min(1.0), plans);
+                    },
+                    &mut grouper,
+                )?;
+                Ok((grouper, counts))
+            })
+            .try_reduce_with(|(mut left, a), (right, b)| {
+                left.merge(right);
+                let counts = LineCounts {
+                    lines: a.lines + b.lines,
+                    log_lines: a.log_lines + b.log_lines,
+                };
+                Ok::<_, anyhow::Error>((left, counts))
+            })
+            .context("The file has no ranges")??;
+        counts.warn_if_not_a_log();
+        Ok(grouper)
+    }
+
+    /// Parse every file in parallel, folding results into groupers and merging
+    /// them in file order. A large file is itself split into ranges.
     ///
     /// `date_filter` is applied *during* the fold, so a plan outside the window
     /// is never retained. Previously each file was materialized in full and
@@ -762,13 +899,11 @@ impl PostgreSQLLogParser {
                 .map(|(file_index, file_path)| {
                     let tx = tx.clone();
 
-                    // Create a new parser instance for each thread
-                    let mut thread_parser =
-                        PostgreSQLLogParser::new().with_log_line_prefix(log_line_prefix.clone());
-                    let mut grouper = QueryGrouper::new().with_filter(date_filter.clone());
-
-                    match thread_parser.parse_file_into_grouper(
+                    let result = Self::parse_file_in_ranges(
                         file_path,
+                        &date_filter,
+                        &log_line_prefix,
+                        MIN_RANGE_BYTES,
                         |progress, queries_parsed| {
                             let _ = tx.send(ParseProgress::Progress {
                                 file_index,
@@ -777,9 +912,9 @@ impl PostgreSQLLogParser {
                                 queries_parsed,
                             });
                         },
-                        &mut grouper,
-                    ) {
-                        Ok(()) => grouper,
+                    );
+                    match result {
+                        Ok(grouper) => grouper,
                         Err(e) => {
                             let _ = tx.send(ParseProgress::Error {
                                 file_index,
@@ -1283,6 +1418,79 @@ mod tests {
             2,
             "both gzip members must be decoded (single-member decoder stops at the first)"
         );
+    }
+
+    #[cfg(all(feature = "parallel", feature = "file-io"))]
+    #[test]
+    fn ranges_of_one_file_give_the_same_groups_as_one_pass() {
+        use std::io::Write as _;
+
+        let mut log = b"no timestamp on the first line\n".to_vec();
+        for i in 0..400 {
+            let (minute, second) = (i / 60, i % 60);
+            write!(
+                log,
+                "2025-06-15 10:{minute:02}:{second:02}.000 UTC [1] u@db{} LOG:  duration: {}.5 ms  plan:\n\
+                 \tQuery Text: SELECT * FROM t{} WHERE a = {i} AND b = '\n\t2025-06-15 10:00:00 in a literal'\n\
+                 \tSeq Scan on t  (cost=0.00..1.00 rows=1 width=4)\n",
+                i % 2,
+                i % 7,
+                i % 5,
+            )
+            .unwrap();
+            match i % 4 {
+                0 => log.extend(b"\t  Filter: (note = '\xff\xfe')\n"),
+                1 => log.extend(b"2025-06-15 10:00:00 UTC [2] LOG:  checkpoint\r\n"),
+                // Not a date, but it still ends the entry before it.
+                2 => log.extend(b"2025-13-01 10:00:00 UTC [2] LOG:  duration: 1.0 ms  plan:\n"),
+                _ => {}
+            }
+        }
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&log).unwrap();
+
+        let prefix = LogLinePrefix::parse("%m [%p] %q%u@%d ").unwrap();
+        let parse = |min_range_bytes: u64| {
+            let reports = std::sync::Mutex::new(Vec::new());
+            let grouper = PostgreSQLLogParser::parse_file_in_ranges(
+                file.path(),
+                &DateFilter::new(None, None),
+                &prefix,
+                min_range_bytes,
+                |progress, plans| reports.lock().unwrap().push((progress, plans)),
+            )
+            .unwrap();
+            let reports = reports.into_inner().unwrap();
+            assert!(reports.is_sorted_by(|a, b| a.0 <= b.0));
+            assert_eq!(reports.last().unwrap().0, 1.0);
+            let reported: usize = reports.iter().map(|(_, plans)| plans).sum();
+            assert_eq!(reported, grouper.accepted());
+            let mut groups: Vec<String> = grouper
+                .finish()
+                .into_iter()
+                .map(|(key, q)| {
+                    let stats = &q.statistics;
+                    format!("{key} {:?} {:?}", q.representative_plan, stats.executions)
+                })
+                .collect();
+            groups.sort();
+            (reports.len(), groups)
+        };
+
+        // Several threads, whatever the machine has.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (reports, one_pass) = parse(u64::MAX);
+            assert_eq!((reports, one_pass.len()), (1, 10));
+            for min_range_bytes in [1, 100, 5_000, 20_000, log.len() as u64 / 2] {
+                let (reports, ranges) = parse(min_range_bytes);
+                assert!(reports > 1, "the file must be split");
+                assert_eq!(ranges, one_pass, "ranges of {min_range_bytes} bytes");
+            }
+        });
     }
 
     #[test]

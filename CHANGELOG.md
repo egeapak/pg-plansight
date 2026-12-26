@@ -61,6 +61,8 @@ comparison link at the bottom of this file when you promote a section.
 - **Log parsing is about 3 to 4 times faster.** Each query text is parsed once and not three
   times, and a plan tree is built only for the execution that represents its group. The
   results are the same.
+- **Large uncompressed log files are read on all CPU cores.** Before, one file used one
+  core.
 - Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
   `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
   `FingerprintCache`, `PlanSource::Text::plan_lines`, `QueryPlan::plan_text`, `plan_lines` and
