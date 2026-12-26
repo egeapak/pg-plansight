@@ -9,10 +9,11 @@ static STRING_LITERAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"'(?:[^']|
 
 /// A qualified name: `u.id`, `"Users"."Id"`. Schemas qualify types, functions
 /// and collations in the same way, so the pattern also captures what tells them
-/// apart: the `::` or `COLLATE` before the name, or the `(` after it.
+/// apart: the `::` or `COLLATE` before the name, or the `(` after it. The last
+/// alternative skips a quoted column without a qualifier, such as `"my.col"`.
 static QUALIFIED_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?P<before>::|\bCOLLATE )?(?:"(?P<quoted>(?:[^"]|"")+)"|\b(?P<plain>[A-Za-z_][\w$]*))\.(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)(?P<call>\()?"#,
+        r#"(?P<before>::|\bCOLLATE )?(?:"(?P<quoted>(?:[^"]|"")+)"|\b(?P<plain>[A-Za-z_][\w$]*))\.(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)(?P<call>\()?|"(?:[^"]|"")+""#,
     )
     .unwrap()
 });
@@ -161,6 +162,7 @@ mod tests {
             "(o.user_id = u.id)",
             r#"(o.user_id = "Users"."Id")"#,
             "(app.g(u.id) = user_id)",
+            r#"("my.col" = u."my.col")"#,
             "((u.mood)::app.mood = m)",
         ] {
             let node = scan(Some("o"), &[("Index Cond", condition)]);
@@ -180,6 +182,7 @@ mod tests {
             r#"(m <> 'b'::"App"."Mood")"#,
             "(app.g(v) >= 0)",
             r#"("App"."G"(v) >= 0)"#,
+            r#"("my.col" > 0)"#,
             "(name > 'x'::text COLLATE app.german)",
         ] {
             let node = scan(Some("o"), &[("Filter", condition)]);
