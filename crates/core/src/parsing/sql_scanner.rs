@@ -11,7 +11,7 @@ use std::ops::Range;
 enum Context {
     #[default]
     Code,
-    /// `'…'`, where a backslash escapes only in the `E'…'` form.
+    /// `'…'`, and whether a backslash escapes the next character.
     String { backslash: bool },
     /// `"…"`
     Identifier,
@@ -23,17 +23,61 @@ enum Context {
 
 /// A scanner over text that only grows. It continues where it stopped, so that
 /// repeated questions about a long query stay linear in total.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// The log does not tell whether the server ran the query with
+/// `standard_conforming_strings` on or off, and the two settings read `'\'` in
+/// different ways. So the scanner reads the text both ways.
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct SqlScanner {
-    position: usize,
-    context: Context,
+    standard: Reading,
+    legacy: Reading,
+}
+
+impl Default for SqlScanner {
+    fn default() -> Self {
+        Self {
+            standard: Reading::default(),
+            legacy: Reading {
+                backslash_in_plain_strings: true,
+                ..Reading::default()
+            },
+        }
+    }
 }
 
 impl SqlScanner {
     /// Whether `sql` ends inside a literal, a quoted identifier or a block
-    /// comment. `sql` must start with the text of the previous call, and each
-    /// call must end at a line end, so that no token is split.
+    /// comment, whatever the value of `standard_conforming_strings` is. A
+    /// complete statement is never open.
+    ///
+    /// `sql` must start with the text of the previous call, and each call must
+    /// end at a line end, so that no token is split.
     pub(super) fn is_open(&mut self, sql: &str) -> bool {
+        self.standard.is_open(sql) && self.legacy.is_open(sql)
+    }
+}
+
+/// A closed string, which a further `'…'` part can continue. PostgreSQL allows
+/// this when only whitespace and line comments with at least one line break are
+/// between the parts.
+#[derive(Debug, Clone, PartialEq)]
+struct ClosedString {
+    backslash: bool,
+    line_break: bool,
+}
+
+/// The scanner state for one value of `standard_conforming_strings`.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Reading {
+    position: usize,
+    context: Context,
+    closed_string: Option<ClosedString>,
+    /// `standard_conforming_strings = off`
+    backslash_in_plain_strings: bool,
+}
+
+impl Reading {
+    fn is_open(&mut self, sql: &str) -> bool {
         let bytes = sql.as_bytes();
         let mut at = self.position.min(bytes.len());
         while at < bytes.len() {
@@ -46,18 +90,31 @@ impl SqlScanner {
     /// Consume one token at `at` and return the position after it.
     fn step(&mut self, bytes: &[u8], at: usize) -> usize {
         let rest = &bytes[at..];
+        let closed_string = self.closed_string.take();
         match &mut self.context {
             Context::Code => match rest[0] {
+                b if b.is_ascii_whitespace() => {
+                    self.closed_string = closed_string.map(|string| ClosedString {
+                        line_break: string.line_break || matches!(b, b'\n' | b'\r'),
+                        ..string
+                    });
+                }
                 b'\'' => {
+                    let continued = closed_string.filter(|string| string.line_break);
                     let is_escape_prefix = at > 0
                         && matches!(bytes[at - 1], b'e' | b'E')
                         && !is_word_end(bytes, at - 1);
                     self.context = Context::String {
-                        backslash: is_escape_prefix,
+                        // A continued string keeps the type of its first part.
+                        backslash: continued.map_or(
+                            is_escape_prefix || self.backslash_in_plain_strings,
+                            |string| string.backslash,
+                        ),
                     };
                 }
                 b'"' => self.context = Context::Identifier,
                 b'-' if rest.starts_with(b"--") => {
+                    self.closed_string = closed_string;
                     return rest
                         .iter()
                         .position(|&b| b == b'\n')
@@ -78,7 +135,13 @@ impl SqlScanner {
             Context::String { backslash } => match rest[0] {
                 b'\\' if *backslash => return at + 2,
                 b'\'' if rest.starts_with(b"''") => return at + 2,
-                b'\'' => self.context = Context::Code,
+                b'\'' => {
+                    self.closed_string = Some(ClosedString {
+                        backslash: *backslash,
+                        line_break: false,
+                    });
+                    self.context = Context::Code;
+                }
                 _ => {}
             },
             // A doubled quote closes and reopens the identifier.
@@ -142,6 +205,17 @@ mod tests {
             ("SELECT 'it''s", true),
             ("SELECT 'it''s'", false),
             (r"SELECT 'a\'", false),
+            // Closed when standard_conforming_strings is off.
+            (r"SELECT 'a\'b'", false),
+            (r"SELECT 'a\\'", false),
+            (r"SELECT 'a\\b", true),
+            // A continued string keeps the escapes of its first part.
+            ("SELECT E'a'\n'b\\'", true),
+            ("SELECT E'a'\n'b\\'c'", false),
+            ("SELECT E'a' -- it's\n  -- x\n\t'b\\'c'", false),
+            ("SELECT E'a'\n'b'\n'c\\'", true),
+            ("SELECT E'a'\n, 'b\\'", false),
+            ("SELECT E'a' /* x\n */ 'b\\'", false),
             (r"SELECT E'a\'", true),
             (r"SELECT E'a\' ''b'", false),
             ("SELECT DATE'2024-01-01'", false),
