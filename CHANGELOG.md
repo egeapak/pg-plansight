@@ -43,12 +43,18 @@ comparison link at the bottom of this file when you promote a section.
 ### Changed
 
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
-  - `DATE '...'`, `TIMESTAMP '...'`, dollar-quoted, bit, hex, national and Unicode
-    strings are now replaced, so one statement no longer makes one group per value.
+  - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
+    `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
+    They now share a group with the `'...'::type` form.
+  - Dollar-quoted, bit, hex, national and Unicode strings are replaced, so one
+    statement no longer makes one group per value.
   - Column numbers in `ORDER BY`, `GROUP BY` and `DISTINCT ON` are kept, so
-    `ORDER BY 1` and `ORDER BY 2` are two groups.
+    `ORDER BY 1` and `ORDER BY 2` are two groups. The other placeholders of such a
+    statement get new numbers: `GROUP BY 1 LIMIT 5` ends in `LIMIT $1`, not `$2`.
   - New placeholders start after the highest `$n` of the statement.
-  - `-5` is one literal, so `x > -5` and `x > 5` are one group.
+  - A signed number is one literal everywhere, so `x > -5` and `x > 5` are one
+    group. This includes `LIMIT -1`, `arr[-1]`, `SET x = -1` and `(-5)::int`.
+  - The body of `CREATE FUNCTION` is kept, also when it is in single quotes.
 
   Only statements with one of these forms get a new fingerprint. For them, the
   extension tables and the exporter start a new row or series next to the old one,
@@ -56,6 +62,7 @@ comparison link at the bottom of this file when you promote a section.
   data is not converted.
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each.
+  `LiteralInfo.position` is the number of the placeholder, not the count of literals.
 
 ## [0.3.0] - 2026-12-20
 

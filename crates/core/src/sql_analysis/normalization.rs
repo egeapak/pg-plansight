@@ -8,9 +8,9 @@ use crate::analysis::consolidated_config::NormalizationConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
-    CastKind, DataType, Distinct, Expr, GroupByExpr, Ident, InTarget, OrderBy, OrderByKind, Select,
-    Statement, TypedString, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
-    visit_expressions_mut,
+    CastKind, CreateFunctionBody, DataType, Distinct, Expr, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, Ident, InTarget, OrderBy, OrderByKind, Select, Statement,
+    TypedString, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use xxhash_rust::xxh3::xxh3_64;
@@ -191,6 +191,10 @@ impl QueryNormalizer {
             } = expr
                 && list.len() > 1
                 && list.iter().all(|item| self.is_literal(item))
+                // `(DATE '...', TIMESTAMP '...')` has no single type to keep.
+                && list
+                    .iter()
+                    .all(|item| literal_type_name(item) == literal_type_name(&list[0]))
                 // One parameter stands for the whole list, whatever its length.
                 && let Some(placeholder) = self.replace_literal(&list[0], "in_list")
             {
@@ -295,6 +299,14 @@ impl QueryNormalizer {
     }
 }
 
+/// The type of a typed literal such as `DATE '2024-01-01'`.
+fn literal_type_name(expr: &Expr) -> Option<&DataType> {
+    match expr {
+        Expr::TypedString(typed) => Some(&typed.data_type),
+        _ => None,
+    }
+}
+
 /// Rewrites a statement so that the literal replacement treats equal shapes
 /// equally, and finds the highest placeholder that is already in use.
 #[derive(Default)]
@@ -303,23 +315,71 @@ struct Prepare {
 }
 
 impl Prepare {
+    /// Protect a literal from the replacement: it becomes a name, which the
+    /// replacement does not touch and which prints the same.
+    fn keep(expr: &mut Expr) {
+        if let Expr::Value(value) = expr {
+            *expr = Expr::Identifier(Ident::with_span(value.span, value.value.to_string()));
+        }
+    }
+
     /// `ORDER BY 2` names an output column. It is part of the query shape, not a
-    /// value, so it is turned into a name, which the replacement does not touch
-    /// and which prints the same.
+    /// value. PostgreSQL ignores parentheses here: `ORDER BY (2)` is the same.
     fn keep_ordinal(expr: &mut Expr) {
-        if let Expr::Value(ValueWithSpan {
-            value: Value::Number(number, _),
-            span,
-        }) = expr
-            && number.bytes().all(|b| b.is_ascii_digit())
-        {
-            *expr = Expr::Identifier(Ident::with_span(*span, number.clone()));
+        match expr {
+            Expr::Value(ValueWithSpan {
+                value: Value::Number(number, _),
+                ..
+            }) if number.bytes().all(|b| b.is_ascii_digit()) => Self::keep(expr),
+            Expr::Nested(inner) => Self::keep_ordinal(inner),
+            _ => {}
+        }
+    }
+
+    /// Like [`Self::keep_ordinal`], for the forms that only `GROUP BY` has.
+    fn keep_group_ordinals(expr: &mut Expr) {
+        match expr {
+            Expr::GroupingSets(sets) | Expr::Cube(sets) | Expr::Rollup(sets) => {
+                sets.iter_mut()
+                    .flatten()
+                    .for_each(Self::keep_group_ordinals);
+            }
+            Expr::Tuple(items) => items.iter_mut().for_each(Self::keep_group_ordinals),
+            // sqlparser reads a `ROLLUP` inside `GROUPING SETS` as a function call.
+            Expr::Function(function) => {
+                let name = function.name.to_string();
+                if let FunctionArguments::List(list) = &mut function.args
+                    && ["rollup", "cube"]
+                        .iter()
+                        .any(|n| name.eq_ignore_ascii_case(n))
+                {
+                    for arg in &mut list.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+                            Self::keep_group_ordinals(expr);
+                        }
+                    }
+                }
+            }
+            expr => Self::keep_ordinal(expr),
         }
     }
 }
 
 impl VisitorMut for Prepare {
     type Break = ();
+
+    /// The body of a function is code. Two functions with different bodies are
+    /// two statements, and `CREATE FUNCTION ... AS $1` does not parse.
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
+        if let Statement::CreateFunction(function) = statement
+            && let Some(CreateFunctionBody::AsBeforeOptions { body, link_symbol }) =
+                &mut function.function_body
+        {
+            Self::keep(body);
+            link_symbol.iter_mut().for_each(Self::keep);
+        }
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_order_by(&mut self, order_by: &mut OrderBy) -> ControlFlow<()> {
         if let OrderByKind::Expressions(items) = &mut order_by.kind {
@@ -332,14 +392,7 @@ impl VisitorMut for Prepare {
 
     fn pre_visit_group_by(&mut self, group_by: &mut GroupByExpr) -> ControlFlow<()> {
         if let GroupByExpr::Expressions(items, _) = group_by {
-            for item in items {
-                match item {
-                    Expr::GroupingSets(sets) | Expr::Cube(sets) | Expr::Rollup(sets) => {
-                        sets.iter_mut().flatten().for_each(Self::keep_ordinal);
-                    }
-                    item => Self::keep_ordinal(item),
-                }
-            }
+            items.iter_mut().for_each(Self::keep_group_ordinals);
         }
         ControlFlow::Continue(())
     }
@@ -362,7 +415,7 @@ impl VisitorMut for Prepare {
     }
 
     /// `-5` is one literal, as in PostgreSQL. Without this, `x > -5` and `x > 5`
-    /// are two shapes.
+    /// are two shapes. `- -5` is `5`; `--5` would print as a comment.
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         if let Expr::UnaryOp {
             op: UnaryOperator::Minus,
@@ -372,9 +425,12 @@ impl VisitorMut for Prepare {
                 value: Value::Number(number, long),
                 span,
             }) = operand.as_ref()
-            && !number.starts_with('-')
         {
-            *expr = Expr::Value(Value::Number(format!("-{number}"), *long).with_span(*span));
+            let negated = match number.strip_prefix('-') {
+                Some(positive) => positive.to_string(),
+                None => format!("-{number}"),
+            };
+            *expr = Expr::Value(Value::Number(negated, *long).with_span(*span));
         }
         ControlFlow::Continue(())
     }
@@ -484,6 +540,16 @@ mod tests {
             normalized("SELECT * FROM t WHERE d IN (DATE '2024-01-01', DATE '2024-01-02')"),
             normalized("SELECT * FROM t WHERE d IN (DATE '2024-01-01')"),
         );
+        for (typed, cast) in [
+            ("inet '10.0.0.1'", "'10.0.0.1'::inet"),
+            ("uuid 'a'", "'a'::uuid"),
+            ("json '{}'", "'{}'::json"),
+        ] {
+            assert_eq!(
+                normalized(&format!("SELECT {typed}")),
+                normalized(&format!("SELECT {cast}")),
+            );
+        }
     }
 
     #[test]
@@ -523,6 +589,40 @@ mod tests {
             normalized("SELECT * FROM t WHERE x > 5 AND y IN (1, 2, 3)"),
         );
         assert_eq!(normalized("SELECT a - 5, -a"), "SELECT a - $1, -a");
+        assert_eq!(normalized("SELECT - -5"), "SELECT $1");
+    }
+
+    #[test]
+    fn ordinals_in_parentheses_and_nested_sets_are_kept() {
+        for sql in [
+            "SELECT a, b FROM t ORDER BY (2)",
+            "SELECT a, b FROM t GROUP BY (1, 2)",
+            "SELECT a, b, c FROM t GROUP BY GROUPING SETS (ROLLUP (1, 2), (3))",
+        ] {
+            let text = normalized(sql);
+            assert!(!text.contains('$'), "{sql}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_function_body_is_kept() {
+        for body in ["$$ SELECT 1 $$", "'SELECT 1'", "$f$ SELECT 'it''s' $f$"] {
+            let sql = format!("CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS {body}");
+            let text = normalized(&sql);
+            assert!(text.contains(body), "{text}");
+            assert_eq!(normalized(&text), text);
+            // The text parses again, so redaction can remove the body.
+            let redacted = crate::sql_analysis::redact_sql(&text).expect("parses");
+            assert!(!redacted.contains("SELECT"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_different_types_is_not_collapsed() {
+        assert_eq!(
+            normalized("SELECT * FROM t WHERE d IN (DATE '2024-01-01', TIMESTAMP '2024-01-02')"),
+            "SELECT * FROM t WHERE d IN ($1::DATE, $2::TIMESTAMP)"
+        );
     }
 
     /// Exports, bundles and redaction parse the normalized text again.
