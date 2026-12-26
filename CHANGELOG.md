@@ -62,10 +62,10 @@ comparison link at the bottom of this file when you promote a section.
   Before, only the node types and the tree shape counted. Stored drift models keep their
   training after the upgrade and learn the usual plan again from the next execution. An
   older version cannot read a model that this version saved, and starts that model again.
-  A query that reads another partition on each run can report plan changes more often.
+  A query that reads another partition on each run can report plan changes more often. (#111)
 - `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
   in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. In
-  bundles, the plan hash of such plans changes once.
+  bundles, the plan hash of such plans changes once. (#111)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
