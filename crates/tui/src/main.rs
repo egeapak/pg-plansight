@@ -1,8 +1,10 @@
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::io::{self};
 
+use pg_plansight::dsn;
+use pg_plansight::log_inputs::{LogInputs, NoPlansReason};
 use pg_plansight::pg_bridge::{PullOptions, archive_history, pull_snapshot};
 use pg_plansight::train::{TrainArgs, run_train};
 use pg_plansight::ui::{App, LlmConfig};
@@ -62,7 +64,7 @@ impl CliSortColumn {
 }
 
 #[derive(Parser)]
-#[command(name = "pg_plansight")]
+#[command(name = "pg-plansight")]
 #[command(
     about = "A TUI and analytics CLI for PostgreSQL auto_explain logs and pg_plansight extension"
 )]
@@ -91,10 +93,15 @@ struct Cli {
 
     #[arg(
         long,
-        help = "Connect directly to a PostgreSQL database with pg_plansight installed and open the TUI",
+        value_name = "DSN",
+        num_args = 0..=1,
+        help = "Connect directly to a PostgreSQL database with pg_plansight installed and open the \
+                TUI. Without a value, the connection string comes from PG_PLANSIGHT_DSN. Put the \
+                password in PGPASSWORD or PG_PLANSIGHT_DSN: other local users can see command-line \
+                arguments.",
         conflicts_with_all = ["export", "log_files", "import"]
     )]
-    pg_dsn: Option<String>,
+    pg_dsn: Option<Option<String>>,
 
     #[arg(
         long,
@@ -182,34 +189,49 @@ enum Commands {
         /// Full-text search and/or inline filter tokens (e.g. 'orders db:shop p99>100')
         #[arg(short, long)]
         q: Option<String>,
-        #[arg(long)]
+        /// Only queries of this database. Repeat the option to match any of several names
+        #[arg(long, value_name = "NAME")]
         db: Vec<String>,
-        #[arg(long)]
+        /// Only queries that read or write this table (name without schema). Repeat the option to match any of several names
+        #[arg(long, value_name = "NAME")]
         table: Vec<String>,
-        #[arg(long)]
+        /// Only queries whose plan uses this index. Repeat the option to match any of several names
+        #[arg(long, value_name = "NAME")]
         index: Vec<String>,
-        #[arg(long)]
+        /// Only queries whose plan has this node type (e.g. "Seq Scan"). Repeat the option to match any of several names
+        #[arg(long, value_name = "TYPE")]
         node: Vec<String>,
-        #[arg(long)]
+        /// Only queries with a finding of this severity or higher: info, low, medium, high, critical
+        #[arg(long, value_name = "LEVEL")]
         severity: Option<String>,
-        #[arg(long)]
+        /// Only queries with a mean duration of at least this many milliseconds
+        #[arg(long, value_name = "MS")]
         min_mean: Option<f64>,
-        #[arg(long)]
+        /// Only queries with a p99 duration of at least this many milliseconds
+        #[arg(long, value_name = "MS")]
         min_p99: Option<f64>,
-        #[arg(long)]
+        /// Only queries with at least this many executions
+        #[arg(long, value_name = "COUNT")]
         min_calls: Option<u64>,
+        /// Only queries with executions slower than the bundle's latency objective (SLO)
         #[arg(long)]
         slo_only: bool,
+        /// Only executions from this time onwards (e.g., 2h, 3d, 2024-01-01T10:30:00)
         #[arg(long, value_parser = parse_date_arg)]
         since: Option<DateTime<Utc>>,
+        /// Only executions up to this time (e.g., 1h, 2024-01-01T15:00:00)
         #[arg(long, value_parser = parse_date_arg)]
         until: Option<DateTime<Utc>>,
+        /// Column to sort by, highest value first
         #[arg(long, value_enum, default_value_t = CliSortColumn::Mean)]
         sort: CliSortColumn,
+        /// Sort by lowest value first
         #[arg(long)]
         asc: bool,
+        /// Maximum number of queries to print
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Output format
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
@@ -229,6 +251,7 @@ enum Commands {
         /// Open the diff interactively in the TUI
         #[arg(long)]
         tui: bool,
+        /// Output format
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
@@ -244,17 +267,20 @@ enum Commands {
 
     /// Pull a consistent snapshot from PostgreSQL plansight.* tables into a .plansight Parquet bundle
     Pull {
-        /// PostgreSQL connection string (DSN)
-        #[arg(long)]
-        pg_dsn: String,
+        /// PostgreSQL connection string (default: PG_PLANSIGHT_DSN). Put the password in
+        /// PGPASSWORD or PG_PLANSIGHT_DSN: other local users can see command-line arguments
+        #[arg(long, value_name = "DSN")]
+        pg_dsn: Option<String>,
         /// Output .plansight bundle directory
         #[arg(short, long)]
         out: PathBuf,
         /// Optional database filter
         #[arg(long)]
         database: Option<String>,
+        /// Only statements last seen at or after this time (e.g., 2h, 3d, 2024-01-01T10:30:00)
         #[arg(long, value_parser = parse_date_arg)]
         since: Option<DateTime<Utc>>,
+        /// Only statements first seen at or before this time (e.g., 1h, 2024-01-01T15:00:00)
         #[arg(long, value_parser = parse_date_arg)]
         until: Option<DateTime<Utc>>,
         /// Omit raw query text, plan text, and host metadata
@@ -264,9 +290,10 @@ enum Commands {
 
     /// Archive old plansight.query_histogram (and optional inactive statements) to Parquet, then prune PG
     Archive {
-        /// PostgreSQL connection string (DSN)
-        #[arg(long)]
-        pg_dsn: String,
+        /// PostgreSQL connection string (default: PG_PLANSIGHT_DSN). Put the password in
+        /// PGPASSWORD or PG_PLANSIGHT_DSN: other local users can see command-line arguments
+        #[arg(long, value_name = "DSN")]
+        pg_dsn: Option<String>,
         /// Output .plansight bundle directory (must not exist yet; use a new path per run)
         #[arg(short, long)]
         out: PathBuf,
@@ -285,6 +312,41 @@ enum Commands {
     },
 }
 
+/// Fail before a long parse when the export cannot be written afterwards.
+fn check_export_target(path: &Path, format: ExportFormat) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let refuse = || format!("cannot export to {}", path.display());
+    match format {
+        ExportFormat::Json if path.exists() => {
+            // Append mode checks the permission and keeps the present content.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .with_context(refuse)?;
+        }
+        ExportFormat::Json => {
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            tempfile::tempfile_in(parent).with_context(refuse)?;
+        }
+        ExportFormat::Parquet => {
+            if path.exists() && !is_bundle_dir(path) {
+                anyhow::bail!("{}: it exists and is not a .plansight bundle", refuse());
+            }
+            // The bundle writer creates missing parents, so check the nearest
+            // directory that exists.
+            let absolute = std::path::absolute(path).with_context(refuse)?;
+            if let Some(parent) = absolute.ancestors().skip(1).find(|p| p.exists()) {
+                tempfile::tempdir_in(parent).with_context(refuse)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn non_interactive_export(
     log_files: Vec<PathBuf>,
@@ -296,11 +358,24 @@ async fn non_interactive_export(
     include_plan_nodes: bool,
     redact: bool,
 ) -> io::Result<()> {
-    use pg_plansight_core::{AnalysisExport, ParseProgress, PostgreSQLLogParser, expand_files};
+    use pg_plansight_core::{AnalysisExport, ParseProgress, PostgreSQLLogParser};
+
+    let resolved_format = match cli_format {
+        CliExportFormat::Auto => ExportFormat::detect_from_path(&export_path),
+        CliExportFormat::Parquet => ExportFormat::Parquet,
+        CliExportFormat::Json => ExportFormat::Json,
+    };
+    check_export_target(&export_path, resolved_format).map_err(io::Error::other)?;
 
     println!("Parsing logs in non-interactive mode...");
 
-    let expanded_files = expand_files(&log_files);
+    let LogInputs {
+        files: expanded_files,
+        errors: input_errors,
+    } = LogInputs::expand(&log_files);
+    for error in &input_errors {
+        eprintln!("error: {error}");
+    }
     if expanded_files.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -312,31 +387,37 @@ async fn non_interactive_export(
 
     let rx = PostgreSQLLogParser::parse_multiple_files_with_prefix_async(
         expanded_files.clone(),
-        date_filter,
+        date_filter.clone(),
         log_line_prefix,
     );
 
-    let mut total_queries_parsed = 0usize;
+    let mut queries_per_file = vec![0usize; expanded_files.len()];
+    let mut failed_files = 0usize;
     let plans = loop {
         match rx.recv() {
             Ok(ParseProgress::Progress {
+                file_index,
                 file_path,
                 progress,
                 queries_parsed,
-                ..
             }) => {
-                total_queries_parsed += queries_parsed;
+                queries_per_file[file_index] += queries_parsed;
                 println!(
                     "  Processing {}: {:.1}% ({} queries total)",
                     file_path.file_name().unwrap_or_default().to_string_lossy(),
                     progress * 100.0,
-                    total_queries_parsed
+                    queries_per_file.iter().sum::<usize>()
                 );
             }
             Ok(ParseProgress::Error {
-                file_path, error, ..
+                file_index,
+                file_path,
+                error,
             }) => {
-                eprintln!("  Error parsing {}: {}", file_path.display(), error);
+                // The parser drops everything it read from a failed file.
+                queries_per_file[file_index] = 0;
+                failed_files += 1;
+                eprintln!("error: cannot read {}: {error}", file_path.display());
             }
             Ok(ParseProgress::Complete { result }) => {
                 break result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -347,7 +428,26 @@ async fn non_interactive_export(
         }
     };
 
+    if failed_files == expanded_files.len() {
+        return Err(io::Error::other(
+            "none of the log files could be read; nothing was exported",
+        ));
+    }
+    let unreadable = failed_files + input_errors.len();
+
     println!("Parsed {} query plans", plans.plan_count);
+    if plans.plan_count == 0 {
+        let date_filtered = date_filter.since.is_some() || date_filter.until.is_some();
+        let reason = NoPlansReason::diagnose(&expanded_files, date_filtered);
+        if reason == NoPlansReason::NotPostgresLog {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("nothing was exported. {}", reason.message()),
+            ));
+        }
+        // A quiet period is not a failure, so a scheduled export still succeeds.
+        eprintln!("warning: no query plans found. {}", reason.message());
+    }
     let processed_queries = plans.groups;
     println!("Grouped into {} unique queries", processed_queries.len());
 
@@ -356,10 +456,10 @@ async fn non_interactive_export(
         .map(|p| p.display().to_string())
         .collect();
 
-    let resolved_format = match cli_format {
-        CliExportFormat::Auto => ExportFormat::detect_from_path(&export_path),
-        CliExportFormat::Parquet => ExportFormat::Parquet,
-        CliExportFormat::Json => ExportFormat::Json,
+    let outcome = if unreadable == 0 {
+        "Successfully exported"
+    } else {
+        "Exported a partial"
     };
 
     match resolved_format {
@@ -380,7 +480,7 @@ async fn non_interactive_export(
                 println!("Redaction enabled: query text and plan text omitted from the bundle");
             }
             println!(
-                "Successfully exported Parquet bundle + FTS5 index to: {}",
+                "{outcome} Parquet bundle + FTS5 index to: {}",
                 export_path.display()
             );
             println!("  - Query groups: {}", manifest.query_count);
@@ -395,15 +495,17 @@ async fn non_interactive_export(
                 println!("Redaction enabled: query text and plan text omitted from the export");
             }
             export.to_file(&export_path).map_err(io::Error::other)?;
-            println!(
-                "Successfully exported analysis to: {}",
-                export_path.display()
-            );
+            println!("{outcome} analysis to: {}", export_path.display());
             println!("  - Query groups: {}", export.query_count);
             println!("  - Total executions: {}", export.execution_count);
         }
     }
 
+    if unreadable > 0 {
+        return Err(io::Error::other(format!(
+            "{unreadable} log path(s) could not be read; the export has only the other files"
+        )));
+    }
     Ok(())
 }
 
@@ -547,6 +649,7 @@ async fn run() -> io::Result<()> {
 
     // Live PostgreSQL TUI mode: pull into a temporary indexed Parquet bundle and open TUI.
     if let Some(dsn) = cli.pg_dsn {
+        let dsn = dsn::resolve(dsn).map_err(io::Error::other)?;
         let tmp = tempfile::TempDir::new()?;
         let bundle_dir = tmp.path().join("live.plansight");
         let opts = PullOptions {
@@ -570,12 +673,19 @@ async fn run() -> io::Result<()> {
 
     let date_filter = DateFilter::new(cli.since, cli.until);
 
+    let mut warnings = Vec::new();
     let log_line_prefix = if cli.import.is_none() {
         let findings = check_log_line_prefix(&cli.log_line_prefix);
-        for finding in &findings {
-            eprintln!("{}: {}", finding.severity.as_str(), finding.message);
+        let invalid = highest(&findings) == Some(Severity::Error);
+        for finding in findings {
+            if invalid || cli.export.is_some() {
+                eprintln!("{}: {}", finding.severity.as_str(), finding.message);
+            } else {
+                // The TUI covers the terminal, so stderr would not be seen.
+                warnings.push(finding.message);
+            }
         }
-        if highest(&findings) == Some(Severity::Error) {
+        if invalid {
             std::process::exit(2);
         }
         LogLinePrefix::parse(&cli.log_line_prefix).map_err(io::Error::other)?
@@ -615,7 +725,8 @@ async fn run() -> io::Result<()> {
                 "No log files specified (provide log file paths, --import <path>, --pg-dsn <dsn>, or a subcommand)",
             ));
         }
-        app.start(cli.log_files, date_filter, log_line_prefix).await
+        app.start(cli.log_files, date_filter, log_line_prefix, warnings)
+            .await
     }
 }
 
@@ -773,6 +884,7 @@ async fn run_subcommand(cmd: Commands) -> io::Result<()> {
                     ..Default::default()
                 },
             };
+            let pg_dsn = dsn::resolve(pg_dsn).map_err(io::Error::other)?;
             let manifest = pull_snapshot(&pg_dsn, &out, &opts)
                 .await
                 .map_err(io::Error::other)?;
@@ -792,6 +904,7 @@ async fn run_subcommand(cmd: Commands) -> io::Result<()> {
             redact,
             dry_run,
         } => {
+            let pg_dsn = dsn::resolve(pg_dsn).map_err(io::Error::other)?;
             let summary = archive_history(
                 &pg_dsn,
                 &out,
@@ -801,7 +914,7 @@ async fn run_subcommand(cmd: Commands) -> io::Result<()> {
                 dry_run,
             )
             .await
-            .map_err(|e| io::Error::other(format!("{e:#}")))?;
+            .map_err(io::Error::other)?;
             println!(
                 "Archive complete ({}): archived {} statements / {} histograms; pruned {} statements / {} histograms",
                 out.display(),
@@ -820,7 +933,8 @@ async fn main() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            // `{:#}` on an anyhow error prints every cause, not only the context.
+            eprintln!("error: {:#}", anyhow::Error::from(e));
             std::process::ExitCode::FAILURE
         }
     }

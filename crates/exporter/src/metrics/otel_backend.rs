@@ -90,7 +90,7 @@ impl OpenTelemetryBackend {
         // Query complexity metrics
         let query_plan_cost = meter
             .f64_histogram(format!("{}.query.plan_cost", namespace))
-            .with_description("Query plan estimated cost")
+            .with_description("Estimated plan cost, observed once per execution")
             .build();
 
         let query_rows_examined = meter
@@ -122,12 +122,12 @@ impl OpenTelemetryBackend {
 
         let scan_types = meter
             .u64_counter(format!("{}.plan.scan_types_total", namespace))
-            .with_description("Total count of scan types")
+            .with_description("Scan nodes by type, counted once per execution")
             .build();
 
         let join_types = meter
             .u64_counter(format!("{}.plan.join_types_total", namespace))
-            .with_description("Total count of join types")
+            .with_description("Join nodes by type, counted once per execution")
             .build();
 
         // Exporter self-monitoring metrics
@@ -318,9 +318,19 @@ impl MetricsBackend for OpenTelemetryBackend {
         self.scan_types.add(1, &attrs);
     }
 
+    fn increment_scan_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
+        let attrs = self.labels_to_attributes(labels);
+        self.scan_types.add(count, &attrs);
+    }
+
     fn increment_join_type(&self, labels: &HashMap<&str, String>) {
         let attrs = self.labels_to_attributes(labels);
         self.join_types.add(1, &attrs);
+    }
+
+    fn increment_join_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
+        let attrs = self.labels_to_attributes(labels);
+        self.join_types.add(count, &attrs);
     }
 
     fn set_exporter_up(&self, up: i64) {

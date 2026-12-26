@@ -70,7 +70,8 @@ pub struct PostgresConfig {
     /// libpq-style connection string, e.g. `host=/var/run/postgresql user=monitor
     /// dbname=app` or `postgres://monitor@db.example/app?sslmode=require`. The
     /// role needs `pg_read_all_stats`. `sslmode=require` verifies the server
-    /// certificate against the system roots.
+    /// certificate against the system roots, or against the `sslrootcert` file.
+    /// Without a password here, `PGPASSWORD` is used.
     pub dsn: String,
     #[serde(default = "default_postgres_poll_interval")]
     pub poll_interval: String,
@@ -288,9 +289,7 @@ impl Config {
         if let Some(postgres) = &self.postgres {
             parse_duration(&postgres.poll_interval).context("invalid postgres.poll_interval")?;
             #[cfg(feature = "postgres-source")]
-            postgres
-                .dsn
-                .parse::<tokio_postgres::Config>()
+            pg_plansight_pg_client::connection_config(&postgres.dsn)
                 .context("invalid postgres.dsn")?;
             #[cfg(not(feature = "postgres-source"))]
             anyhow::bail!("[postgres] needs an exporter built with the postgres-source feature");
@@ -300,6 +299,24 @@ impl Config {
             anyhow::bail!(
                 "metrics.backends is empty: nothing would be exported, while file \
                  checkpoints would still advance to EOF"
+            );
+        }
+        let available = crate::metrics::available_backend_names();
+        for name in &self.metrics.backends {
+            if !available.contains(&name.as_str()) {
+                anyhow::bail!(
+                    "unsupported metrics.backends entry {name:?}; available in this build: {}. \
+                     A source build needs `--features opentelemetry` for \"opentelemetry\".",
+                    available.join(", ")
+                );
+            }
+        }
+        if self.metrics.backends.iter().any(|b| b == "opentelemetry")
+            && self.metrics.opentelemetry.is_none()
+        {
+            anyhow::bail!(
+                "metrics.backends contains \"opentelemetry\", but there is no \
+                 [metrics.opentelemetry] section"
             );
         }
 
@@ -594,6 +611,52 @@ backends = []
             "an empty metrics.backends must be rejected: nothing would be exported \
              while checkpoints still advanced to EOF"
         );
+    }
+
+    /// `check-config` accepted a backend that `daemon` then refused.
+    #[test]
+    fn unsupported_backend_is_rejected_by_validate() {
+        let mut config = Config::default();
+        config.metrics.backends = vec!["statsd".to_string()];
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("statsd"), "{err}");
+
+        // Without the feature: not in this build. With it: no endpoint section.
+        config.metrics.backends = vec!["opentelemetry".to_string()];
+        assert!(config.validate().is_err());
+    }
+
+    /// First TOML block of the README's Configuration section.
+    fn readme_example_config() -> &'static str {
+        let readme = include_str!("../README.md");
+        let section = readme.split("## Configuration").nth(1).unwrap();
+        let block = section.split("```toml\n").nth(1).unwrap();
+        block.split("```").next().unwrap()
+    }
+
+    #[test]
+    fn readme_example_config_is_valid_and_filters_nothing() {
+        let config: Config = toml::from_str(readme_example_config()).unwrap();
+        config.validate().unwrap();
+        assert!(
+            config.filters.is_none(),
+            "a copied README config must not drop queries"
+        );
+    }
+
+    /// Keys that followed the commented `[metrics.opentelemetry]` header moved
+    /// into that section when a user removed the comment marks.
+    #[test]
+    fn readme_example_config_parses_with_optional_sections_enabled() {
+        let enabled = readme_example_config()
+            .replace("# [", "[")
+            .replace("# endpoint", "endpoint")
+            .replace("# include_databases", "include_databases")
+            .replace("# exclude_", "exclude_")
+            .replace("# min_duration_ms", "min_duration_ms");
+        let config: Config = toml::from_str(&enabled).unwrap();
+        assert!(config.metrics.opentelemetry.is_some());
+        assert!(config.filters.is_some());
     }
 
     /// The example config is shipped in both packages and (as of the packaging

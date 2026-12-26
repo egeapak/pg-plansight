@@ -16,6 +16,15 @@ comparison link at the bottom of this file when you promote a section.
 
 ## [Unreleased]
 
+### Security
+
+- **Long SQL no longer crashes the process.** A long operator chain, a long
+  `UNION` chain, or many joins without a condition overflowed the stack. In the
+  extension, any role could restart the whole server this way, and one such query
+  in the log crashed the CLI, the exporter and the log-mode worker. Statements over
+  256 KiB, 1,500 chained operators, 200 joins, or 16 joins without a condition are
+  now treated as SQL that does not parse: they are grouped by their exact text.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

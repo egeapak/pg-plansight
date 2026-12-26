@@ -1405,6 +1405,62 @@ mod tests {
         assert!(captured >= 1, "hook mode should capture the executed query");
     }
 
+    /// Parallel workers must not make their own capture decision.
+    ///
+    /// A worker that adds instrumentation the leader did not ask for looks up
+    /// shared-memory entries the leader never allocated, and the user's query
+    /// fails with "could not find key N in shm TOC". The probe runs nested, so
+    /// with `track_nested = off` the leader never samples it, while a worker is
+    /// always at nesting level 0: the two disagree on every run, not at random.
+    #[pg_test]
+    fn parallel_workers_do_not_instrument_on_their_own() {
+        Spi::run("CREATE TABLE parallel_probe AS SELECT g AS id FROM generate_series(1, 20000) g")
+            .unwrap();
+        Spi::run("ANALYZE parallel_probe").unwrap();
+        for setting in [
+            "parallel_setup_cost = 0",
+            "parallel_tuple_cost = 0",
+            "min_parallel_table_scan_size = 0",
+            "max_parallel_workers_per_gather = 2",
+            "enable_mergejoin = off",
+            "enable_nestloop = off",
+            "plansight.min_duration_ms = 0",
+            "plansight.sample_rate = 1.0",
+            "plansight.track_nested = off",
+            "plansight.capture_mode = 'hook'",
+        ] {
+            Spi::run(&format!("SET LOCAL {setting}")).unwrap();
+        }
+        const PROBE: &str =
+            "SELECT count(*) FROM parallel_probe a JOIN parallel_probe b USING (id)";
+
+        // No row limit on either statement: PostgreSQL runs a limited execution
+        // (which is what `Spi::get_one` asks for) without parallel workers.
+        let plan = Spi::connect(|client| {
+            client
+                .select(&format!("EXPLAIN (ANALYZE, COSTS OFF) {PROBE}"), None, &[])
+                .unwrap()
+                .filter_map(|row| row.get::<String>(1).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        assert!(
+            plan.contains("Hash") && plan.contains("Workers Launched: 2"),
+            "the probe must be a hash join that gets parallel workers, got:\n{plan}"
+        );
+        for _ in 0..5 {
+            let count = Spi::connect(|client| {
+                client
+                    .select(PROBE, None, &[])
+                    .expect("parallel query failed")
+                    .first()
+                    .get::<i64>(1)
+                    .unwrap()
+            });
+            assert_eq!(count, Some(20000));
+        }
+    }
+
     #[pg_test]
     fn metrics_views_report_cumulative_buckets() {
         crate::plansight_ingest(SAMPLE_LOG);
