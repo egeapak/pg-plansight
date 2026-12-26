@@ -61,7 +61,7 @@ comparison link at the bottom of this file when you promote a section.
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
 - Opening one query of a large `.plansight` bundle reads only the part of the file that holds
-  its executions, not all of it. This also works for existing bundles. (#104)
+  its executions, not all of it. This also works for existing bundles. (#106)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
   corrected setup steps for the extension. (#85)
 
