@@ -22,7 +22,7 @@ comparison link at the bottom of this file when you promote a section.
   `UNION` chain, or many joins without a condition overflowed the stack. In the
   extension, any role could restart the whole server this way, and one such query
   in the log crashed the CLI, the exporter and the log-mode worker. Statements over
-  256 KiB, 1,500 chained operators, 200 joins, or 16 joins without a condition are
+  256 KiB, 1,500 chained operators, 100 joins, or 16 joins without a condition are
   now treated as SQL that does not parse: they are grouped by their exact text.
 - **`--redact` no longer leaves literal values in the output.** It kept values from
   statements that do not parse, from statements with more literals than the

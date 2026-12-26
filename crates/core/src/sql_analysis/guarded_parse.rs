@@ -36,9 +36,11 @@ pub(crate) const MAX_CHAIN_TOKENS: usize = 1500;
 /// nest a handful at most (`a JOIN b JOIN c ON .. ON ..`).
 pub(crate) const MAX_OPEN_JOINS: usize = 16;
 
-/// Total joins in one query level and the levels around it. This holds even if
-/// [`MAX_OPEN_JOINS`] miscounts: each nested join costs about 7 KB of stack.
-pub(crate) const MAX_JOINS: usize = 200;
+/// Total joins in one query level and the levels around it. The open-join count
+/// can be fooled, because `on` is also accepted as a column name, so this is the
+/// limit that protects the stack. A nested join costs about 7 KB of stack in a
+/// release build, so the worst case is about 700 KB.
+pub(crate) const MAX_JOINS: usize = 100;
 
 /// Parse `sql` with the PostgreSQL dialect, refusing input whose syntax tree
 /// could overflow the stack.
@@ -94,6 +96,8 @@ fn check_depth(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
     let mut outer = Level::default();
     let mut level = Level::default();
     let mut previous: Option<&Token> = None;
+    // Inside `NATURAL [LEFT] JOIN`, which has no condition and does not nest.
+    let mut natural = false;
 
     for token in tokens.iter().map(|t| &t.token) {
         match token {
@@ -119,7 +123,7 @@ fn check_depth(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
                 }
                 Keyword::JOIN => {
                     level.joins += 1;
-                    if !matches!(keyword(previous), Some(Keyword::CROSS | Keyword::NATURAL)) {
+                    if !natural && keyword(previous) != Some(Keyword::CROSS) {
                         level.open_joins += 1;
                     }
                 }
@@ -136,6 +140,13 @@ fn check_depth(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
             | Token::EscapedStringLiteral(_) => {}
             _ => level.chain += 1,
         }
+        natural = match keyword(Some(token)) {
+            Some(Keyword::NATURAL) => true,
+            Some(
+                Keyword::INNER | Keyword::LEFT | Keyword::RIGHT | Keyword::FULL | Keyword::OUTER,
+            ) => natural,
+            _ => false,
+        };
         previous = Some(token);
 
         let total = outer.plus(level);
@@ -164,14 +175,23 @@ fn keyword(token: Option<&Token>) -> Option<Keyword> {
 }
 
 /// Whether an `ON`/`USING` after `previous` is a join condition. The parser
-/// also accepts both words as a table name or alias (`JOIN on`, `JOIN t AS on`),
-/// and those must not close a join.
+/// also accepts both words as a name (`JOIN on`, `JOIN t AS on`, `a = b AND on`),
+/// and those must not close a join. The list covers the common positions only;
+/// [`MAX_JOINS`] covers the rest.
 fn ends_table(previous: Option<&Token>) -> bool {
     match previous {
         Some(Token::RParen) => true,
         Some(Token::Word(word)) => !matches!(
             word.keyword,
-            Keyword::AS | Keyword::JOIN | Keyword::ONLY | Keyword::LATERAL | Keyword::OF
+            Keyword::AS
+                | Keyword::JOIN
+                | Keyword::ONLY
+                | Keyword::LATERAL
+                | Keyword::OF
+                | Keyword::ON
+                | Keyword::AND
+                | Keyword::OR
+                | Keyword::NOT
         ),
         _ => false,
     }
@@ -233,6 +253,8 @@ mod tests {
         assert!(accepted(&format!("SELECT * FROM t{on}")));
         let using = " JOIN user USING (id)".repeat(MAX_JOINS);
         assert!(accepted(&format!("SELECT * FROM t{using}")));
+        let natural = " NATURAL LEFT JOIN u".repeat(MAX_JOINS);
+        assert!(accepted(&format!("SELECT * FROM t{natural}")));
         let cross = " CROSS JOIN u".repeat(MAX_JOINS);
         assert!(accepted(&format!("SELECT * FROM t{cross}")));
         assert!(accepted(
@@ -252,6 +274,20 @@ mod tests {
         ] {
             let sql = format!("SELECT * FROM t{}", join.repeat(MAX_OPEN_JOINS + 1));
             assert!(!accepted(&sql), "must be refused: {join}");
+        }
+    }
+
+    /// `on` as a column name must not be a way around the limits.
+    #[test]
+    fn a_column_named_on_does_not_close_a_join() {
+        for link in ["AND", "OR", "AND NOT", "=", "LIKE"] {
+            let block = format!(
+                "{} ON on{}",
+                " JOIN t".repeat(MAX_OPEN_JOINS),
+                format!(" {link} on").repeat(MAX_OPEN_JOINS - 1)
+            );
+            let sql = format!("SELECT * FROM t{}", block.repeat(12));
+            assert!(!accepted(&sql), "must be refused: {link}");
         }
     }
 
