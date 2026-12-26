@@ -325,6 +325,10 @@ pub struct ResultsState {
     llm_config: LlmConfig,
     summary_cache: HashMap<String, RootCauseSummary>,
 
+    /// Problems of the run that produced this data (unreadable files, a missing
+    /// `%d`), shown because an incomplete result otherwise looks complete.
+    notices: Vec<String>,
+
     // Current view mode
     view_mode: ViewMode,
 }
@@ -436,11 +440,17 @@ impl ResultsState {
             total_db_time_ms,
             llm_config,
             summary_cache: HashMap::new(),
+            notices: Vec::new(),
             view_mode: ViewMode::List,
         };
 
         instance.refresh_page();
         instance
+    }
+
+    pub fn with_notices(mut self, notices: Vec<String>) -> Self {
+        self.notices = notices;
+        self
     }
 
     /// Create a new ResultsState from imported processed queries
@@ -658,6 +668,12 @@ impl ResultsState {
             (main_chunks[1], main_chunks[2])
         };
 
+        if self.store_meta.total_queries == 0 {
+            self.render_empty_state(f, content_area);
+            self.render_list_status(f, status_area);
+            return;
+        }
+
         // Create horizontal split pane layout for main content
         let content_chunks = Layout::default()
             .direction(Direction::Horizontal)
@@ -670,6 +686,30 @@ impl ResultsState {
         // Right pane: Selected query details
         self.render_query_details(f, content_chunks[1]);
 
+        self.render_list_status(f, status_area);
+    }
+
+    /// Shown in place of the table and details when there is no query at all.
+    fn render_empty_state(&self, f: &mut Frame, area: Rect) {
+        let mut lines = vec![Line::from(Span::styled(
+            "No queries to show.",
+            Style::default().add_modifier(Modifier::BOLD),
+        ))];
+        let general = "Plansight reads auto_explain plans. Usual causes of an empty result: the \
+                       log file is not readable for this user, auto_explain is not enabled, or \
+                       --log-line-prefix does not match the server's log_line_prefix.";
+        let notices = self.notices.iter().map(String::as_str);
+        for text in notices.chain(self.notices.is_empty().then_some(general)) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(text.to_string()));
+        }
+        let widget = Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL).title("No Results"));
+        f.render_widget(widget, area);
+    }
+
+    fn render_list_status(&self, f: &mut Frame, status_area: Rect) {
         // Status bar at the bottom with improved hotkey styling
         let status_line = Self::create_hotkey_line(vec![
             (

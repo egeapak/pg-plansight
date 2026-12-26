@@ -5,7 +5,8 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Style},
-    widgets::{Block, Borders, Gauge, Paragraph},
+    text::Line,
+    widgets::{Block, Borders, Gauge, Paragraph, Wrap},
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,12 +15,12 @@ use std::sync::mpsc;
 use std::time::Instant;
 use tokio::task::JoinHandle;
 
+use crate::log_inputs::{InputError, LogInputs, NoPlansReason};
 use crate::ui::app::{App, AppState, LlmConfig, StateChange};
 use crate::ui::state::results_state::ResultsState;
 use hashbrown::HashMap;
 use pg_plansight_core::{
     DateFilter, GroupedPlans, LogLinePrefix, ParseProgress, PostgreSQLLogParser, ProcessedQuery,
-    expand_files,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +54,6 @@ pub enum ProcessingProgress {
 
 #[derive(Debug, Clone)]
 pub struct FileProgress {
-    #[allow(dead_code)]
     pub path: PathBuf,
     pub progress: f64,
     pub status: String,
@@ -63,6 +63,12 @@ pub struct FileProgress {
 
 pub struct LogParsingState {
     log_file_paths: Vec<PathBuf>,
+    /// Requested paths that could not be opened, so they are not in `file_progress`.
+    input_errors: Vec<InputError>,
+    /// Configuration warnings from the command line.
+    warnings: Vec<String>,
+    /// Set when parsing finished without a single plan.
+    no_plans: Option<NoPlansReason>,
     date_filter: DateFilter,
     log_line_prefix: LogLinePrefix,
     llm_config: LlmConfig,
@@ -94,27 +100,16 @@ pub struct LogParsingState {
 }
 
 impl LogParsingState {
-    #[allow(dead_code)]
-    pub fn new(
-        log_file_paths: Vec<PathBuf>,
-        date_filter: DateFilter,
-        log_line_prefix: LogLinePrefix,
-    ) -> Self {
-        Self::new_with_llm_config(
-            log_file_paths,
-            date_filter,
-            log_line_prefix,
-            LlmConfig::default(),
-        )
-    }
-
-    pub fn new_with_llm_config(
-        log_file_paths: Vec<PathBuf>,
+    /// Start parsing `inputs`. Paths that could not be read and `warnings` from
+    /// the command line are shown on this screen and on the results screen.
+    pub fn from_inputs(
+        inputs: LogInputs,
         date_filter: DateFilter,
         log_line_prefix: LogLinePrefix,
         llm_config: LlmConfig,
+        warnings: Vec<String>,
     ) -> Self {
-        let log_file_paths = expand_files(&log_file_paths);
+        let log_file_paths = inputs.files;
         let file_progress: Vec<FileProgress> = log_file_paths
             .iter()
             .map(|path| FileProgress {
@@ -128,6 +123,9 @@ impl LogParsingState {
 
         let mut instance = Self {
             log_file_paths,
+            input_errors: inputs.errors,
+            warnings,
+            no_plans: None,
             date_filter,
             log_line_prefix,
             llm_config,
@@ -300,7 +298,6 @@ impl LogParsingState {
         if let Some(result) = self.final_result.take() {
             match result {
                 Ok(grouped) => {
-                    self.overall_progress = 1.0;
                     // Mark any remaining files as completed
                     for fp in &mut self.file_progress {
                         if !fp.completed && fp.error.is_none() {
@@ -320,6 +317,14 @@ impl LogParsingState {
                         .iter()
                         .filter(|fp| fp.error.is_some())
                         .count();
+
+                    self.overall_progress = if successful_files == 0 { 0.0 } else { 1.0 };
+                    if grouped.plan_count == 0 && successful_files > 0 {
+                        let date_filtered =
+                            self.date_filter.since.is_some() || self.date_filter.until.is_some();
+                        self.no_plans =
+                            Some(NoPlansReason::diagnose(&self.log_file_paths, date_filtered));
+                    }
 
                     self.total_queries_parsed
                         .store(grouped.plan_count, Ordering::Relaxed);
@@ -627,14 +632,66 @@ impl LogParsingState {
         self.processing_task = Some(task);
     }
 
+    fn failed_file_count(&self) -> usize {
+        let failed = self.file_progress.iter().filter(|fp| fp.error.is_some());
+        failed.count() + self.input_errors.len()
+    }
+
+    /// Everything that makes the result incomplete or less useful, most
+    /// important first.
+    fn problems(&self) -> Vec<String> {
+        let input_errors = self.input_errors.iter().cloned();
+        let parse_errors = self.file_progress.iter().filter_map(|fp| {
+            Some(InputError {
+                path: fp.path.clone(),
+                error: fp.error.clone()?,
+            })
+        });
+        let mut problems: Vec<String> = input_errors
+            .chain(parse_errors)
+            .map(|e| e.to_string())
+            .collect();
+        problems.extend(self.no_plans.map(|reason| reason.message().to_string()));
+        problems.extend(self.warnings.iter().cloned());
+        problems
+    }
+
+    fn results_state(&self, queries: HashMap<String, ProcessedQuery>) -> ResultsState {
+        ResultsState::new_with_processed_queries_and_llm_config(
+            queries,
+            self.date_range_start,
+            self.date_range_end,
+            self.llm_config.clone(),
+        )
+        .with_notices(self.problems())
+    }
+
     fn render_parsing_screen(&self, f: &mut Frame, area: Rect) {
-        // Create horizontal split layout
+        // Problems need room for their text. The title row gives way for them on
+        // a 24-line terminal, where the counters use every other line.
+        let problems = self.problems();
+        let status_height = if problems.is_empty() {
+            6
+        } else {
+            let width = area.width.saturating_sub(2).max(1) as usize;
+            let lines: usize = problems
+                .iter()
+                .map(|p| textwrap::wrap(p, width).len())
+                .sum();
+            // Two borders, the status message and the key hint.
+            (lines as u16 + 4).min(area.height.saturating_sub(15).max(9))
+        };
+        let title_height = if area.height < 18 + status_height {
+            0
+        } else {
+            3
+        };
         let main_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Title
-                Constraint::Min(8),    // Main content area (split horizontally)
-                Constraint::Length(6), // Status area
+                Constraint::Length(title_height),
+                Constraint::Min(8), // Main content area (split horizontally)
+                Constraint::Length(status_height),
             ])
             .split(area);
 
@@ -670,7 +727,7 @@ impl LogParsingState {
         }
 
         // Status area
-        self.render_status_area(f, main_chunks[2]);
+        self.render_status_area(f, main_chunks[2], &problems);
     }
 
     fn render_parsing_pane(&self, f: &mut Frame, area: Rect) {
@@ -691,11 +748,7 @@ impl LogParsingState {
             .iter()
             .filter(|fp| fp.completed && fp.error.is_none())
             .count();
-        let failed_files = self
-            .file_progress
-            .iter()
-            .filter(|fp| fp.error.is_some())
-            .count();
+        let failed_files = self.failed_file_count();
 
         // Overall Progress Gauge
         let overall_color = if failed_files > 0 && completed_files == 0 {
@@ -708,10 +761,14 @@ impl LogParsingState {
             Color::Cyan
         };
 
-        let progress_title = if self.parsing_complete {
-            "Parsing Complete!"
-        } else {
+        let progress_title = if !self.parsing_complete {
             "Parsing Progress"
+        } else if failed_files == 0 {
+            "Parsing Complete!"
+        } else if completed_files == 0 {
+            "Parsing Failed"
+        } else {
+            "Parsing Complete, With Errors"
         };
 
         let progress_block = Block::default()
@@ -726,14 +783,16 @@ impl LogParsingState {
         f.render_widget(progress, pane_chunks[0]);
 
         // Files Counter
-        let total_files = self.file_progress.len();
+        let total_files = self.file_progress.len() + self.input_errors.len();
         let processing_files = self
             .file_progress
             .iter()
             .filter(|fp| !fp.completed && fp.error.is_none())
             .count();
 
-        let files_text = if self.parsing_complete {
+        let files_text = if self.parsing_complete && failed_files > 0 {
+            format!("{completed_files}/{total_files} files processed, {failed_files} failed")
+        } else if self.parsing_complete {
             format!("{completed_files}/{total_files} files processed")
         } else {
             format!("{completed_files}/{total_files} files ({processing_files} processing)")
@@ -933,12 +992,31 @@ impl LogParsingState {
         f.render_widget(post_stats_widget, pane_chunks[3]);
     }
 
-    fn render_status_area(&self, f: &mut Frame, area: Rect) {
+    fn render_status_area(&self, f: &mut Frame, area: Rect, problems: &[String]) {
         if let Some(ref error) = self.error_message {
             let error_widget = Paragraph::new(error.as_str())
                 .block(Block::default().borders(Borders::ALL).title("Error"))
                 .style(Style::default().fg(Color::Red));
             f.render_widget(error_widget, area);
+        } else if !problems.is_empty() {
+            let failed = self.failed_file_count() > 0;
+            let hint = if self.awaiting_user_input {
+                "Press ENTER to view results or 'q' to quit"
+            } else {
+                "Press 'q' to quit"
+            };
+            let mut lines = vec![Line::from(hint).style(Style::default().fg(Color::Green))];
+            if !self.awaiting_user_input {
+                lines.insert(0, Line::from(self.status_message.as_str()));
+            }
+            lines.extend(problems.iter().map(|p| Line::from(p.as_str())));
+            let color = if failed { Color::Red } else { Color::Yellow };
+            let title = if failed { "Errors" } else { "Warnings" };
+            let widget = Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .style(Style::default().fg(color));
+            f.render_widget(widget, area);
         } else {
             let status_text = if self.awaiting_user_input {
                 format!(
@@ -1002,23 +1080,13 @@ impl AppState for LogParsingState {
                 if self.awaiting_user_input {
                     // User pressed Enter, transition to results
                     if let Some(processed_queries) = self.processed_queries.take() {
-                        let results_state = ResultsState::new_with_processed_queries_and_llm_config(
-                            processed_queries,
-                            self.date_range_start,
-                            self.date_range_end,
-                            self.llm_config.clone(),
-                        );
+                        let results_state = self.results_state(processed_queries);
                         return StateChange::Change(Box::new(results_state));
                     }
                     if let Some(Ok(grouped)) = self.final_result.take() {
                         // Fallback: grouped plans that post-processing has not
                         // annotated yet (no complexity/metadata/regression).
-                        let results_state = ResultsState::new_with_processed_queries_and_llm_config(
-                            grouped.groups,
-                            self.date_range_start,
-                            self.date_range_end,
-                            self.llm_config.clone(),
-                        );
+                        let results_state = self.results_state(grouped.groups);
                         return StateChange::Change(Box::new(results_state));
                     }
                 }
@@ -1046,6 +1114,90 @@ mod tests {
 
     /// Fold plans into groups the way parsing now does, so the date-range
     /// helper is exercised through the same shape it sees in production.
+    /// A state that never started its background work.
+    fn idle_state() -> LogParsingState {
+        LogParsingState {
+            log_file_paths: vec![],
+            input_errors: vec![],
+            warnings: vec![],
+            no_plans: None,
+            date_filter: DateFilter::new(None, None),
+            log_line_prefix: LogLinePrefix::default(),
+            llm_config: LlmConfig::default(),
+            parsing_task: None,
+            progress_receiver: None,
+            file_progress: vec![],
+            overall_progress: 0.0,
+            status_message: String::new(),
+            error_message: None,
+            parsing_start_time: None,
+            parsing_end_time: None,
+            max_parallel_threads: 1,
+            total_queries_parsed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            final_result: None,
+            parsing_complete: false,
+            awaiting_user_input: false,
+            post_processing_started: false,
+            post_processing_complete: false,
+            post_processing_start_time: None,
+            date_range_start: None,
+            date_range_end: None,
+            date_range_complete: false,
+            processing_phase: ProcessingPhase::DateRange,
+            processed_queries: None,
+            processing_task: None,
+            processing_receiver: None,
+        }
+    }
+
+    fn screen(state: &LogParsingState, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| state.render_parsing_screen(f, f.area()))
+            .unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn a_failed_file_is_shown_with_its_cause_at_80x24() {
+        let state = LogParsingState {
+            file_progress: vec![FileProgress {
+                path: "/var/log/pg.log".into(),
+                progress: 0.0,
+                status: "Failed".to_string(),
+                completed: true,
+                error: Some("Permission denied (os error 13)".to_string()),
+            }],
+            parsing_complete: true,
+            awaiting_user_input: true,
+            ..idle_state()
+        };
+        let text = screen(&state, 80, 24);
+        assert!(
+            text.contains("cannot read /var/log/pg.log: Permission denied"),
+            "{text}"
+        );
+        assert!(text.contains("0/1 files processed, 1 failed"), "{text}");
+        assert!(!text.contains("Parsing Complete"), "{text}");
+        assert!(text.contains("Press ENTER"), "{text}");
+    }
+
+    #[test]
+    fn a_run_without_plans_explains_the_cause() {
+        let state = LogParsingState {
+            no_plans: Some(NoPlansReason::NotPostgresLog),
+            parsing_complete: true,
+            awaiting_user_input: true,
+            ..idle_state()
+        };
+        let text = screen(&state, 80, 24);
+        assert!(
+            text.contains("does not look like a PostgreSQL log"),
+            "{text}"
+        );
+    }
+
     fn groups_from(plans: Vec<QueryPlan>) -> HashMap<String, ProcessedQuery> {
         let mut grouper = pg_plansight_core::QueryGrouper::new();
         for plan in plans {
@@ -1104,68 +1256,16 @@ mod tests {
         //
         // We indirectly test this: a freshly constructed state (before parsing
         // completes) should be non-interactive.
-        let state = LogParsingState {
-            log_file_paths: vec![],
-            date_filter: DateFilter::new(None, None),
-            log_line_prefix: LogLinePrefix::default(),
-            llm_config: LlmConfig::default(),
-            parsing_task: None,
-            progress_receiver: None,
-            file_progress: vec![],
-            overall_progress: 0.0,
-            status_message: String::new(),
-            error_message: None,
-            parsing_start_time: None,
-            parsing_end_time: None,
-            max_parallel_threads: 1,
-            total_queries_parsed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            final_result: None,
-            parsing_complete: false,
-            awaiting_user_input: false,
-            post_processing_started: false,
-            post_processing_complete: false,
-            post_processing_start_time: None,
-            date_range_start: None,
-            date_range_end: None,
-            date_range_complete: false,
-            processing_phase: ProcessingPhase::DateRange,
-            processed_queries: None,
-            processing_task: None,
-            processing_receiver: None,
-        };
+        let state = idle_state();
         assert!(state.is_noninteractive());
     }
 
     #[test]
     fn test_is_noninteractive_returns_false_when_awaiting_input() {
         let state = LogParsingState {
-            log_file_paths: vec![],
-            date_filter: DateFilter::new(None, None),
-            log_line_prefix: LogLinePrefix::default(),
-            llm_config: LlmConfig::default(),
-            parsing_task: None,
-            progress_receiver: None,
-            file_progress: vec![],
-            overall_progress: 0.0,
-            status_message: String::new(),
-            error_message: None,
-            parsing_start_time: None,
-            parsing_end_time: None,
-            max_parallel_threads: 1,
-            total_queries_parsed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            final_result: None,
             parsing_complete: true,
             awaiting_user_input: true,
-            post_processing_started: true,
-            post_processing_complete: true,
-            post_processing_start_time: None,
-            date_range_start: None,
-            date_range_end: None,
-            date_range_complete: false,
-            processing_phase: ProcessingPhase::Complete,
-            processed_queries: None,
-            processing_task: None,
-            processing_receiver: None,
+            ..idle_state()
         };
         assert!(!state.is_noninteractive());
     }
@@ -1174,35 +1274,7 @@ mod tests {
 
     #[test]
     fn test_calculate_date_range_empty_slice_leaves_none() {
-        let mut state = LogParsingState {
-            log_file_paths: vec![],
-            date_filter: DateFilter::new(None, None),
-            log_line_prefix: LogLinePrefix::default(),
-            llm_config: LlmConfig::default(),
-            parsing_task: None,
-            progress_receiver: None,
-            file_progress: vec![],
-            overall_progress: 0.0,
-            status_message: String::new(),
-            error_message: None,
-            parsing_start_time: None,
-            parsing_end_time: None,
-            max_parallel_threads: 1,
-            total_queries_parsed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            final_result: None,
-            parsing_complete: false,
-            awaiting_user_input: false,
-            post_processing_started: false,
-            post_processing_complete: false,
-            post_processing_start_time: None,
-            date_range_start: None,
-            date_range_end: None,
-            date_range_complete: false,
-            processing_phase: ProcessingPhase::DateRange,
-            processed_queries: None,
-            processing_task: None,
-            processing_receiver: None,
-        };
+        let mut state = idle_state();
         state.calculate_date_range(&HashMap::new());
         assert!(state.date_range_start.is_none());
         assert!(state.date_range_end.is_none());
@@ -1213,35 +1285,7 @@ mod tests {
         let ts = Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
         let plans = vec![make_query_plan_at(1_700_000_000, 10.0)];
 
-        let mut state = LogParsingState {
-            log_file_paths: vec![],
-            date_filter: DateFilter::new(None, None),
-            log_line_prefix: LogLinePrefix::default(),
-            llm_config: LlmConfig::default(),
-            parsing_task: None,
-            progress_receiver: None,
-            file_progress: vec![],
-            overall_progress: 0.0,
-            status_message: String::new(),
-            error_message: None,
-            parsing_start_time: None,
-            parsing_end_time: None,
-            max_parallel_threads: 1,
-            total_queries_parsed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            final_result: None,
-            parsing_complete: false,
-            awaiting_user_input: false,
-            post_processing_started: false,
-            post_processing_complete: false,
-            post_processing_start_time: None,
-            date_range_start: None,
-            date_range_end: None,
-            date_range_complete: false,
-            processing_phase: ProcessingPhase::DateRange,
-            processed_queries: None,
-            processing_task: None,
-            processing_receiver: None,
-        };
+        let mut state = idle_state();
         state.calculate_date_range(&groups_from(plans));
 
         assert_eq!(state.date_range_start, Some(ts));
@@ -1260,35 +1304,7 @@ mod tests {
         let ts_min = Utc.timestamp_opt(1000, 0).single().unwrap();
         let ts_max = Utc.timestamp_opt(3000, 0).single().unwrap();
 
-        let mut state = LogParsingState {
-            log_file_paths: vec![],
-            date_filter: DateFilter::new(None, None),
-            log_line_prefix: LogLinePrefix::default(),
-            llm_config: LlmConfig::default(),
-            parsing_task: None,
-            progress_receiver: None,
-            file_progress: vec![],
-            overall_progress: 0.0,
-            status_message: String::new(),
-            error_message: None,
-            parsing_start_time: None,
-            parsing_end_time: None,
-            max_parallel_threads: 1,
-            total_queries_parsed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            final_result: None,
-            parsing_complete: false,
-            awaiting_user_input: false,
-            post_processing_started: false,
-            post_processing_complete: false,
-            post_processing_start_time: None,
-            date_range_start: None,
-            date_range_end: None,
-            date_range_complete: false,
-            processing_phase: ProcessingPhase::DateRange,
-            processed_queries: None,
-            processing_task: None,
-            processing_receiver: None,
-        };
+        let mut state = idle_state();
         state.calculate_date_range(&groups_from(plans));
 
         assert_eq!(state.date_range_start, Some(ts_min));
