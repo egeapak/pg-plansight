@@ -106,23 +106,32 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
             .and_then(|c| c.to_str().ok().map(str::to_owned))
             .filter(|path| !path.is_empty());
 
+        // Not tied to what this worker stored: sessions also write on their own
+        // (plansight.synchronous, plansight_ingest()).
+        let retention_due = (GUC_MAX_STATEMENTS.get() > 0
+            || GUC_HISTOGRAM_RETENTION_DAYS.get() > 0)
+            && last_retention.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL);
+
         // Without the tables there is nowhere to persist to. Leave the captures
         // in the ring: they are stored once the extension is created.
         let mut has_attempt_columns = false;
-        if log_path.is_some() || ring::stats().0 > 0 {
-            // Off until the tables are known to be there.
-            ring::set_early_wake(false);
+        let has_input = log_path.is_some() || ring::stats().0 > 0;
+        if has_input || retention_due {
+            if has_input {
+                // Off until the tables are known to be there.
+                ring::set_early_wake(false);
+            }
             let Ok(schema) = guarded_transaction("schema check", installed_schema) else {
                 continue;
             };
             if !schema.has_tables {
-                if !drain.waiting_for_extension {
+                if has_input && !drain.waiting_for_extension {
                     warning!(
                         "pg_plansight: the extension is not installed in database {db}; \
                          nothing is stored until CREATE EXTENSION pg_plansight runs there"
                     );
                 }
-                drain.waiting_for_extension = true;
+                drain.waiting_for_extension |= has_input;
                 continue;
             }
             drain.waiting_for_extension = false;
@@ -134,18 +143,16 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
         // capture for just its session (capture_mode is Suset), filling the ring
         // even when the worker's own capture_mode is still off — so draining must
         // not be gated on the worker's view of capture_mode.
-        let mut wrote = drain_hook_ring(&mut drain);
+        drain_hook_ring(&mut drain);
 
         // Beyond that, only log mode has worker-side work (tailing the file).
         if let Some(path) = log_path {
-            let (outcome, ingested) = tail_log(&path, &mut tail, has_attempt_columns);
-            wrote |= ingested > 0;
-            if outcome == Tail::Shutdown {
+            if tail_log(&path, &mut tail, has_attempt_columns) == Tail::Shutdown {
                 break;
             }
         }
 
-        if wrote && last_retention.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL) {
+        if retention_due {
             last_retention = Some(Instant::now());
             apply_retention();
         }
@@ -160,11 +167,20 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
 fn apply_retention() {
     let max_statements = GUC_MAX_STATEMENTS.get();
     let days = GUC_HISTOGRAM_RETENTION_DAYS.get();
-    let Ok((statements, buckets)) = guarded_transaction("removing old statistics", |client| {
-        crate::enforce_retention(client, max_statements, days)
-    }) else {
-        return;
-    };
+    let (mut statements, mut buckets) = (0, 0);
+    // A first run can have a lot to remove, so commit after each batch.
+    while !BackgroundWorker::sigterm_received() {
+        let Ok((batch, old)) = guarded_transaction("removing old statistics", |client| {
+            crate::enforce_retention(client, max_statements, days)
+        }) else {
+            break;
+        };
+        statements += batch;
+        buckets += old;
+        if batch < crate::RETENTION_BATCH {
+            break;
+        }
+    }
     if statements > 0 {
         log!(
             "pg_plansight: removed {statements} least recently seen statement(s) \
@@ -284,7 +300,7 @@ fn guarded_transaction<R>(
 
 /// Drain the in-process capture ring (hook mode): aggregate off the hot path,
 /// then persist in a transaction.
-fn drain_hook_ring(state: &mut DrainState) -> bool {
+fn drain_hook_ring(state: &mut DrainState) {
     let (captures, dropped_total, foreign) = ring::drain();
     let new_drops = dropped_total.saturating_sub(state.last_dropped);
     state.last_dropped = dropped_total;
@@ -302,7 +318,7 @@ fn drain_hook_ring(state: &mut DrainState) -> bool {
         );
     }
     if captures.is_empty() {
-        return false;
+        return;
     }
     // Heavy parse/analysis happens here, outside the transaction and off the
     // query hot path. It runs over captured (possibly truncated/odd) plan text,
@@ -316,7 +332,7 @@ fn drain_hook_ring(state: &mut DrainState) -> bool {
             })
             .execute();
     if rows.is_empty() {
-        return false;
+        return;
     }
     let stored = match store_captures(&rows) {
         // One bad row must not cost the others: store each on its own.
@@ -338,7 +354,6 @@ fn drain_hook_ring(state: &mut DrainState) -> bool {
     if stored > 0 {
         log!("pg_plansight: captured {stored} query group(s) via hook");
     }
-    stored > 0
 }
 
 fn store_captures(rows: &[crate::aggregate::StatRow]) -> Result<i64, Failure> {
@@ -418,9 +433,8 @@ fn resume(stored: StoredOffset, file_size: u64) -> Resume {
     }
 }
 
-/// Read and store everything new in the log, window by window. Also returns the
-/// number of query groups written.
-fn tail_log(path: &str, state: &mut TailState, has_attempt_columns: bool) -> (Tail, i64) {
+/// Read and store everything new in the log, window by window.
+fn tail_log(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Tail {
     let started = Instant::now();
     let mut ingested = 0i64;
     let outcome = loop {
@@ -438,7 +452,7 @@ fn tail_log(path: &str, state: &mut TailState, has_attempt_columns: bool) -> (Ta
     if ingested > 0 {
         log!("pg_plansight: ingested {ingested} query group(s) from {path}");
     }
-    (outcome, ingested)
+    outcome
 }
 
 /// Process one window. Returns the number of query groups written, or `None`

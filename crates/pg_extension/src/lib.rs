@@ -688,25 +688,40 @@ pub(crate) fn persist_rows_with_drift_cache(
     Ok(written)
 }
 
+/// Most statements that one [`enforce_retention`] call removes.
+pub(crate) const RETENTION_BATCH: usize = 10_000;
+
 /// Apply `plansight.max_statements` and `plansight.histogram_retention_days`.
-/// Returns how many statements and histogram rows were removed.
+/// Returns how many statements and histogram rows were removed. Call it again
+/// while it removes [`RETENTION_BATCH`] statements.
 pub(crate) fn enforce_retention(
     client: &mut pgrx::spi::SpiClient<'_>,
     max_statements: i32,
     histogram_days: i32,
 ) -> Result<(usize, usize), spi::Error> {
     let mut removed = (0, 0);
-    if max_statements > 0 {
+    // Count first: that needs no sort, and most runs have nothing to remove.
+    let excess = if max_statements > 0 {
+        client
+            .select("SELECT count(*) FROM plansight.statements", Some(1), &[])?
+            .first()
+            .get::<i64>(1)?
+            .unwrap_or(0)
+            - i64::from(max_statements)
+    } else {
+        0
+    };
+    if excess > 0 {
         // The histogram and drift rows go with it (ON DELETE CASCADE).
         removed.0 = client
             .update(
                 "DELETE FROM plansight.statements s USING ( \
                      SELECT fingerprint, database FROM plansight.statements \
-                     ORDER BY last_seen DESC, fingerprint, database OFFSET $1 \
+                     ORDER BY last_seen, fingerprint, database LIMIT $1 \
                  ) old \
                  WHERE s.fingerprint = old.fingerprint AND s.database = old.database",
                 None,
-                &[i64::from(max_statements).into()],
+                &[excess.min(RETENTION_BATCH as i64).into()],
             )?
             .len();
     }
