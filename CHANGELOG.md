@@ -30,6 +30,10 @@ comparison link at the bottom of this file when you promote a section.
   OSC 52. (#87)
 - Extension settings `plansight.max_statements` and `plansight.histogram_retention_days` limit
   the stored statistics. Both are `0` by default, which means no limit. (#98)
+- `plansight_capture_stats()` and `plansight.metrics_capture` have a new counter,
+  `foreign_total`: captures from databases other than `plansight.database`, which are
+  discarded. `plansight_check()` reports them, and also reports a standby server and
+  sampled totals. (#101)
 - `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
 
 ### Changed
@@ -68,6 +72,11 @@ comparison link at the bottom of this file when you promote a section.
   at most 8 MiB of the log at a time. (#92)
 - When the extension's capture ring is full, queries skip the plan capture and its cost. The
   worker empties the ring earlier, and does not capture its own statements. (#98)
+- A cancel or statement timeout that arrives while the extension renders a plan now stops the
+  statement. Errors that pass through the extension keep all their fields, such as the
+  constraint name. (#101)
+- On a standby server, `hook` mode does no capture work and `plansight_check()` no longer fails.
+  `plansight_check()` reports `auto_explain` as active only when the library is loaded. (#101)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
@@ -114,6 +123,14 @@ comparison link at the bottom of this file when you promote a section.
   `'?'`, a remaining number becomes `0`, and text that does not parse is dropped. (#91)
 - **Bundles from other people are checked.** A `manifest.json` can no longer name a
   file outside the bundle, or abort the CLI with a wrong row count. (#91)
+
+### Upgrading the extension
+
+- `ALTER EXTENSION pg_plansight UPDATE` from 0.2.0 drops `plansight.metrics_capture` and
+  `plansight_capture_stats()` and creates them again. If one of your views uses them, the
+  update fails with `cannot drop view plansight.metrics_capture because other objects depend
+  on it`, and 0.2.0 stays as it was. Drop your view, run the update, and create your view
+  again. Privileges that you granted on these two objects are lost: grant them again. (#101)
 
 ## [0.3.0] - 2026-12-20
 
