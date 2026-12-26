@@ -146,7 +146,8 @@ struct Cli {
         requires = "export",
         help = "Omit query text and plan text from the export. Query text and plan text both \
                 embed literal values (emails, tokens, IDs); use this when the export leaves \
-                the host. Statistics and fingerprints are retained."
+                the host. Databases are renamed to database_1, database_2 and so on. Statistics \
+                and fingerprints are retained."
     )]
     redact: bool,
 
@@ -283,7 +284,7 @@ enum Commands {
         /// Only statements first seen at or before this time (e.g., 1h, 2024-01-01T15:00:00)
         #[arg(long, value_parser = parse_date_arg)]
         until: Option<DateTime<Utc>>,
-        /// Omit raw query text, plan text, and host metadata
+        /// Omit raw query text, plan text, host metadata and database names
         #[arg(long)]
         redact: bool,
     },
@@ -303,7 +304,7 @@ enum Commands {
         /// Also archive and prune inactive statements whose last_seen is older than this time
         #[arg(long, value_parser = parse_date_arg)]
         prune_inactive_statements: Option<DateTime<Utc>>,
-        /// Omit raw query text and plan text from the archive
+        /// Omit raw query text, plan text and database names from the archive
         #[arg(long)]
         redact: bool,
         /// Write and verify the Parquet archive without deleting rows from PostgreSQL

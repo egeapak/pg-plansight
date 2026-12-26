@@ -209,7 +209,7 @@ pg-plansight pull --pg-dsn 'host=/var/run/postgresql dbname=myapp' --out today.p
 | `-o`, `--out <PATH>` | Bundle to write. Required |
 | `--database <NAME>` | Only this database |
 | `--since <TIME>`, `--until <TIME>` | Only this period |
-| `--redact` | Leave out the original SQL, the plan text and host details |
+| `--redact` | Leave out the original SQL, the plan text, host details and database names |
 
 The extension does not keep single executions. The percentiles in a pulled bundle are
 therefore estimates from its latency histogram.
@@ -236,7 +236,7 @@ pg-plansight archive --pg-dsn 'host=/var/run/postgresql dbname=myapp' \
 | `-o`, `--out <PATH>` | Bundle to write. It must not exist yet, so use a new name for each run. Required |
 | `--histogram-older-than <TIME>` | Archive and delete hourly rows older than this. Required |
 | `--prune-inactive-statements <TIME>` | Also archive and delete queries that last ran before this time. It must not be later than `--histogram-older-than` |
-| `--redact` | Leave out the original SQL and the plan text. After the delete, that text is lost |
+| `--redact` | Leave out the original SQL, the plan text and the database names. After the delete, they are lost. Each archive numbers its databases on its own, so `database_1` can be another database in the next archive |
 | `--dry-run` | Write and verify the bundle, but delete nothing |
 
 ### train

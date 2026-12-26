@@ -406,7 +406,8 @@ fn redacted_bundle_has_no_literals_in_metadata_or_partly_normalized_text() {
     assert!(!dump.contains("secret"), "{dump}");
     assert!(records[0].metadata_json.is_some(), "metadata itself stays");
 
-    let restored = &reader.to_processed_queries().unwrap()[&key];
+    let queries = reader.to_processed_queries().unwrap();
+    let restored = queries.values().next().unwrap();
     assert_eq!(restored.fingerprint(), fingerprint);
     assert_eq!(
         restored.representative_plan.timestamp,
@@ -443,5 +444,140 @@ fn manifest_cannot_name_outside_files_or_force_a_huge_allocation() {
         let reader = with(table, "rows", serde_json::json!(u64::MAX)).unwrap();
         assert_eq!(reader.read_statements().unwrap().len(), 1);
         assert_eq!(reader.read_histograms().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn redacted_bundle_does_not_name_the_databases() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("redacted.plansight");
+    let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let sql = "SELECT * FROM t WHERE id = $1";
+    let map = HashMap::from_iter(
+        ["acme_corp", "globex"].map(|db| sample_query(db, sql, sql, "t", 42.0, 2, ts)),
+    );
+    let options = BundleWriteOptions {
+        redact: true,
+        compression_level: 1,
+        ..Default::default()
+    };
+    BundleWriter::write_processed_queries(&path, &map, &options).unwrap();
+    let store = IndexedParquetStore::open(&path).unwrap();
+    assert_eq!(
+        store.metadata().distinct_databases,
+        ["database_1", "database_2"]
+    );
+
+    for file in std::fs::read_dir(&path).unwrap() {
+        let file = file.unwrap().path();
+        let bytes = std::fs::read(&file).unwrap();
+        for name in ["acme", "globex"] {
+            assert!(
+                !bytes.windows(name.len()).any(|w| w == name.as_bytes()),
+                "{name} in {}",
+                file.display()
+            );
+        }
+    }
+
+    // Histograms and executions still belong to their query.
+    let restored = BundleReader::open(&path)
+        .unwrap()
+        .to_processed_queries()
+        .unwrap();
+    assert_eq!(restored.len(), 2);
+    for query in restored.values() {
+        assert_eq!(query.statistics.executions.len(), 2);
+        assert!(!query.statistics.hourly_histogram.is_empty());
+    }
+}
+
+#[test]
+fn redaction_drops_text_whose_strings_have_an_uncertain_end() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("redacted.plansight");
+    let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    // One string for a server with `standard_conforming_strings = off`.
+    let sql = r"SELECT 'a\' SEKRET24, '' || ' FROM t -- '";
+    let normalized = "SELECT $1 AS SEKRET24, $2 || $3";
+    let (key, mut query) = sample_query("shop", sql, normalized, "t", 1.0, 1, ts);
+    query.metadata = pg_plansight_core::sql_analysis::MetadataExtractor::new()
+        .extract(sql)
+        .ok();
+    let options = BundleWriteOptions {
+        redact: true,
+        ..Default::default()
+    };
+    let map = HashMap::from_iter([(key, query)]);
+    BundleWriter::write_processed_queries(&path, &map, &options).unwrap();
+
+    let records = BundleReader::open(&path)
+        .unwrap()
+        .read_statements()
+        .unwrap();
+    assert_eq!(records[0].normalized_query, None);
+    assert!(!format!("{records:?}").contains("SEKRET"), "{records:?}");
+}
+
+/// A bundle from another person can have any Parquet schema.
+#[test]
+fn a_column_of_the_wrong_type_is_an_error() {
+    use arrow_array::{Array, ArrayRef, Int8Array, RecordBatch};
+    use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+    use std::fs::File;
+    use std::sync::Arc;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("shared.plansight");
+    let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let sql = "SELECT * FROM t WHERE id = $1";
+    let (key, query) = sample_query("shop", sql, sql, "t", 1.0, 1, ts);
+    let fingerprint = query.fingerprint();
+    let map = HashMap::from_iter([(key, query)]);
+    BundleWriter::write_processed_queries(&path, &map, &Default::default()).unwrap();
+    let reader = BundleReader::open(&path).unwrap();
+
+    for table in ["statements", "histograms", "executions"] {
+        let file = path.join(format!("{table}.parquet"));
+        let original = std::fs::read(&file).unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(File::open(&file).unwrap())
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let names: Vec<String> = (batch.schema().fields().iter())
+            .map(|f| f.name().clone())
+            .collect();
+        for wrong in 0..names.len() {
+            let columns = names.iter().enumerate().map(|(i, name)| {
+                let column: ArrayRef = if i == wrong {
+                    Arc::new(Int8Array::from(vec![1; batch.num_rows()]))
+                } else {
+                    batch.column(i).clone()
+                };
+                (name.as_str(), column.clone(), column.is_nullable())
+            });
+            let changed = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+            let mut writer =
+                ArrowWriter::try_new(File::create(&file).unwrap(), changed.schema(), None).unwrap();
+            writer.write(&changed).unwrap();
+            writer.close().unwrap();
+
+            let error = reader.to_processed_queries().unwrap_err().to_string();
+            assert!(error.contains(&names[wrong]), "{table}: {error}");
+            match table {
+                "statements" => assert!(reader.read_statement_at(0, 0).is_err()),
+                "histograms" => assert!(reader.read_histograms().is_err()),
+                _ => assert!(
+                    reader
+                        .read_executions_for(&fingerprint, Some("shop"), None)
+                        .is_err()
+                ),
+            }
+        }
+        std::fs::write(&file, original).unwrap();
+        reader.to_processed_queries().unwrap();
     }
 }
