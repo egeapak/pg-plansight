@@ -16,7 +16,8 @@ pub enum LogParsingState {
     WaitingForQuery(QueryPlanBuilder),
     ParsingQuery(QueryPlanBuilder),
     /// Inside the `Query Parameters:` section, which is not part of the query.
-    SkippingParameters(QueryPlanBuilder),
+    /// The flag tells whether a quoted value is still open.
+    SkippingParameters(QueryPlanBuilder, bool),
     ParsingTextPlan(QueryPlanBuilder),
     ParsingJsonPlan(QueryPlanBuilder, String), // Accumulating JSON content
 }
@@ -45,7 +46,7 @@ impl LogParsingState {
                 (builder.timestamp, builder.finalize())
             }
             Self::ParsingQuery(QueryPlanBuilder::Untyped(builder))
-            | Self::SkippingParameters(QueryPlanBuilder::Untyped(builder)) => (
+            | Self::SkippingParameters(QueryPlanBuilder::Untyped(builder), _) => (
                 builder.timestamp,
                 Err(ParseError::EmptyInput {
                     expected: "a plan after the query text".to_string(),
@@ -67,7 +68,7 @@ impl LogParsingState {
             Self::None => "None",
             Self::WaitingForQuery(_) => "WaitingForQuery",
             Self::ParsingQuery(_) => "ParsingQuery",
-            Self::SkippingParameters(_) => "SkippingParameters",
+            Self::SkippingParameters(..) => "SkippingParameters",
             Self::ParsingTextPlan(_) => "ParsingTextPlan",
             Self::ParsingJsonPlan(_, _) => "ParsingJsonPlan",
         }
@@ -109,7 +110,7 @@ impl LogParsingState {
                     ContinuationOutcome::to(LogParsingState::WaitingForQuery(builder))
                 }
             }
-            LogParsingState::ParsingQuery(builder) => {
+            LogParsingState::ParsingQuery(mut builder) => {
                 if looks_like_json_start(trimmed) {
                     // Might be a JSON plan — or a JSON literal inside the query
                     // text; advance_json demotes back to query text if the
@@ -117,22 +118,24 @@ impl LogParsingState {
                     Self::start_json(builder.convert_to_json(), content)
                 } else if plan_regex.is_match(trimmed) {
                     Self::advance_text(builder.convert_to_text(), line_trimmed)
-                } else if is_parameters_line(content) {
-                    ContinuationOutcome::to(LogParsingState::SkippingParameters(builder))
+                } else if is_parameters_line(content) && !builder.query_is_open() {
+                    let open = ends_inside_value(content, false);
+                    ContinuationOutcome::to(LogParsingState::SkippingParameters(builder, open))
                 } else {
                     // Continue accumulating query text.
-                    let mut builder = builder;
                     builder.append_query_line(content);
                     ContinuationOutcome::to(LogParsingState::ParsingQuery(builder))
                 }
             }
-            LogParsingState::SkippingParameters(builder) => {
-                // A parameter value can span lines and can look like JSON, so
-                // only the first plan line ends the section.
-                if plan_regex.is_match(trimmed) {
+            LogParsingState::SkippingParameters(builder, open) => {
+                // A parameter value can span lines and can look like JSON or
+                // like a plan, so only a plan line outside a value ends the
+                // section.
+                if !open && plan_regex.is_match(trimmed) {
                     Self::advance_text(builder.convert_to_text(), line_trimmed)
                 } else {
-                    ContinuationOutcome::to(LogParsingState::SkippingParameters(builder))
+                    let open = ends_inside_value(content, open);
+                    ContinuationOutcome::to(LogParsingState::SkippingParameters(builder, open))
                 }
             }
             LogParsingState::ParsingTextPlan(builder) => Self::advance_text(builder, line_trimmed),
@@ -228,6 +231,13 @@ impl LogParsingState {
 /// print between the query and the plan: `Query Parameters: $1 = '42', $2 = NULL`.
 fn is_parameters_line(content: &str) -> bool {
     content.starts_with("Query Parameters: $")
+}
+
+/// Whether a parameter line ends inside a quoted value. PostgreSQL doubles the
+/// quotes in a value, and closes the quote of a value that it cuts short.
+fn ends_inside_value(content: &str, open_before: bool) -> bool {
+    let quotes = content.bytes().filter(|&b| b == b'\'').count();
+    open_before ^ (quotes % 2 == 1)
 }
 
 /// Outcome of [`LogParsingState::advance_continuation`]: the next state, any

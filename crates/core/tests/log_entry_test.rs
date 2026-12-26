@@ -78,6 +78,45 @@ fn query_text_may_mention_parameters() {
     assert_eq!(found, ["SELECT 1 -- see\nQuery Parameters: none"]);
 }
 
+/// The log gives this line the same single tab as a real parameter line, so
+/// only the open literal or comment before it tells them apart.
+#[test]
+fn parameter_line_inside_a_literal_or_comment_is_query_text() {
+    let sql = [
+        "SELECT a FROM t WHERE b = '\nQuery Parameters: $1 = fake' AND a = 12;",
+        "SELECT a /*\nQuery Parameters: $1 = '9' */ FROM t",
+        "SELECT $q$ it's\nQuery Parameters: $1 = '9'\n$q$ FROM t",
+        // The bracket sends the parser through JSON detection first.
+        "SELECT a FROM t WHERE b = '\n[1,\nQuery Parameters: $1 = fake' AND a = 12;",
+    ];
+    for params in ["", "\tQuery Parameters: $1 = 'real'\n"] {
+        let bodies: Vec<String> = sql
+            .iter()
+            .map(|sql| {
+                format!(
+                    "\tQuery Text: {}\n{params}{PLAN}",
+                    sql.replace('\n', "\n\t")
+                )
+            })
+            .collect();
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        assert_eq!(queries(&bodies), sql);
+    }
+}
+
+#[test]
+fn plan_line_inside_a_parameter_value_is_not_the_plan() {
+    let log = format!(
+        "{HEADER}\tQuery Text: SELECT $1\n\tQuery Parameters: $1 = 'it''s\n\
+         \tSeq Scan on evil  (cost=0.00..9.99 rows=7 width=7)\n\tx', $2 = NULL\n{PLAN}"
+    );
+    let plans = PostgreSQLLogParser::new()
+        .parse_string_with_progress(&log, |_, _| {})
+        .expect("log parses");
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].parsed().root.extract_table_name(), "t");
+}
+
 #[test]
 fn unbalanced_bracket_in_a_literal_keeps_the_plan() {
     let found = queries(&[
