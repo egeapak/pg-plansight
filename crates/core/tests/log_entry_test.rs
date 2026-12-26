@@ -104,7 +104,6 @@ fn parameter_line_inside_a_literal_or_comment_is_query_text() {
     }
 }
 
-/// These string forms are valid in PostgreSQL, but the scanner misreads them.
 /// The parameter values must stay out of the query text, and no entry may be
 /// lost.
 #[test]
@@ -112,6 +111,7 @@ fn unusual_string_forms_neither_leak_values_nor_lose_the_entry() {
     let sql = [
         // The second line continues the E string and inherits its escapes.
         "SELECT a, E'a'\n'b\\'c' FROM t WHERE a = $1 AND b <> $2",
+        "SELECT E'a'\n'b\\'c\nQuery Parameters: $1 = NULL\n' FROM t WHERE a = $1 AND b <> $2",
         // standard_conforming_strings = off
         "SELECT 'x\\'y' FROM t WHERE a = $1 AND b <> $2",
         "SELECT 'x\\'y\nQuery Parameters: $1 = z' FROM t WHERE a = $1 AND b <> $2",
@@ -121,6 +121,8 @@ fn unusual_string_forms_neither_leak_values_nor_lose_the_entry() {
         "\tQuery Parameters: $1 = NULL, $2 = 'it''s\n\tQuery Parameters: $1 = ''fake'''\n",
         // Comment and quote characters in a value do not matter.
         "\tQuery Parameters: $1 = '-- /* $$', $2 = '\n\t[1'\n",
+        // A value can hold a line that looks like a plan.
+        "\tQuery Parameters: $1 = '17', $2 = 'x\n\tSeq Scan on t  (cost=0.00..1.00 rows=1 width=4)\n\tend'\n",
     ] {
         let bodies: Vec<String> = sql
             .iter()
@@ -134,6 +136,18 @@ fn unusual_string_forms_neither_leak_values_nor_lose_the_entry() {
         let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
         assert_eq!(queries(&bodies), sql, "{params}");
     }
+}
+
+/// Valid queries can end with a line in the form of a parameter list. The
+/// server printed no parameters here.
+#[test]
+fn query_that_ends_like_a_parameter_list_stays_complete() {
+    let sql = [
+        "SELECT a FROM t WHERE a = 17 /*\nQuery Parameters: $1 = '*/ -- '",
+        "SELECT a FROM t WHERE a = 17 AND b <> 'x\nQuery Parameters: $1 = ' -- ', $2 = 'b'",
+    ];
+    let bodies = sql.map(|sql| format!("\tQuery Text: {}\n{PLAN}", sql.replace('\n', "\n\t")));
+    assert_eq!(queries(&bodies.each_ref().map(String::as_str)), sql);
 }
 
 #[test]

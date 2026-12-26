@@ -59,9 +59,10 @@ impl LogParsingState {
         result
             .inspect_err(|e| {
                 // A damaged log can hold many such entries, so warn at 1, 2, 4, 8, ...
+                // and at every 1000th, so that a long-running exporter still warns.
                 static DROPPED: AtomicU64 = AtomicU64::new(0);
                 let dropped = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-                if dropped.is_power_of_two() {
+                if dropped.is_power_of_two() || dropped.is_multiple_of(1000) {
                     tracing::warn!(
                         entry = %timestamp,
                         error = %e,
@@ -128,9 +129,6 @@ impl LogParsingState {
                     // closed JSON turns out not to be a plan document.
                     Self::start_json(builder.convert_to_json(), content)
                 } else if plan_regex.is_match(trimmed) {
-                    if let QueryPlanBuilder::Untyped(builder) = &mut builder {
-                        cut_trailing_parameters(&mut builder.query_text);
-                    }
                     Self::advance_text(builder.convert_to_text(), line_trimmed)
                 } else if let Some(open) =
                     parameters_line(content).filter(|_| !builder.query_is_open())
@@ -255,7 +253,6 @@ fn parameters_line(content: &str) -> Option<bool> {
     }
 }
 
-#[derive(PartialEq)]
 enum ListEnd {
     /// The text is exactly one parameter list.
     Complete,
@@ -300,30 +297,6 @@ fn read_parameter_list(mut text: &str) -> ListEnd {
             return ListEnd::Invalid;
         };
         text = next;
-    }
-}
-
-/// Remove a parameter list from the end of the query text.
-///
-/// The scanner that looks for open literals does not know every string form,
-/// for example the ones of `standard_conforming_strings = off`. It can take the
-/// real parameter line for a part of the query. A complete statement never ends
-/// with a parameter list, because an enclosing literal or comment must close
-/// after it. So a list at the end is always the section and not the query.
-fn cut_trailing_parameters(query_text: &mut String) {
-    // The limit keeps the work linear for hostile input.
-    const MAX_CANDIDATES: usize = 64;
-
-    let start = query_text
-        .match_indices(PARAMETERS_PREFIX)
-        .filter(|(at, _)| query_text[..*at].ends_with('\n'))
-        .take(MAX_CANDIDATES)
-        .find(|(at, prefix)| {
-            read_parameter_list(&query_text[at + prefix.len()..]) == ListEnd::Complete
-        })
-        .map(|(at, _)| at);
-    if let Some(at) = start {
-        query_text.truncate(at - 1); // The line break before the list goes too.
     }
 }
 
