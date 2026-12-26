@@ -58,6 +58,8 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- The regression analysis of a query with many executions is much faster: 30,000 executions
+  take 14 ms, before 3.9 s. The results are the same.
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
