@@ -279,6 +279,7 @@ impl PlanRenderer {
                 let text = match util_type {
                     UtilityType::Sort { .. } => "Sort",
                     UtilityType::Limit { .. } => "Limit",
+                    UtilityType::Gather { .. } => "Gather",
                     UtilityType::GatherMerge { .. } => "Gather Merge",
                     UtilityType::Materialize => "Materialize",
                     UtilityType::Memoize { .. } => "Memoize",

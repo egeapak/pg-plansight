@@ -10,6 +10,7 @@ pub mod log_line_prefix;
 pub mod log_parser;
 pub mod ml;
 pub mod models;
+mod node_header;
 pub mod parser_utils;
 pub mod parsing;
 pub mod plan_parser;
