@@ -120,7 +120,8 @@ dsn = "host=db.example user=monitor dbname=app sslmode=require sslrootcert=/etc/
   exporter and `check-config` warn about this for every host that is not local.
 - `sslrootcert` is a PEM file with one or more CA certificates. The client then trusts
   only these certificates. Without `sslrootcert`, the client trusts the system
-  certificates. Use it for a private CA and for Amazon RDS. The user that runs the
+  certificates. `sslrootcert=system` also trusts the system certificates, and makes
+  `sslmode=require` the default. Use a file for a private CA and for Amazon RDS. The user that runs the
   exporter must be able to read the file.
 
 To keep the password out of the config file, leave it out of the DSN and set
@@ -160,6 +161,8 @@ systemctl enable pg-plansight-exporter
 `process` and `process-rest` read logs, push the metrics, and exit. They need the
 `opentelemetry` backend. With only the `prometheus` backend they stop with an error
 and read nothing, because Prometheus metrics exist only while the daemon runs.
+The logs are marked as read only after the collector accepts the metrics. If the command
+fails or is stopped before that, then you can run it again.
 
 ```bash
 # Process specific log files once

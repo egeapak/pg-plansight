@@ -73,5 +73,6 @@ pub trait MetricsBackend: Send + Sync {
     fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64);
 
     // Lifecycle methods
+    /// Export what is still buffered. An error means that metrics were lost.
     fn shutdown(&self) -> Result<()>;
 }

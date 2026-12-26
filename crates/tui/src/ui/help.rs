@@ -94,14 +94,15 @@ pub fn render(f: &mut Frame, area: Rect, notices: &[String], scroll: &mut u16) {
         lines.push(Line::from(line.into_owned()));
     }
 
-    let height = (lines.len() as u16 + 2).min(area.height);
+    let line_count = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let height = line_count.saturating_add(2).min(area.height);
     let [popup] = Layout::vertical([Constraint::Length(height)])
         .flex(ratatui::layout::Flex::Center)
         .areas(area);
     let [popup] = Layout::horizontal([Constraint::Length(width)])
         .flex(ratatui::layout::Flex::Center)
         .areas(popup);
-    let hidden = (lines.len() as u16).saturating_sub(height.saturating_sub(2));
+    let hidden = line_count.saturating_sub(height.saturating_sub(2));
     *scroll = (*scroll).min(hidden);
     let title = if hidden > 0 {
         "Help (Up/Down to scroll, ? or Esc to close)"

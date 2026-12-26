@@ -40,7 +40,8 @@ comparison link at the bottom of this file when you promote a section.
 - Exporter `process` and `process-rest` stop with an error when Prometheus is the only
   backend. Before, they marked the logs as read and lost the metrics. (#84)
 - Exporter `process` and `process-rest` fail and leave the logs unread when the
-  OpenTelemetry collector does not accept the metrics. (#93)
+  OpenTelemetry collector does not accept the metrics. A run that is killed after it sent a
+  part of the metrics sends that part again the next time. (#93)
 - Exporter `check-config` rejects a backend that the build does not include, and an
   `opentelemetry` backend without its section. `daemon` without `--config` logs the
   defaults in use. (#84)
@@ -49,9 +50,6 @@ comparison link at the bottom of this file when you promote a section.
   plans gives a warning and exit code 0. (#87)
 - The TUI shows read errors and the reason for an empty result, stacks its panes below 120
   columns, and shows measured time, rows and loops for each plan node. (#87)
-- Text and JSON plans give the same node types and findings. The plan shape hash changes for
-  the affected plans, so drift detection can report one plan change per query after the
-  upgrade. (#89)
 - `CREATE EXTENSION` and `ALTER EXTENSION UPDATE` report configuration errors as `WARNING`
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
@@ -76,6 +74,22 @@ comparison link at the bottom of this file when you promote a section.
   startup costs on healthy plans. The severity of inefficient filters is correct inside loops
   and parallel workers, which can add findings. (#96)
 - Error messages of the CLI include the cause. (#87)
+- **One query group per statement on PostgreSQL 16 and later.** The parser added
+  the `Query Parameters:` line to the query text, so each set of parameter values
+  became its own group. The new group has a different fingerprint, so it does not
+  continue the history of the old ones. (#95)
+- **Multi-line queries in text logs keep their exact text.** The parser kept the
+  tab that PostgreSQL adds to each log line. The fingerprint changes for a query in
+  which a dollar-quoted string, a `U&'...'` string or a quoted identifier spans lines, and for a
+  multi-line query that does not parse. (#95)
+- **Entries no longer disappear** when a line of a multi-line query opens a `[` or
+  `{` without closing it. The parser now logs a warning when it drops an entry. (#95)
+- **Text and JSON plans give the same node types and findings.** Outer, semi and
+  anti joins, `HashAggregate`, `GroupAggregate` and `Gather` were not recognised in
+  text plans, and JSON plans had no buffer, WAL or sort findings. Hash aggregates
+  that spill to disk are now reported. The plan shape of affected queries changes,
+  so each of them can report one plan change and one drift plan flip after the
+  upgrade, and stored node-type names can differ from new ones. (#89)
 - Importing a redacted file keeps the original query fingerprints. Before, every
   query without text got the same one. (#91)
 - Exports store when the slowest execution ran (`plan_timestamp`). Before, an

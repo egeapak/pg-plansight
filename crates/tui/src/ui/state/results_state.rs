@@ -424,6 +424,29 @@ pub struct ResultsState {
     view_mode: ViewMode,
 }
 
+/// The part of a query fingerprint that is safe in a file name. An imported
+/// bundle supplies the fingerprint, so it can hold a path such as `/../x`.
+fn file_name_part(fingerprint: &str) -> String {
+    let part: String = fingerprint
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(64)
+        .collect();
+    if part.is_empty() {
+        "query".to_string()
+    } else {
+        part
+    }
+}
+
+/// Remove control characters, such as the escape bytes of a terminal sequence,
+/// so that printing a saved file cannot drive the terminal.
+fn strip_control(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 impl ResultsState {
     /// Helper function to create styled hotkey help text with bold titles and colored keys
     fn create_hotkey_line(groups: Vec<HotkeyGroup>) -> Line<'static> {
@@ -1356,7 +1379,7 @@ impl ResultsState {
         match self.clipboard.copy(&content) {
             Ok(CopyOutcome::Copied) => self.notify(format!("{what} copied to clipboard")),
             Ok(CopyOutcome::SentToTerminal) => self.notify(format!(
-                "{what} sent to the terminal clipboard. If paste is empty, press w to save"
+                "{what} sent to terminal clipboard (w: save to file)"
             )),
             Err(e) => self.notify_error(e),
         }
@@ -1374,14 +1397,17 @@ impl ResultsState {
             .items
             .iter()
             .find(|item| item.group_key == group_key)
-            .map_or("query", |item| item.fingerprint.as_str());
+            .map_or_else(
+                || file_name_part(""),
+                |item| file_name_part(&item.fingerprint),
+            );
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let filename = format!("pg_query_{fingerprint}_{timestamp}.txt");
         let content = format!(
             "{}\n\n-- Plan of the slowest execution ({:.2} ms)\n{}\n",
-            plan.formatted_query,
+            strip_control(&plan.formatted_query),
             plan.duration_ms,
-            plan.raw_plan()
+            strip_control(plan.raw_plan())
         );
         let result = std::fs::File::create_new(&filename)
             .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()));
@@ -3516,6 +3542,21 @@ mod tests {
         ExecutionRecord, NodeType, ParsedPlan, PerformancePercentiles, PlanCost, PlanNode,
         PlanSource, ProcessedQuery, QueryGroupStatistics, QueryPlan, ScanType, TableReference,
     };
+
+    #[test]
+    fn a_fingerprint_from_a_bundle_cannot_leave_the_directory() {
+        assert_eq!(file_name_part("00ab34ef"), "00ab34ef");
+        assert_eq!(file_name_part("/../../x/0a"), "0a");
+        assert_eq!(file_name_part("/../../"), "query");
+    }
+
+    #[test]
+    fn saved_text_has_no_terminal_escapes() {
+        assert_eq!(
+            strip_control("SELECT 1,\n\t'\u{1b}[31mé\u{9b}2J\r'"),
+            "SELECT 1,\n\t'[31mé2J'"
+        );
+    }
 
     #[test]
     fn syntect_segment_to_span_maps_style_and_gates_alpha() {

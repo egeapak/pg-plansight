@@ -198,10 +198,12 @@ impl MetricsBackend for CompositeBackend {
     }
 
     fn shutdown(&self) -> Result<()> {
+        // Shut down every backend, then report the first failure.
+        let mut result = Ok(());
         for backend in &self.backends {
-            backend.shutdown()?;
+            result = result.and(backend.shutdown());
         }
-        Ok(())
+        result
     }
 }
 

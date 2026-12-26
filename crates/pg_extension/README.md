@@ -137,6 +137,19 @@ The worker tracks a durable byte offset (`plansight.ingest_offset`) so restarts
 never double-count, and reuses the exact Phase 1 aggregation, so auto-captured
 rows carry the same full analysis.
 
+### Limit the stored statistics
+
+By default, the tables grow without a limit. Two settings limit them in both modes. The
+worker applies them about once a minute, and the removed rows are lost:
+
+```ini
+plansight.max_statements = 10000          # default 0 (no limit): remove the least recently seen statements
+plansight.histogram_retention_days = 90   # default 0 (no limit): remove older hourly history
+```
+
+To keep the old history in a file, run `pg-plansight archive` first (see
+[docs/CLI.md](../../docs/CLI.md#archive)).
+
 ### Cost note
 
 In `log` mode the per-query cost is auto_explain's, not the extension's (the
