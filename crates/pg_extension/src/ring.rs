@@ -11,17 +11,22 @@ use crate::aggregate::Capture;
 use pgrx::prelude::*;
 #[cfg(feature = "pg12")]
 use pgrx::PgSharedMemoryInitialization;
-use pgrx::{PGRXSharedMemory, PgLwLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use pgrx::{PGRXSharedMemory, PgAtomic, PgLwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Max stored bytes of query text per record (truncated beyond this).
 const SQL_CAP: usize = 1024;
 /// Max stored bytes of plan text per record (truncated beyond this).
 const PLAN_CAP: usize = 4096;
-/// Ring slot count. Bursts beyond this within one flush interval are dropped
-/// (we are a sampler, not a ledger). ~256 * 5 KiB ≈ 1.3 MiB of shared memory.
+/// Ring slot count. Bursts beyond this between two drains are dropped (we are a
+/// sampler, not a ledger). ~256 * 5 KiB ≈ 1.3 MiB of shared memory.
 const RING_CAP: usize = 256;
+/// Fill level at which a push wakes the worker instead of waiting for its timer.
+const WAKE_AT: u32 = (RING_CAP / 2) as u32;
+/// Shortest time between a drain and an early wake-up. Bounds the work the
+/// worker does on a busy server to one full ring per second.
+const MIN_WAKE_INTERVAL_MS: u64 = 1000;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -110,6 +115,29 @@ pub static RING: PgLwLock<Ring> = unsafe { PgLwLock::new(c"pg_plansight_ring") }
 #[cfg(feature = "pg12")]
 pub static RING: PgLwLock<Ring> = PgLwLock::new();
 
+// Read on the query hot path, so kept outside the lock. They are separate
+// atomics because pgrx 0.13 (PG12) supports no other type here.
+/// Copy of `Ring::len`, written under the ring lock.
+#[cfg(not(feature = "pg12"))]
+static PENDING: PgAtomic<AtomicU32> = unsafe { PgAtomic::new(c"pg_plansight_pending") };
+/// Executions dropped without taking the lock, because the ring was full.
+#[cfg(not(feature = "pg12"))]
+static DROPPED_EARLY: PgAtomic<AtomicU64> = unsafe { PgAtomic::new(c"pg_plansight_dropped_early") };
+/// Address of the worker's latch, or 0 when an early wake-up is of no use.
+#[cfg(not(feature = "pg12"))]
+static WORKER_LATCH: PgAtomic<AtomicUsize> = unsafe { PgAtomic::new(c"pg_plansight_worker_latch") };
+/// Unix epoch milliseconds of the last drain.
+#[cfg(not(feature = "pg12"))]
+static LAST_DRAIN_MS: PgAtomic<AtomicU64> = unsafe { PgAtomic::new(c"pg_plansight_last_drain_ms") };
+#[cfg(feature = "pg12")]
+static LAST_DRAIN_MS: PgAtomic<AtomicU64> = PgAtomic::new();
+#[cfg(feature = "pg12")]
+static PENDING: PgAtomic<AtomicU32> = PgAtomic::new();
+#[cfg(feature = "pg12")]
+static DROPPED_EARLY: PgAtomic<AtomicU64> = PgAtomic::new();
+#[cfg(feature = "pg12")]
+static WORKER_LATCH: PgAtomic<AtomicUsize> = PgAtomic::new();
+
 /// Whether `init_shmem` ran (i.e. the library was loaded via
 /// `shared_preload_libraries`). Touching `RING` without it panics inside
 /// pgrx's lock ("PgLwLock was not initialized"), so SQL functions must check
@@ -125,7 +153,68 @@ pub fn is_available() -> bool {
 /// `shared_preload_libraries` processing (the macro installs the shmem hooks).
 pub fn init_shmem() {
     pgrx::pg_shmem_init!(RING);
+    pgrx::pg_shmem_init!(PENDING);
+    pgrx::pg_shmem_init!(DROPPED_EARLY);
+    pgrx::pg_shmem_init!(WORKER_LATCH);
+    pgrx::pg_shmem_init!(LAST_DRAIN_MS);
     SHMEM_INITIALIZED.store(true, Ordering::Relaxed);
+}
+
+/// True when a push would be dropped now. Lock-free: the hook asks before it
+/// pays for instrumentation and for the plan render.
+pub fn is_full() -> bool {
+    PENDING.get().load(Ordering::Relaxed) as usize >= RING_CAP
+}
+
+/// Count an execution that was given up because the ring was full. Lock-free.
+pub fn count_dropped() {
+    DROPPED_EARLY.get().fetch_add(1, Ordering::Relaxed);
+    wake_worker_if_due();
+}
+
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+/// Whether the worker should drain now instead of at its next timer tick.
+fn early_drain_due(pending: u32, now_ms: u64, last_drain_ms: u64) -> bool {
+    pending >= WAKE_AT && now_ms.saturating_sub(last_drain_ms) >= MIN_WAKE_INTERVAL_MS
+}
+
+/// Wake the worker if the ring is filling up. Called on drops as well as on
+/// pushes: nothing is pushed to a full ring, so a push alone could not end it.
+fn wake_worker_if_due() {
+    let pending = PENDING.get().load(Ordering::Relaxed);
+    if pending < WAKE_AT {
+        return;
+    }
+    let latch = WORKER_LATCH.get().load(Ordering::Acquire);
+    if latch != 0
+        && early_drain_due(
+            pending,
+            now_ms(),
+            LAST_DRAIN_MS.get().load(Ordering::Relaxed),
+        )
+    {
+        // SAFETY: a PGPROC latch (see `set_early_wake`), valid for the life of
+        // the server. If the worker has exited, the latch can belong to another
+        // process by now, which only sees a spurious wake-up.
+        unsafe { pg_sys::SetLatch(latch as *mut pg_sys::Latch) };
+    }
+}
+
+/// Let `push` wake the calling process when the ring fills up, or stop that.
+/// Only the background worker calls this. It must turn it off while it cannot
+/// drain, or every push would wake it for nothing.
+pub fn set_early_wake(enabled: bool) {
+    let latch = if enabled {
+        // SAFETY: reading the process's own latch pointer. It points into
+        // PGPROC, which is in shared memory at the same address in every backend.
+        unsafe { pg_sys::MyLatch as usize }
+    } else {
+        0
+    };
+    WORKER_LATCH.get().store(latch, Ordering::Release);
 }
 
 /// Bump the shared-memory drift reset generation counter (called by
@@ -173,10 +262,13 @@ pub fn push(
 ) {
     let mut ring = RING.exclusive();
     ring.push_rec(epoch_secs, duration_ms, query_id, db_oid, sql, plan);
+    PENDING.get().store(ring.len, Ordering::Relaxed);
     // Read the clock while still holding the lock so the recorded overhead
     // includes this push (and any lock-wait), matching the previous behavior
     // where the elapsed interval spanned the whole capture body.
     ring.record_overhead(t_overhead.elapsed().as_nanos() as u64);
+    drop(ring);
+    wake_worker_if_due();
 }
 
 impl Ring {
@@ -297,7 +389,7 @@ pub fn stats() -> (u32, u64, u64, f64) {
     (
         ring.len,
         ring.captured_total,
-        ring.dropped_total,
+        ring.dropped_total + DROPPED_EARLY.get().load(Ordering::Relaxed),
         ring.last_drain_epoch,
     )
 }
@@ -324,7 +416,13 @@ pub fn drain() -> (Vec<Capture>, u64, u64) {
     // The destination buffer is allocated (and reserved) *before* the lock is
     // taken, so the critical section contains no allocator call at all.
     let mut recs: Vec<Rec> = Vec::with_capacity(RING_CAP);
-    let dropped = RING.exclusive().take_recs_into(&mut recs);
+    let dropped = {
+        let mut ring = RING.exclusive();
+        let dropped = ring.take_recs_into(&mut recs);
+        PENDING.get().store(0, Ordering::Relaxed);
+        LAST_DRAIN_MS.get().store(now_ms(), Ordering::Relaxed);
+        dropped + DROPPED_EARLY.get().load(Ordering::Relaxed)
+    };
     // SAFETY: reading the `MyDatabaseId` global. Valid once this backend/worker
     // is connected to a database (the worker connects before its first drain).
     let my_db = unsafe { pg_sys::MyDatabaseId };
@@ -400,6 +498,17 @@ mod tests {
         let dropped = r.take_recs_into(&mut recs);
         assert_eq!(recs.len(), RING_CAP, "ring holds at most RING_CAP records");
         assert_eq!(dropped, 10, "excess pushes are counted as drops");
+    }
+
+    #[test]
+    fn early_drain_needs_a_half_full_ring_and_a_pause() {
+        assert!(!early_drain_due(WAKE_AT - 1, 200_000, 100_000));
+        assert!(early_drain_due(WAKE_AT, 200_000, 100_000));
+        assert!(!early_drain_due(WAKE_AT, 100_500, 100_000), "too soon");
+        assert!(
+            !early_drain_due(WAKE_AT, 99_000, 100_000),
+            "clock went back"
+        );
     }
 
     #[test]

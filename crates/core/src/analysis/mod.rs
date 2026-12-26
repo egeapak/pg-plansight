@@ -229,6 +229,10 @@ impl AnalysisReport {
 pub struct AnalysisContext {
     /// Available memory for work operations (in KB)
     pub work_mem_kb: usize,
+    /// True when `work_mem_kb` is the PostgreSQL default and not the setting of
+    /// the server. Logs do not contain the setting.
+    #[serde(default)]
+    pub work_mem_is_assumed: bool,
     /// Maximum parallel workers available
     pub max_parallel_workers: usize,
     /// PostgreSQL version (affects available features)
@@ -245,6 +249,7 @@ impl Default for AnalysisContext {
     fn default() -> Self {
         Self {
             work_mem_kb: 4096, // 4MB default
+            work_mem_is_assumed: true,
             max_parallel_workers: 2,
             pg_version: "14.0".to_string(),
             query_duration_ms: None,
@@ -261,7 +266,19 @@ impl AnalysisContext {
 
     pub fn with_work_mem_kb(mut self, work_mem_kb: usize) -> Self {
         self.work_mem_kb = work_mem_kb;
+        self.work_mem_is_assumed = false;
         self
+    }
+
+    /// The `work_mem` value for use in finding texts: `4096 kB`, or
+    /// `assumed 4096 kB` when the server setting is not known.
+    pub fn work_mem_label(&self) -> String {
+        let assumed = if self.work_mem_is_assumed {
+            "assumed "
+        } else {
+            ""
+        };
+        format!("{assumed}{} kB", self.work_mem_kb)
     }
 
     pub fn with_parallel_workers(mut self, max_parallel_workers: usize) -> Self {
