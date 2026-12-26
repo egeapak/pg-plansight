@@ -1,4 +1,3 @@
-use arboard::Clipboard;
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hashbrown::HashMap;
@@ -50,8 +49,11 @@ fn syntect_segment_to_span(style: &syntect::highlighting::Style, text: &str) -> 
 }
 
 use crate::ui::app::{App, AppState, LlmConfig, StateChange};
+use crate::ui::clipboard::{ClipboardWriter, CopyOutcome};
+use crate::ui::help;
 use crate::ui::state::query_detail_view::{
-    AnalysisStatus, AnalysisTab, QueryDetailView, RootCauseSummary, SummarySource, SummaryStatus,
+    AnalysisStatus, AnalysisTab, DetailPane, QueryDetailView, RootCauseSummary, SummarySource,
+    SummaryStatus,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use pg_plansight_core::analysis::{
@@ -264,6 +266,96 @@ fn borrow_text<'a>(text: &'a Text<'a>) -> Text<'a> {
     }
 }
 
+/// Below this width, panes are stacked instead of placed side by side.
+const SIDE_BY_SIDE_WIDTH: u16 = 120;
+/// Below this height, the header has no border and takes one line.
+const TALL_HEIGHT: u16 = 30;
+/// The query text needs about this many columns to tell two queries apart, so
+/// less important columns give way until it has them.
+const MIN_QUERY_WIDTH: u16 = 30;
+
+fn header_height(area: Rect) -> u16 {
+    if area.height < TALL_HEIGHT { 1 } else { 3 }
+}
+
+/// One numeric column of the query table.
+struct StatColumn {
+    title: &'static str,
+    width: u16,
+    order: SortOrder,
+    value: fn(&QueryListItem) -> String,
+}
+
+const STAT_COLUMNS: [StatColumn; 8] = [
+    StatColumn {
+        title: "Count",
+        width: 7,
+        order: SortOrder::Count,
+        value: |item| item.count.to_string(),
+    },
+    StatColumn {
+        title: "Mean",
+        width: 9,
+        order: SortOrder::Mean,
+        value: |item| format!("{:.2}", item.mean_ms),
+    },
+    StatColumn {
+        title: "Min",
+        width: 9,
+        order: SortOrder::Min,
+        value: |item| format!("{:.2}", item.min_ms),
+    },
+    StatColumn {
+        title: "Max",
+        width: 9,
+        order: SortOrder::Max,
+        value: |item| format!("{:.2}", item.max_ms),
+    },
+    StatColumn {
+        title: "StdDev",
+        width: 9,
+        order: SortOrder::StdDev,
+        value: |item| format!("{:.2}", item.std_dev_ms),
+    },
+    StatColumn {
+        title: "P99",
+        width: 9,
+        order: SortOrder::P99,
+        value: |item| format!("{:.2}", item.p99_ms),
+    },
+    StatColumn {
+        title: "Total",
+        width: 11,
+        order: SortOrder::TotalTime,
+        value: |item| format!("{:.2}", item.total_ms),
+    },
+    StatColumn {
+        title: "SLO",
+        width: 7,
+        order: SortOrder::SloBreaches,
+        value: |item| item.slo_breaches.to_string(),
+    },
+];
+
+/// Choose the numeric columns for a table that has `available` columns left
+/// after the fixed ones. The sorted column always stays, so that the order of
+/// the rows is visible.
+fn visible_stat_columns(available: u16, sorted: SortOrder) -> Vec<&'static StatColumn> {
+    let on_request = [SortOrder::P99, SortOrder::TotalTime, SortOrder::SloBreaches];
+    let mut columns: Vec<_> = STAT_COLUMNS
+        .iter()
+        .filter(|c| c.order == sorted || !on_request.contains(&c.order))
+        .collect();
+    for dropped in [SortOrder::StdDev, SortOrder::Min, SortOrder::Max] {
+        let used: u16 = columns.iter().map(|c| c.width + 1).sum();
+        if available.saturating_sub(used) >= MIN_QUERY_WIDTH {
+            break;
+        }
+        columns.retain(|c| c.order == sorted || c.order != dropped);
+    }
+    columns
+}
+
 const DEFAULT_PAGE_SIZE: usize = 200;
 const MAX_DETAIL_CACHE_ENTRIES: usize = 32;
 
@@ -306,10 +398,7 @@ pub struct ResultsState {
     /// Cached compact plan rendering for the selected query, keyed by
     /// fingerprint: re-rendering the tree on every draw is wasted work.
     plan_render_cache: Option<(String, Text<'static>)>,
-    /// Persistent clipboard handle. On X11 the clipboard contents live in the
-    /// owning process; dropping a fresh handle right after set_text loses the
-    /// copy unless a clipboard manager is running.
-    clipboard: Option<Clipboard>,
+    clipboard: ClipboardWriter,
 
     // Shared rendering resources
     syntax_set: SyntaxSet,
@@ -324,6 +413,12 @@ pub struct ResultsState {
     total_db_time_ms: f64,
     llm_config: LlmConfig,
     summary_cache: HashMap<String, RootCauseSummary>,
+
+    /// Problems of the run that produced this data (unreadable files, a missing
+    /// `%d`), shown because an incomplete result otherwise looks complete.
+    notices: Vec<String>,
+    /// Scroll offset of the `?` popup while it is open.
+    help_scroll: Option<u16>,
 
     // Current view mode
     view_mode: ViewMode,
@@ -369,6 +464,20 @@ impl ResultsState {
         }
 
         Line::from(spans)
+    }
+
+    /// The hotkey groups that fit into `width`, in order. A group that does not
+    /// fit is left out completely, because a cut-off hint is not readable; the
+    /// help screen lists every key.
+    fn fit_hotkeys(groups: Vec<HotkeyGroup<'_>>, width: u16) -> Line<'static> {
+        let mut fitting: Vec<HotkeyGroup> = Vec::new();
+        for group in groups {
+            fitting.push(group);
+            if Self::create_hotkey_line(fitting.clone()).width() > width as usize {
+                fitting.pop();
+            }
+        }
+        Self::create_hotkey_line(fitting)
     }
 
     /// Create a [`ResultsState`] backed by any [`QueryStore`] (Parquet+SQLite,
@@ -427,7 +536,8 @@ impl ResultsState {
             last_selected_query: None,
             notification: None,
             plan_render_cache: None,
-            clipboard: None,
+            clipboard: ClipboardWriter::default(),
+            help_scroll: None,
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
             highlighted_sql_cache: HashMap::new(),
@@ -436,11 +546,17 @@ impl ResultsState {
             total_db_time_ms,
             llm_config,
             summary_cache: HashMap::new(),
+            notices: Vec::new(),
             view_mode: ViewMode::List,
         };
 
         instance.refresh_page();
         instance
+    }
+
+    pub fn with_notices(mut self, notices: Vec<String>) -> Self {
+        self.notices = notices;
+        self
     }
 
     /// Create a new ResultsState from imported processed queries
@@ -631,7 +747,7 @@ impl ResultsState {
             Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(3),
+                    Constraint::Length(header_height(area)),
                     Constraint::Length(3),
                     Constraint::Min(0),
                     Constraint::Length(3),
@@ -641,7 +757,7 @@ impl ResultsState {
             Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(3),
+                    Constraint::Length(header_height(area)),
                     Constraint::Min(0),
                     Constraint::Length(3),
                 ])
@@ -658,50 +774,76 @@ impl ResultsState {
             (main_chunks[1], main_chunks[2])
         };
 
-        // Create horizontal split pane layout for main content
+        if self.store_meta.total_queries == 0 {
+            self.render_empty_state(f, content_area);
+            self.render_list_status(f, status_area);
+            return;
+        }
+
+        // Table beside the details, or above them on a narrow terminal.
+        let direction = if area.width < SIDE_BY_SIDE_WIDTH {
+            Direction::Vertical
+        } else {
+            Direction::Horizontal
+        };
         let content_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .direction(direction)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(content_area);
 
-        // Left pane: Table with count and mean time columns
         self.render_queries_table(f, content_chunks[0]);
-
-        // Right pane: Selected query details
         self.render_query_details(f, content_chunks[1]);
 
-        // Status bar at the bottom with improved hotkey styling
-        let status_line = Self::create_hotkey_line(vec![
-            (
-                "Nav",
-                Color::Yellow,
-                vec![("Up/Down", ""), ("Tab", "focus"), ("Enter", "detail")],
-            ),
-            (
-                "Filter",
-                Color::LightBlue,
-                vec![("/", "search"), ("[/]", "hour"), ("r", "eset")],
-            ),
-            (
-                "Sort",
-                Color::Cyan,
-                vec![
-                    ("c", "nt"),
-                    ("m", "ean"),
-                    ("n", "min"),
-                    ("x", "max"),
-                    ("s", "td"),
-                    ("p", "99"),
-                    ("t", "ot"),
-                ],
-            ),
-            (
-                "Act",
-                Color::Green,
-                vec![("Ctrl+S", "ql"), ("Ctrl+E", "plan"), ("Ctrl+X", "export")],
-            ),
-            ("Quit", Color::Red, vec![("q", "")]),
-        ]);
+        self.render_list_status(f, status_area);
+    }
+
+    /// Shown in place of the table and details when there is no query at all.
+    fn render_empty_state(&self, f: &mut Frame, area: Rect) {
+        let mut lines = vec![Line::from(Span::styled(
+            "No queries to show.",
+            Style::default().add_modifier(Modifier::BOLD),
+        ))];
+        let general = "Plansight reads auto_explain plans. Usual causes of an empty result: the \
+                       log file is not readable for this user, auto_explain is not enabled, or \
+                       --log-line-prefix does not match the server's log_line_prefix.";
+        let notices = self.notices.iter().map(String::as_str);
+        for text in notices.chain(self.notices.is_empty().then_some(general)) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(text.to_string()));
+        }
+        let widget = Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL).title("No Results"));
+        f.render_widget(widget, area);
+    }
+
+    fn render_list_status(&self, f: &mut Frame, status_area: Rect) {
+        let status_line = Self::fit_hotkeys(
+            vec![
+                (
+                    "Keys",
+                    Color::Yellow,
+                    vec![("?", "help"), ("q", "quit"), ("Enter", "open")],
+                ),
+                (
+                    "Filter",
+                    Color::LightBlue,
+                    vec![("/", "search"), ("r", "reset")],
+                ),
+                (
+                    "Sort",
+                    Color::Cyan,
+                    vec![("c", "count"), ("m", "mean"), ("p", "p99"), ("t", "total")],
+                ),
+                (
+                    "Copy",
+                    Color::Green,
+                    vec![("Ctrl+S", "SQL"), ("Ctrl+E", "plan"), ("w", "save")],
+                ),
+                ("Export", Color::Green, vec![("Ctrl+X", "all")]),
+            ],
+            status_area.width.saturating_sub(2),
+        );
 
         let status = if let Some((message, is_error)) = self.active_notification() {
             Paragraph::new(Line::from(Span::styled(
@@ -720,7 +862,7 @@ impl ResultsState {
 
     fn render_search_bar(&self, f: &mut Frame, area: Rect) {
         let title = if self.search_mode {
-            "Search (FTS + tokens: db: table: idx: node: sev: mean> p99> calls> slo:true | Enter=apply Esc=clear)"
+            "Search: words db: table: idx: node: sev: mean> p99> (Enter=apply Esc=clear)"
         } else {
             "Active Filter (/ to edit, r to reset)"
         };
@@ -784,16 +926,29 @@ impl ResultsState {
             header_text.push_str("  |  DIFF MODE");
         }
 
-        let header_paragraph = Paragraph::new(Line::from(Span::styled(
+        let mut spans = vec![Span::styled(
             header_text,
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
-        )))
-        .block(Block::default().borders(Borders::ALL))
-        .alignment(ratatui::layout::Alignment::Center);
+        )];
+        if !self.notices.is_empty() {
+            let count = self.notices.len();
+            let noun = if count == 1 { "warning" } else { "warnings" };
+            spans.push(Span::styled(
+                format!("  |  {count} {noun} (?)"),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        Self::render_header_line(f, area, Line::from(spans));
+    }
 
-        f.render_widget(header_paragraph, area);
+    fn render_header_line(f: &mut Frame, area: Rect, line: Line) {
+        let mut header = Paragraph::new(line).alignment(ratatui::layout::Alignment::Center);
+        if area.height >= 3 {
+            header = header.block(Block::default().borders(Borders::ALL));
+        }
+        f.render_widget(header, area);
     }
 
     fn render_queries_table(&mut self, f: &mut Frame, area: Rect) {
@@ -806,6 +961,12 @@ impl ResultsState {
 
         let database_width = self.database_column_width();
         let is_diff = self.store_meta.is_diff_mode;
+
+        let fixed_width = database_width.map_or(0, |w| w + 1) + if is_diff { 11 } else { 0 };
+        let columns = visible_stat_columns(
+            area.width.saturating_sub(2 + fixed_width),
+            self.sort_state.order,
+        );
 
         // Materialize Row structs ONLY for the current page (bounded memory & frame time).
         let rows: Vec<Row> = self
@@ -820,13 +981,10 @@ impl ResultsState {
                     Style::default()
                 };
 
-                let mut cells = vec![
-                    Cell::from(item.count.to_string()),
-                    Cell::from(format!("{:.2}", item.mean_ms)),
-                    Cell::from(format!("{:.2}", item.min_ms)),
-                    Cell::from(format!("{:.2}", item.max_ms)),
-                    Cell::from(format!("{:.2}", item.std_dev_ms)),
-                ];
+                let mut cells: Vec<Cell> = columns
+                    .iter()
+                    .map(|column| Cell::from((column.value)(item)))
+                    .collect();
                 if is_diff {
                     let delta_str = match item.diff_delta_mean_pct {
                         Some(pct) => {
@@ -847,25 +1005,17 @@ impl ResultsState {
             })
             .collect();
 
-        let mut widths = vec![
-            Constraint::Length(7), // Count column
-            Constraint::Length(9), // Mean time column
-            Constraint::Length(9), // Min time column
-            Constraint::Length(9), // Max time column
-            Constraint::Length(9), // Std dev column
-        ];
-        let mut header_cells = vec![
-            Cell::from(self.get_header_text("Count", &SortOrder::Count))
-                .style(self.get_header_style(&SortOrder::Count)),
-            Cell::from(self.get_header_text("Mean", &SortOrder::Mean))
-                .style(self.get_header_style(&SortOrder::Mean)),
-            Cell::from(self.get_header_text("Min", &SortOrder::Min))
-                .style(self.get_header_style(&SortOrder::Min)),
-            Cell::from(self.get_header_text("Max", &SortOrder::Max))
-                .style(self.get_header_style(&SortOrder::Max)),
-            Cell::from(self.get_header_text("StdDev", &SortOrder::StdDev))
-                .style(self.get_header_style(&SortOrder::StdDev)),
-        ];
+        let mut widths: Vec<Constraint> = columns
+            .iter()
+            .map(|column| Constraint::Length(column.width))
+            .collect();
+        let mut header_cells: Vec<Cell> = columns
+            .iter()
+            .map(|column| {
+                Cell::from(self.get_header_text(column.title, &column.order))
+                    .style(self.get_header_style(&column.order))
+            })
+            .collect();
         let bold = Style::default().add_modifier(Modifier::BOLD);
         if is_diff {
             widths.push(Constraint::Length(10));
@@ -942,12 +1092,22 @@ impl ResultsState {
                 self.plan_render_cache = Some((selected_fingerprint.clone(), rendered));
             }
 
+            // A narrow terminal has room for one pane at full width: the plan
+            // when it has the focus, otherwise the query text.
+            let narrow = area.width < SIDE_BY_SIDE_WIDTH / 2 || area.height < 16;
+            let plan_focused = matches!(self.focused_pane, FocusedPane::ExecutionPlan);
+            let (query_fill, plan_fill) = match (narrow, plan_focused) {
+                (true, true) => (Constraint::Length(0), Constraint::Fill(1)),
+                (true, false) => (Constraint::Fill(1), Constraint::Length(0)),
+                (false, _) => (Constraint::Fill(1), Constraint::Fill(1)),
+            };
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(7), // Statistics (stddev + first/last seen)
-                    Constraint::Fill(2),   // Query text (made taller)
-                    Constraint::Fill(1),   // Plan details
+                    // Statistics (stddev + first/last seen)
+                    Constraint::Length(if narrow { 1 } else { 7 }),
+                    query_fill,
+                    plan_fill,
                 ])
                 .split(area);
 
@@ -986,7 +1146,24 @@ impl ResultsState {
                         .border_style(Style::default().fg(Color::Gray))
                 },
             );
-            f.render_widget(stats_widget, chunks[0]);
+            if narrow {
+                let summary = format!(
+                    " Runs: {count}, min/mean/max {min_ms:.2}/{mean_ms:.2}/{max_ms:.2} ms, \
+                     std dev {std_dev_ms:.2} ms"
+                );
+                f.render_widget(Paragraph::new(summary), chunks[0]);
+            } else {
+                f.render_widget(stats_widget, chunks[0]);
+            }
+
+            let (query_title, plan_title) = if narrow {
+                (
+                    "Query Text (Tab: next pane)",
+                    "Execution Plan, Slowest (Tab: next pane)",
+                )
+            } else {
+                ("Query Text", "Execution Plan (Slowest)")
+            };
 
             // Query text (formatted and highlighted)
             let highlighted_text = self.highlight_sql(&formatted_query);
@@ -994,7 +1171,7 @@ impl ResultsState {
                 .block(if matches!(self.focused_pane, FocusedPane::QueryDetails) {
                     Block::default()
                         .borders(Borders::ALL)
-                        .title("Query Text (Formatted & Highlighted)")
+                        .title(query_title)
                         .border_style(
                             Style::default()
                                 .fg(Color::Yellow)
@@ -1008,7 +1185,7 @@ impl ResultsState {
                 } else {
                     Block::default()
                         .borders(Borders::ALL)
-                        .title("Query Text (Formatted & Highlighted)")
+                        .title(query_title)
                         .border_style(Style::default().fg(Color::Gray))
                 })
                 .style(Style::default().bg(self.get_syntax_background_color()))
@@ -1030,7 +1207,7 @@ impl ResultsState {
                 .block(if matches!(self.focused_pane, FocusedPane::ExecutionPlan) {
                     Block::default()
                         .borders(Borders::ALL)
-                        .title("Execution Plan (Slowest)")
+                        .title(plan_title)
                         .border_style(
                             Style::default()
                                 .fg(Color::Yellow)
@@ -1044,7 +1221,7 @@ impl ResultsState {
                 } else {
                     Block::default()
                         .borders(Borders::ALL)
-                        .title("Execution Plan (Slowest)")
+                        .title(plan_title)
                         .border_style(Style::default().fg(Color::Gray))
                 })
                 .style(Style::default().bg(self.get_syntax_background_color()))
@@ -1154,19 +1331,6 @@ impl ResultsState {
         }
     }
 
-    fn copy_to_clipboard(&mut self, content: &str) -> Result<(), String> {
-        if self.clipboard.is_none() {
-            self.clipboard =
-                Some(Clipboard::new().map_err(|e| format!("Failed to access clipboard: {e}"))?);
-        }
-        // Safe: just initialized above on the None path.
-        self.clipboard
-            .as_mut()
-            .expect("clipboard initialized above")
-            .set_text(content)
-            .map_err(|e| format!("Failed to copy to clipboard: {e}"))
-    }
-
     /// Show a transient success message in the status bar.
     fn notify(&mut self, message: impl Into<String>) {
         self.notification = Some((message.into(), false, std::time::Instant::now()));
@@ -1189,9 +1353,41 @@ impl ResultsState {
     }
 
     fn copy_with_feedback(&mut self, content: String, what: &str) {
-        match self.copy_to_clipboard(&content) {
-            Ok(()) => self.notify(format!("{what} copied to clipboard")),
+        match self.clipboard.copy(&content) {
+            Ok(CopyOutcome::Copied) => self.notify(format!("{what} copied to clipboard")),
+            Ok(CopyOutcome::SentToTerminal) => self.notify(format!(
+                "{what} sent to the terminal clipboard. If paste is empty, press w to save"
+            )),
             Err(e) => self.notify_error(e),
+        }
+    }
+
+    /// Write the SQL and the plan of one query to a new file in the current
+    /// directory, for terminals without a usable clipboard.
+    fn save_query(&mut self, group_key: &str) {
+        let Some(query) = self.hydrate_query(group_key) else {
+            return;
+        };
+        let plan = &query.representative_plan;
+        let fingerprint = self
+            .current_page
+            .items
+            .iter()
+            .find(|item| item.group_key == group_key)
+            .map_or("query", |item| item.fingerprint.as_str());
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let filename = format!("pg_query_{fingerprint}_{timestamp}.txt");
+        let content = format!(
+            "{}\n\n-- Plan of the slowest execution ({:.2} ms)\n{}\n",
+            plan.formatted_query,
+            plan.duration_ms,
+            plan.raw_plan()
+        );
+        let result = std::fs::File::create_new(&filename)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()));
+        match result {
+            Ok(()) => self.notify(format!("Saved {filename}")),
+            Err(e) => self.notify_error(format!("Cannot save {filename}: {e}")),
         }
     }
 
@@ -1329,6 +1525,16 @@ impl ResultsState {
 
         match key_event.code {
             KeyCode::Char('q') => StateChange::Exit,
+            KeyCode::Char('?') => {
+                self.help_scroll = Some(0);
+                StateChange::Keep
+            }
+            KeyCode::Char('w') => {
+                if let Some(key) = self.selected_group_key() {
+                    self.save_query(&key);
+                }
+                StateChange::Keep
+            }
             KeyCode::Char('/') => {
                 self.search_mode = true;
                 StateChange::Keep
@@ -1578,37 +1784,79 @@ impl ResultsState {
         let main_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Date range header
-                Constraint::Min(0),    // Main content
+                Constraint::Length(header_height(area)),
+                Constraint::Min(0),
                 Constraint::Length(3), // Status bar
             ])
             .split(area);
+        let content = main_chunks[1];
 
-        // Date range header
         Self::render_date_range_header_static(f, main_chunks[0], query);
 
-        // Main content: left and right columns
-        let content_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(main_chunks[1]);
+        if area.width < SIDE_BY_SIDE_WIDTH {
+            // Full-width panes: the plan (or the query text when it has the
+            // focus) above the analysis. The focused pane gets more lines.
+            let focus = detail_view.focused_pane;
+            let (upper, lower) = if focus == DetailPane::Analysis {
+                (2, 3)
+            } else {
+                (2, 1)
+            };
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Fill(upper),
+                    Constraint::Length(1),
+                    Constraint::Fill(lower),
+                ])
+                .split(content);
+            if focus == DetailPane::Query {
+                Self::render_query_text_static(
+                    f,
+                    chunks[0],
+                    query,
+                    detail_view,
+                    highlighted_sql_cache,
+                    syntax_set,
+                    theme_set,
+                );
+            } else {
+                Self::render_ascii_plan_graph_static(f, chunks[0], query, detail_view);
+            }
+            Self::render_analysis_tabs_static(f, chunks[1], detail_view);
+            Self::render_selected_analysis_static(f, chunks[2], query, detail_view);
+        } else {
+            let content_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(content);
 
-        // Left column: query (top) and statistics (bottom)
-        Self::render_left_column_static(
-            f,
-            content_chunks[0],
-            query,
-            detail_view,
-            highlighted_sql_cache,
-            syntax_set,
-            theme_set,
-        );
+            // Left column: query (top) and statistics (bottom)
+            Self::render_left_column_static(
+                f,
+                content_chunks[0],
+                query,
+                detail_view,
+                highlighted_sql_cache,
+                syntax_set,
+                theme_set,
+            );
 
-        // Right column: plan (top) and histogram (bottom)
-        Self::render_right_column_static(f, content_chunks[1], query, detail_view);
+            // Right column: plan (top) and histogram (bottom)
+            Self::render_right_column_static(f, content_chunks[1], query, detail_view);
+        }
 
         // Status bar
         Self::render_status_bar_static(f, main_chunks[2], notification);
+    }
+
+    /// Title of a detail pane, marked when the arrow keys scroll it.
+    fn pane_title(name: &str, pane: DetailPane, detail_view: &QueryDetailView) -> String {
+        if detail_view.focused_pane == pane {
+            format!("{name} [focus]")
+        } else {
+            name.to_string()
+        }
     }
 
     fn build_workload_context(
@@ -1953,16 +2201,10 @@ impl ResultsState {
             None => header_text,
         };
 
-        let header_paragraph = Paragraph::new(Line::from(Span::styled(
-            header_text,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .block(Block::default().borders(Borders::ALL))
-        .alignment(ratatui::layout::Alignment::Center);
-
-        f.render_widget(header_paragraph, area);
+        let style = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        Self::render_header_line(f, area, Line::from(Span::styled(header_text, style)));
     }
 
     fn render_left_column_static(
@@ -2018,11 +2260,27 @@ impl ResultsState {
             theme_set,
         );
 
+        // Wrapped height is an estimate (words do not break at the exact width),
+        // so allow scrolling until the last line is at the top.
+        let inner_width = area.width.saturating_sub(2).max(1) as usize;
+        let wrapped: usize = highlighted_text
+            .lines
+            .iter()
+            .map(|line| line.width().div_ceil(inner_width).max(1))
+            .sum();
+        detail_view.query_scroll = detail_view
+            .query_scroll
+            .min(u16::try_from(wrapped.saturating_sub(1)).unwrap_or(u16::MAX));
+
         let query_text = Paragraph::new(highlighted_text)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Query Text")
+                    .title(Self::pane_title(
+                        "Query Text",
+                        DetailPane::Query,
+                        detail_view,
+                    ))
                     .border_style(Style::default().fg(Color::Blue))
                     .title_style(
                         Style::default()
@@ -2061,7 +2319,7 @@ impl ResultsState {
         let mut tab_spans = vec![];
         for (i, (key, name, tab)) in tab_names.iter().enumerate() {
             if i > 0 {
-                tab_spans.push(Span::raw(" | "));
+                tab_spans.push(Span::raw(if area.width < 66 { " " } else { " | " }));
             }
 
             let style = if *tab == detail_view.selected_tab {
@@ -2075,14 +2333,20 @@ impl ResultsState {
             tab_spans.push(Span::styled(format!("[{}] {}", key, name), style));
         }
 
-        let tabs_widget = Paragraph::new(Line::from(tab_spans))
-            .block(
+        let mut tabs_widget =
+            Paragraph::new(Line::from(tab_spans)).alignment(ratatui::layout::Alignment::Center);
+        if area.height >= 3 {
+            tabs_widget = tabs_widget.block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Analysis Views")
+                    .title(Self::pane_title(
+                        "Analysis Views",
+                        DetailPane::Analysis,
+                        detail_view,
+                    ))
                     .border_style(Style::default().fg(Color::Cyan)),
-            )
-            .alignment(ratatui::layout::Alignment::Center);
+            );
+        }
         f.render_widget(tabs_widget, area);
     }
 
@@ -2248,15 +2512,25 @@ impl ResultsState {
         f: &mut Frame,
         area: Rect,
         query: &ProcessedQuery,
-        detail_view: &QueryDetailView,
+        detail_view: &mut QueryDetailView,
     ) {
         let parsed_plan = &query.representative_plan.parsed();
         let ascii_tree = detail_view.plan_renderer.render_plan(parsed_plan);
+        let limit = |content: usize, border_and_view: u16| {
+            u16::try_from(content.saturating_sub(border_and_view.saturating_sub(2) as usize))
+                .unwrap_or(u16::MAX)
+        };
+        detail_view.ascii_plan_scroll = detail_view
+            .ascii_plan_scroll
+            .min(limit(ascii_tree.lines.len(), area.height));
+        detail_view.plan_horizontal_scroll = detail_view
+            .plan_horizontal_scroll
+            .min(limit(ascii_tree.width(), area.width));
         let plan_graph = Paragraph::new(ascii_tree)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Plan Tree (Visual)")
+                    .title(Self::pane_title("Plan Tree", DetailPane::Plan, detail_view))
                     .border_style(Style::default().fg(Color::Green))
                     .title_style(
                         Style::default()
@@ -2265,7 +2539,10 @@ impl ResultsState {
                     ),
             )
             .style(Style::default().bg(Color::Rgb(46, 52, 64))) // Dark background
-            .scroll((detail_view.ascii_plan_scroll, 0));
+            .scroll((
+                detail_view.ascii_plan_scroll,
+                detail_view.plan_horizontal_scroll,
+            ));
         f.render_widget(plan_graph, area);
     }
 
@@ -2281,30 +2558,26 @@ impl ResultsState {
             f.render_widget(status, area);
             return;
         }
-        let status_line = Self::create_hotkey_line(vec![
-            (
-                "Navigate",
-                Color::Yellow,
-                vec![("Esc", "back"), ("Up/Down", "scroll")],
-            ),
-            (
-                "Tabs",
-                Color::Cyan,
-                vec![
-                    ("1", "Stats"),
-                    ("2", "Complex"),
-                    ("3", "Meta"),
-                    ("4", "Regress"),
-                    ("5", "Insights"),
-                ],
-            ),
-            (
-                "Copy",
-                Color::Green,
-                vec![("Ctrl+S", "ql"), ("Ctrl+E", "xec")],
-            ),
-            ("Quit", Color::Red, vec![("q", "")]),
-        ]);
+        let status_line = Self::fit_hotkeys(
+            vec![
+                (
+                    "Keys",
+                    Color::Yellow,
+                    vec![("?", "help"), ("q", "quit"), ("Esc", "back")],
+                ),
+                (
+                    "Panes",
+                    Color::Cyan,
+                    vec![("Tab", "next"), ("Up/Down", "scroll"), ("1-5", "views")],
+                ),
+                (
+                    "Copy",
+                    Color::Green,
+                    vec![("Ctrl+S", "SQL"), ("Ctrl+E", "plan"), ("w", "save")],
+                ),
+            ],
+            area.width.saturating_sub(2),
+        );
 
         let status = Paragraph::new(vec![status_line])
             .block(Block::default().borders(Borders::ALL).title("Controls"));
@@ -3040,11 +3313,8 @@ impl ResultsState {
 
         f.render_widget(chart, area);
     }
-}
 
-#[async_trait]
-impl AppState for ResultsState {
-    fn ui(&mut self, f: &mut Frame, _app: &App) {
+    fn render(&mut self, f: &mut Frame) {
         let area = f.area();
         let detail_fp = match &self.view_mode {
             ViewMode::Detail {
@@ -3082,8 +3352,29 @@ impl AppState for ResultsState {
             self.render_results_screen(f, area);
         }
     }
+}
+
+#[async_trait]
+impl AppState for ResultsState {
+    fn ui(&mut self, f: &mut Frame, _app: &App) {
+        self.render(f);
+        if let Some(scroll) = &mut self.help_scroll {
+            help::render(f, f.area(), &self.notices, scroll);
+        }
+    }
 
     async fn process_key(&mut self, key_event: KeyEvent, _app: &mut App) -> StateChange {
+        if let Some(scroll) = &mut self.help_scroll {
+            match key_event.code {
+                KeyCode::Up | KeyCode::PageUp => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::PageDown => *scroll = scroll.saturating_add(1),
+                KeyCode::Null => {}
+                // Any other key closes the popup and does nothing else.
+                _ => self.help_scroll = None,
+            }
+            return StateChange::Keep;
+        }
+
         let detail_fp = match &self.view_mode {
             ViewMode::Detail {
                 query_fingerprint, ..
@@ -3118,6 +3409,20 @@ impl AppState for ResultsState {
                 KeyCode::Esc | KeyCode::Backspace => {
                     // Return to list view
                     self.switch_to_list_view();
+                    StateChange::Keep
+                }
+                KeyCode::Char('?') => {
+                    self.help_scroll = Some(0);
+                    StateChange::Keep
+                }
+                KeyCode::Char('w') => {
+                    self.save_query(&fp);
+                    StateChange::Keep
+                }
+                KeyCode::Tab => {
+                    if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
+                        detail_view.focus_next_pane();
+                    }
                     StateChange::Keep
                 }
                 // Tab navigation
@@ -3162,40 +3467,26 @@ impl AppState for ResultsState {
                     StateChange::Keep
                 }
                 // Scrolling
-                KeyCode::Up => {
+                code => {
                     if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
-                        detail_view.analysis_scroll = detail_view.analysis_scroll.saturating_sub(1);
+                        match code {
+                            KeyCode::Up => detail_view.scroll_by(-1),
+                            KeyCode::Down => detail_view.scroll_by(1),
+                            KeyCode::PageUp => detail_view.scroll_by(-10),
+                            KeyCode::PageDown => detail_view.scroll_by(10),
+                            KeyCode::Left if detail_view.focused_pane == DetailPane::Plan => {
+                                detail_view.plan_horizontal_scroll =
+                                    detail_view.plan_horizontal_scroll.saturating_sub(4);
+                            }
+                            KeyCode::Right if detail_view.focused_pane == DetailPane::Plan => {
+                                detail_view.plan_horizontal_scroll =
+                                    detail_view.plan_horizontal_scroll.saturating_add(4);
+                            }
+                            _ => {}
+                        }
                     }
                     StateChange::Keep
                 }
-                KeyCode::Down => {
-                    if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
-                        let next = detail_view.analysis_scroll.saturating_add(1);
-                        detail_view.analysis_scroll = match detail_view.analysis_max_scroll {
-                            Some(max) => next.min(max),
-                            None => next,
-                        };
-                    }
-                    StateChange::Keep
-                }
-                KeyCode::PageUp => {
-                    if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
-                        detail_view.analysis_scroll =
-                            detail_view.analysis_scroll.saturating_sub(10);
-                    }
-                    StateChange::Keep
-                }
-                KeyCode::PageDown => {
-                    if let ViewMode::Detail { detail_view, .. } = &mut self.view_mode {
-                        let next = detail_view.analysis_scroll.saturating_add(10);
-                        detail_view.analysis_scroll = match detail_view.analysis_max_scroll {
-                            Some(max) => next.min(max),
-                            None => next,
-                        };
-                    }
-                    StateChange::Keep
-                }
-                _ => StateChange::Keep,
             }
         } else {
             self.process_list_key(key_event)
@@ -3360,6 +3651,7 @@ mod tests {
             metadata: None,
             regression_analysis: None,
             plan_analysis: None,
+            imported_fingerprint: None,
         }
     }
 
@@ -3451,6 +3743,52 @@ mod tests {
         assert!(text.contains("Database"), "{text}");
         assert!(text.contains("shop"), "{text}");
         assert!(text.contains(UNKNOWN_DATABASE), "{text}");
+    }
+
+    // ─── Layout ───────────────────────────────────────────────────────────────
+
+    fn render_screen(state: &mut ResultsState, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| state.render(f)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn the_query_column_keeps_its_width_and_the_sorted_column_stays() {
+        let titles = |available, sorted| {
+            let columns = visible_stat_columns(available, sorted);
+            columns.iter().map(|c| c.title).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles(100, SortOrder::Count),
+            ["Count", "Mean", "Min", "Max", "StdDev"]
+        );
+        assert_eq!(titles(60, SortOrder::Count), ["Count", "Mean", "Max"]);
+        assert_eq!(titles(40, SortOrder::StdDev), ["Count", "Mean", "StdDev"]);
+        assert_eq!(titles(70, SortOrder::P99), ["Count", "Mean", "Max", "P99"]);
+    }
+
+    #[test]
+    fn an_80x24_terminal_shows_query_text_and_the_help_key() {
+        let mut state = build_three_query_state();
+        let screen = render_screen(&mut state, 80, 24);
+        let row = screen.lines().find(|l| l.contains("50.00")).unwrap();
+        assert!(row.contains("SELECT"), "{screen}");
+        assert!(screen.contains("?(help) q(quit)"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn the_help_popup_opens_and_any_key_closes_it() {
+        let mut state = build_three_query_state();
+        let mut app = App::new();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        state.process_key(key('?'), &mut app).await;
+        assert!(state.help_scroll.is_some());
+        // `q` closes the popup instead of the program.
+        let change = state.process_key(key('q'), &mut app).await;
+        assert!(matches!(change, StateChange::Keep));
+        assert!(state.help_scroll.is_none());
     }
 
     // ─── Sort Logic ───────────────────────────────────────────────────────────

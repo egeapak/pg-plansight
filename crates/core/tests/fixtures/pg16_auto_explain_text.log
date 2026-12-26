@@ -1,0 +1,395 @@
+2026-12-26 12:43:56.312 UTC [6793] LOG:  starting PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit
+2026-12-26 12:43:56.313 UTC [6793] LOG:  listening on IPv4 address "127.0.0.1", port 5544
+2026-12-26 12:43:56.313 UTC [6793] LOG:  listening on Unix socket "/tmp/pg/.s.PGSQL.5544"
+2026-12-26 12:43:56.319 UTC [6796] LOG:  database system was shut down at 2026-12-26 12:43:56 UTC
+2026-12-26 12:43:56.322 UTC [6793] LOG:  database system is ready to accept connections
+2026-12-26 12:43:58.420 UTC [6858] postgres@postgres LOG:  duration: 0.072 ms  plan:
+	Query Text: select version()
+	Result  (cost=0.00..0.01 rows=1 width=32) (actual time=0.065..0.065 rows=1 loops=1)
+2026-12-26 12:44:16.052 UTC [7356] postgres@postgres LOG:  duration: 45.725 ms  plan:
+	Query Text: insert into users(name,email,active) select 'n'||g, 'e'||g||'@x.com', g%2=0 from generate_series(1,20000) g;
+	Insert on users  (cost=0.00..800.00 rows=0 width=0) (actual time=45.721..45.723 rows=0 loops=1)
+	  Buffers: shared hit=79983 read=1 dirtied=214 written=216
+	  ->  Function Scan on generate_series g  (cost=0.00..800.00 rows=20000 width=77) (actual time=1.374..12.980 rows=20000 loops=1)
+	        Buffers: shared hit=20011
+2026-12-26 12:44:16.558 UTC [7356] postgres@postgres LOG:  duration: 502.499 ms  plan:
+	Query Text: insert into orders(user_id,total,status,sorted_limit) select g%20000+1, g*1.5, case when g%10=0 then 'open' else 'done' end, g from generate_series(1,200000) g;
+	Insert on orders  (cost=0.00..6500.00 rows=0 width=0) (actual time=502.494..502.496 rows=0 loops=1)
+	  Buffers: shared hit=753370 read=1 dirtied=2124 written=2125, temp read=342 written=342
+	  ->  Function Scan on generate_series g  (cost=0.00..6500.00 rows=200000 width=84) (actual time=15.835..153.169 rows=200000 loops=1)
+	        Buffers: shared hit=200011, temp read=342 written=342
+2026-12-26 12:44:16.621 UTC [7356] postgres@postgres LOG:  duration: 1.666 ms  plan:
+	Query Text: insert into user_limits select g,g from generate_series(1,1000) g;
+	Insert on user_limits  (cost=0.00..10.00 rows=0 width=0) (actual time=1.664..1.665 rows=0 loops=1)
+	  Buffers: shared hit=2616 read=1 dirtied=10 written=12
+	  ->  Function Scan on generate_series g  (cost=0.00..10.00 rows=1000 width=8) (actual time=0.059..0.142 rows=1000 loops=1)
+2026-12-26 12:44:16.876 UTC [7356] postgres@postgres LOG:  duration: 74.178 ms  plan:
+	Query Text: select count(*) from users u left join orders o on o.user_id=u.id where u.active;
+	Aggregate  (cost=6473.11..6473.12 rows=1 width=8) (actual time=74.163..74.167 rows=1 loops=1)
+	  Buffers: shared hit=1729, temp read=546 written=546
+	  ->  Hash Right Join  (cost=522.00..6223.11 rows=100000 width=0) (actual time=3.427..68.422 rows=100000 loops=1)
+	        Hash Cond: (o.user_id = u.id)
+	        Buffers: shared hit=1729, temp read=546 written=546
+	        ->  Seq Scan on orders o  (cost=0.00..3572.00 rows=200000 width=4) (actual time=0.004..20.068 rows=200000 loops=1)
+	              Buffers: shared hit=1572
+	        ->  Hash  (cost=357.00..357.00 rows=10000 width=4) (actual time=3.372..3.373 rows=10000 loops=1)
+	              Buckets: 4096  Batches: 8  Memory Usage: 77kB
+	              Buffers: shared hit=157, temp written=21
+	              ->  Seq Scan on users u  (cost=0.00..357.00 rows=10000 width=4) (actual time=0.009..1.999 rows=10000 loops=1)
+	                    Filter: active
+	                    Rows Removed by Filter: 10000
+	                    Buffers: shared hit=157
+2026-12-26 12:44:16.907 UTC [7356] postgres@postgres LOG:  duration: 28.169 ms  plan:
+	Query Text: select count(*) from users u where exists (select 1 from orders o where o.user_id=u.id and o.status='open');
+	Aggregate  (cost=6445.77..6445.78 rows=1 width=8) (actual time=28.156..28.159 rows=1 loops=1)
+	  Buffers: shared hit=1729, temp read=122 written=122
+	  ->  Hash Semi Join  (cost=4403.16..6395.82 rows=19980 width=0) (actual time=20.701..28.040 rows=2000 loops=1)
+	        Hash Cond: (u.id = o.user_id)
+	        Buffers: shared hit=1729, temp read=122 written=122
+	        ->  Seq Scan on users u  (cost=0.00..357.00 rows=20000 width=4) (actual time=0.006..2.242 rows=20000 loops=1)
+	              Buffers: shared hit=157
+	        ->  Hash  (cost=4072.00..4072.00 rows=20173 width=4) (actual time=20.566..20.567 rows=20000 loops=1)
+	              Buckets: 4096  Batches: 16  Memory Usage: 73kB
+	              Buffers: shared hit=1572, temp written=47
+	              ->  Seq Scan on orders o  (cost=0.00..4072.00 rows=20173 width=4) (actual time=0.007..17.706 rows=20000 loops=1)
+	                    Filter: (status = 'open'::text)
+	                    Rows Removed by Filter: 180000
+	                    Buffers: shared hit=1572
+2026-12-26 12:44:16.933 UTC [7356] postgres@postgres LOG:  duration: 24.996 ms  plan:
+	Query Text: select count(*) from users u where not exists (select 1 from orders o where o.user_id=u.id and o.status='nope');
+	Aggregate  (cost=4731.50..4731.51 rows=1 width=8) (actual time=24.983..24.986 rows=1 loops=1)
+	  Buffers: shared hit=1729
+	  ->  Hash Anti Join  (cost=4072.01..4681.50 rows=19999 width=0) (actual time=19.742..23.814 rows=20000 loops=1)
+	        Hash Cond: (u.id = o.user_id)
+	        Buffers: shared hit=1729
+	        ->  Seq Scan on users u  (cost=0.00..357.00 rows=20000 width=4) (actual time=0.006..1.604 rows=20000 loops=1)
+	              Buffers: shared hit=157
+	        ->  Hash  (cost=4072.00..4072.00 rows=1 width=4) (actual time=19.730..19.731 rows=0 loops=1)
+	              Buckets: 1024  Batches: 1  Memory Usage: 8kB
+	              Buffers: shared hit=1572
+	              ->  Seq Scan on orders o  (cost=0.00..4072.00 rows=1 width=4) (actual time=19.729..19.729 rows=0 loops=1)
+	                    Filter: (status = 'nope'::text)
+	                    Rows Removed by Filter: 200000
+	                    Buffers: shared hit=1572
+2026-12-26 12:44:16.983 UTC [7356] postgres@postgres LOG:  duration: 47.435 ms  plan:
+	Query Text: select status, count(*), sum(total) from orders group by status;
+	Finalize GroupAggregate  (cost=4630.87..4631.14 rows=2 width=45) (actual time=44.051..47.366 rows=2 loops=1)
+	  Group Key: status
+	  Buffers: shared hit=1580
+	  ->  Gather Merge  (cost=4630.87..4631.10 rows=2 width=45) (actual time=44.038..47.348 rows=4 loops=1)
+	        Workers Planned: 1
+	        Workers Launched: 1
+	        Buffers: shared hit=1580
+	        ->  Sort  (cost=3630.86..3630.86 rows=2 width=45) (actual time=36.454..36.456 rows=2 loops=2)
+	              Sort Key: status
+	              Sort Method: quicksort  Memory: 25kB
+	              Buffers: shared hit=1580
+	              Worker 0:  Sort Method: quicksort  Memory: 25kB
+	              ->  Partial HashAggregate  (cost=3630.82..3630.85 rows=2 width=45) (actual time=36.430..36.432 rows=2 loops=2)
+	                    Group Key: status
+	                    Batches: 1  Memory Usage: 24kB
+	                    Buffers: shared hit=1572
+	                    Worker 0:  Batches: 1  Memory Usage: 24kB
+	                    ->  Parallel Seq Scan on orders  (cost=0.00..2748.47 rows=117647 width=12) (actual time=0.010..10.454 rows=100000 loops=2)
+	                          Buffers: shared hit=1572
+2026-12-26 12:44:17.071 UTC [7356] postgres@postgres LOG:  duration: 86.505 ms  plan:
+	Query Text: select user_id, count(*) from orders group by user_id order by 2 desc limit 5;
+	Limit  (cost=11701.88..11701.90 rows=5 width=12) (actual time=86.485..86.488 rows=5 loops=1)
+	  Buffers: shared hit=200003 read=228
+	  ->  Sort  (cost=11701.88..11751.83 rows=19980 width=12) (actual time=86.483..86.484 rows=5 loops=1)
+	        Sort Key: (count(*)) DESC
+	        Sort Method: top-N heapsort  Memory: 25kB
+	        Buffers: shared hit=200003 read=228
+	        ->  GroupAggregate  (cost=0.29..11370.02 rows=19980 width=12) (actual time=0.028..84.074 rows=20000 loops=1)
+	              Group Key: user_id
+	              Buffers: shared hit=200003 read=228
+	              ->  Index Only Scan using orders_user_idx on orders  (cost=0.29..10170.22 rows=200000 width=4) (actual time=0.011..65.831 rows=200000 loops=1)
+	                    Heap Fetches: 200000
+	                    Buffers: shared hit=200003 read=228
+2026-12-26 12:44:17.211 UTC [7356] postgres@postgres LOG:  duration: 139.560 ms  plan:
+	Query Text: select * from orders order by total desc offset 199990;
+	Limit  (cost=35638.68..35638.68 rows=1 width=32) (actual time=139.199..139.253 rows=10 loops=1)
+	  Buffers: shared hit=1608, temp read=3389 written=3680
+	  ->  Gather Merge  (cost=22109.27..35638.68 rows=117647 width=32) (actual time=75.010..133.040 rows=200000 loops=1)
+	        Workers Planned: 1
+	        Workers Launched: 1
+	        Buffers: shared hit=1608, temp read=3389 written=3680
+	        ->  Sort  (cost=21109.26..21403.38 rows=117647 width=32) (actual time=64.682..80.673 rows=100000 loops=2)
+	              Sort Key: total DESC
+	              Sort Method: external merge  Disk: 5528kB
+	              Buffers: shared hit=1608, temp read=3389 written=3680
+	              Worker 0:  Sort Method: external merge  Disk: 3600kB
+	              ->  Parallel Seq Scan on orders  (cost=0.00..2748.47 rows=117647 width=32) (actual time=0.008..7.900 rows=100000 loops=2)
+	                    Buffers: shared hit=1572
+2026-12-26 12:44:17.228 UTC [7356] postgres@postgres LOG:  duration: 16.300 ms  plan:
+	Query Text: select * from orders where total = 1234.5;
+	Seq Scan on orders  (cost=0.00..4072.00 rows=1 width=32) (actual time=0.069..16.293 rows=1 loops=1)
+	  Filter: (total = 1234.5)
+	  Rows Removed by Filter: 199999
+	  Buffers: shared hit=1572
+2026-12-26 12:44:17.249 UTC [7356] postgres@postgres LOG:  duration: 20.942 ms  plan:
+	Query Text: select count(*) from orders where created > timestamp '2020-01-01 00:00:00';
+	Finalize Aggregate  (cost=4336.82..4336.83 rows=1 width=8) (actual time=19.229..20.931 rows=1 loops=1)
+	  Buffers: shared hit=1572
+	  ->  Gather  (cost=4336.71..4336.82 rows=1 width=8) (actual time=19.145..20.924 rows=2 loops=1)
+	        Workers Planned: 1
+	        Workers Launched: 1
+	        Buffers: shared hit=1572
+	        ->  Partial Aggregate  (cost=3336.71..3336.72 rows=1 width=8) (actual time=17.790..17.791 rows=1 loops=2)
+	              Buffers: shared hit=1572
+	              ->  Parallel Seq Scan on orders  (cost=0.00..3042.59 rows=117647 width=0) (actual time=0.010..11.608 rows=100000 loops=2)
+	                    Filter: (created > '2020-01-01 00:00:00'::timestamp without time zone)
+	                    Buffers: shared hit=1572
+2026-12-26 12:44:17.275 UTC [7356] postgres@postgres LOG:  duration: 25.173 ms  plan:
+	Query Text: select count(*) from orders where created > timestamp '2021-02-02 00:00:00';
+	Finalize Aggregate  (cost=4336.82..4336.83 rows=1 width=8) (actual time=22.656..25.163 rows=1 loops=1)
+	  Buffers: shared hit=1572
+	  ->  Gather  (cost=4336.71..4336.82 rows=1 width=8) (actual time=22.516..25.155 rows=2 loops=1)
+	        Workers Planned: 1
+	        Workers Launched: 1
+	        Buffers: shared hit=1572
+	        ->  Partial Aggregate  (cost=3336.71..3336.72 rows=1 width=8) (actual time=21.146..21.147 rows=1 loops=2)
+	              Buffers: shared hit=1572
+	              ->  Parallel Seq Scan on orders  (cost=0.00..3042.59 rows=117647 width=0) (actual time=0.011..15.840 rows=100000 loops=2)
+	                    Filter: (created > '2021-02-02 00:00:00'::timestamp without time zone)
+	                    Buffers: shared hit=1572
+2026-12-26 12:44:17.302 UTC [7356] postgres@postgres LOG:  duration: 26.600 ms  plan:
+	Query Text: select count(*) from orders where total > -5;
+	Finalize Aggregate  (cost=4336.79..4336.80 rows=1 width=8) (actual time=24.276..26.590 rows=1 loops=1)
+	  Buffers: shared hit=1572
+	  ->  Gather  (cost=4336.68..4336.79 rows=1 width=8) (actual time=24.168..26.583 rows=2 loops=1)
+	        Workers Planned: 1
+	        Workers Launched: 1
+	        Buffers: shared hit=1572
+	        ->  Partial Aggregate  (cost=3336.68..3336.69 rows=1 width=8) (actual time=22.679..22.679 rows=1 loops=2)
+	              Buffers: shared hit=1572
+	              ->  Parallel Seq Scan on orders  (cost=0.00..3042.59 rows=117635 width=0) (actual time=0.010..17.327 rows=100000 loops=2)
+	                    Filter: (total > '-5'::numeric)
+	                    Buffers: shared hit=1572
+2026-12-26 12:44:17.321 UTC [7356] postgres@postgres LOG:  duration: 18.798 ms  plan:
+	Query Text: select count(*) from orders where total > 5;
+	Finalize Aggregate  (cost=4336.79..4336.80 rows=1 width=8) (actual time=17.155..18.791 rows=1 loops=1)
+	  Buffers: shared hit=1572
+	  ->  Gather  (cost=4336.68..4336.79 rows=1 width=8) (actual time=17.046..18.784 rows=2 loops=1)
+	        Workers Planned: 1
+	        Workers Launched: 1
+	        Buffers: shared hit=1572
+	        ->  Partial Aggregate  (cost=3336.68..3336.69 rows=1 width=8) (actual time=15.716..15.717 rows=1 loops=2)
+	              Buffers: shared hit=1572
+	              ->  Parallel Seq Scan on orders  (cost=0.00..3042.59 rows=117635 width=0) (actual time=0.009..11.673 rows=99998 loops=2)
+	                    Filter: (total > '5'::numeric)
+	                    Rows Removed by Filter: 2
+	                    Buffers: shared hit=1572
+2026-12-26 12:44:17.324 UTC [7356] postgres@postgres LOG:  duration: 0.052 ms  plan:
+	Query Text: update user_limits set lim = lim + 1 where id = 5;
+	Update on user_limits  (cost=0.28..8.29 rows=0 width=0) (actual time=0.051..0.051 rows=0 loops=1)
+	  Buffers: shared hit=10
+	  ->  Index Scan using user_limits_pkey on user_limits  (cost=0.28..8.29 rows=1 width=10) (actual time=0.012..0.012 rows=1 loops=1)
+	        Index Cond: (id = 5)
+	        Buffers: shared hit=3
+2026-12-26 12:44:17.324 UTC [7356] postgres@postgres LOG:  duration: 0.030 ms  plan:
+	Query Text: prepare p1(int) as select * from orders where user_id = $1;
+	Query Parameters: $1 = '42'
+	Bitmap Heap Scan on orders  (cost=4.37..42.10 rows=10 width=32) (actual time=0.015..0.027 rows=10 loops=1)
+	  Recheck Cond: (user_id = 42)
+	  Heap Blocks: exact=10
+	  Buffers: shared hit=12
+	  ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..4.37 rows=10 width=0) (actual time=0.010..0.010 rows=10 loops=1)
+	        Index Cond: (user_id = 42)
+	        Buffers: shared hit=2
+2026-12-26 12:44:17.324 UTC [7356] postgres@postgres LOG:  duration: 0.009 ms  plan:
+	Query Text: prepare p1(int) as select * from orders where user_id = $1;
+	Query Parameters: $1 = '43'
+	Bitmap Heap Scan on orders  (cost=4.37..42.10 rows=10 width=32) (actual time=0.004..0.008 rows=10 loops=1)
+	  Recheck Cond: (user_id = 43)
+	  Heap Blocks: exact=10
+	  Buffers: shared hit=12
+	  ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..4.37 rows=10 width=0) (actual time=0.002..0.002 rows=10 loops=1)
+	        Index Cond: (user_id = 43)
+	        Buffers: shared hit=2
+2026-12-26 12:44:17.324 UTC [7356] postgres@postgres LOG:  duration: 0.007 ms  plan:
+	Query Text: prepare p1(int) as select * from orders where user_id = $1;
+	Query Parameters: $1 = '44'
+	Bitmap Heap Scan on orders  (cost=4.37..42.10 rows=10 width=32) (actual time=0.003..0.006 rows=10 loops=1)
+	  Recheck Cond: (user_id = 44)
+	  Heap Blocks: exact=10
+	  Buffers: shared hit=12
+	  ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..4.37 rows=10 width=0) (actual time=0.001..0.001 rows=10 loops=1)
+	        Index Cond: (user_id = 44)
+	        Buffers: shared hit=2
+2026-12-26 12:44:17.324 UTC [7356] postgres@postgres LOG:  duration: 0.018 ms  plan:
+	Query Text: prepare p2(int, text) as select count(*) from orders where user_id = $1 and status = $2;
+	Query Parameters: $1 = '1', $2 = 'open'
+	Aggregate  (cost=42.13..42.14 rows=1 width=8) (actual time=0.018..0.018 rows=1 loops=1)
+	  Buffers: shared hit=12
+	  ->  Bitmap Heap Scan on orders  (cost=4.37..42.13 rows=1 width=0) (actual time=0.007..0.015 rows=10 loops=1)
+	        Recheck Cond: (user_id = 1)
+	        Filter: (status = 'open'::text)
+	        Heap Blocks: exact=10
+	        Buffers: shared hit=12
+	        ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..4.37 rows=10 width=0) (actual time=0.004..0.004 rows=10 loops=1)
+	              Index Cond: (user_id = 1)
+	              Buffers: shared hit=2
+2026-12-26 12:44:17.325 UTC [7356] postgres@postgres LOG:  duration: 0.010 ms  plan:
+	Query Text: prepare p2(int, text) as select count(*) from orders where user_id = $1 and status = $2;
+	Query Parameters: $1 = '2', $2 = 'done'
+	Aggregate  (cost=42.15..42.16 rows=1 width=8) (actual time=0.009..0.009 rows=1 loops=1)
+	  Buffers: shared hit=12
+	  ->  Bitmap Heap Scan on orders  (cost=4.37..42.13 rows=9 width=0) (actual time=0.004..0.008 rows=10 loops=1)
+	        Recheck Cond: (user_id = 2)
+	        Filter: (status = 'done'::text)
+	        Heap Blocks: exact=10
+	        Buffers: shared hit=12
+	        ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..4.37 rows=10 width=0) (actual time=0.002..0.002 rows=10 loops=1)
+	              Index Cond: (user_id = 2)
+	              Buffers: shared hit=2
+2026-12-26 12:44:17.325 UTC [7356] postgres@postgres LOG:  duration: 0.235 ms  plan:
+	Query Text: select count(*) from users u join orders o on o.user_id=u.id where u.id < 50;
+	Aggregate  (cost=1899.64..1899.65 rows=1 width=8) (actual time=0.233..0.233 rows=1 loops=1)
+	  Buffers: shared hit=591
+	  ->  Nested Loop  (cost=0.58..1898.41 rows=490 width=0) (actual time=0.006..0.212 rows=490 loops=1)
+	        Buffers: shared hit=591
+	        ->  Index Only Scan using users_pkey on users u  (cost=0.29..9.14 rows=49 width=4) (actual time=0.003..0.008 rows=49 loops=1)
+	              Index Cond: (id < 50)
+	              Heap Fetches: 49
+	              Buffers: shared hit=3
+	        ->  Index Only Scan using orders_user_idx on orders o  (cost=0.29..38.46 rows=10 width=4) (actual time=0.002..0.003 rows=10 loops=49)
+	              Index Cond: (user_id = u.id)
+	              Heap Fetches: 490
+	              Buffers: shared hit=588
+2026-12-26 12:44:17.364 UTC [7356] postgres@postgres LOG:  duration: 32.504 ms  plan:
+	Query Text: with c as materialized (select user_id, sum(total) t from orders group by user_id) select * from c where t > (select avg(total) from orders) limit 3;
+	Limit  (cost=15491.99..15492.19 rows=3 width=36) (actual time=32.471..32.496 rows=3 loops=1)
+	  Buffers: shared hit=1605
+	  CTE c
+	    ->  GroupAggregate  (cost=0.29..11419.97 rows=19980 width=36) (actual time=0.024..0.044 rows=3 loops=1)
+	          Group Key: orders.user_id
+	          Buffers: shared hit=33
+	          ->  Index Scan using orders_user_idx on orders  (cost=0.29..10170.22 rows=200000 width=11) (actual time=0.008..0.031 rows=31 loops=1)
+	                Buffers: shared hit=33
+	  InitPlan 2 (returns $1)
+	    ->  Aggregate  (cost=4072.00..4072.01 rows=1 width=32) (actual time=32.439..32.439 rows=1 loops=1)
+	          Buffers: shared hit=1572
+	          ->  Seq Scan on orders orders_1  (cost=0.00..3572.00 rows=200000 width=7) (actual time=0.004..15.203 rows=200000 loops=1)
+	                Buffers: shared hit=1572
+	  ->  CTE Scan on c  (cost=0.00..449.55 rows=6660 width=36) (actual time=32.471..32.493 rows=3 loops=1)
+	        Filter: (t > $1)
+	        Buffers: shared hit=1605
+2026-12-26 12:44:17.364 UTC [7356] postgres@postgres LOG:  duration: 0.048 ms  plan:
+	Query Text: select id, (select count(*) from orders o where o.user_id=u.id) from users u where id<5;
+	Index Only Scan using users_pkey on users u  (cost=0.29..176.92 rows=4 width=12) (actual time=0.025..0.046 rows=4 loops=1)
+	  Index Cond: (id < 5)
+	  Heap Fetches: 4
+	  Buffers: shared hit=51
+	  SubPlan 1
+	    ->  Aggregate  (cost=42.13..42.14 rows=1 width=8) (actual time=0.010..0.010 rows=1 loops=4)
+	          Buffers: shared hit=48
+	          ->  Bitmap Heap Scan on orders o  (cost=4.37..42.10 rows=10 width=0) (actual time=0.004..0.008 rows=10 loops=4)
+	                Recheck Cond: (user_id = u.id)
+	                Heap Blocks: exact=40
+	                Buffers: shared hit=48
+	                ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..4.37 rows=10 width=0) (actual time=0.003..0.003 rows=10 loops=4)
+	                      Index Cond: (user_id = u.id)
+	                      Buffers: shared hit=8
+2026-12-26 12:44:17.364 UTC [7356] postgres@postgres LOG:  duration: 0.014 ms  plan:
+	Query Text: select count(*) from orders where user_id in (1,2,3);
+	Aggregate  (cost=121.17..121.18 rows=1 width=8) (actual time=0.012..0.012 rows=1 loops=1)
+	  Buffers: shared hit=17
+	  ->  Bitmap Heap Scan on orders  (cost=13.12..121.10 rows=30 width=0) (actual time=0.005..0.010 rows=30 loops=1)
+	        Recheck Cond: (user_id = ANY ('{1,2,3}'::integer[]))
+	        Heap Blocks: exact=11
+	        Buffers: shared hit=17
+	        ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..13.11 rows=30 width=0) (actual time=0.003..0.003 rows=30 loops=1)
+	              Index Cond: (user_id = ANY ('{1,2,3}'::integer[]))
+	              Buffers: shared hit=6
+2026-12-26 12:44:17.365 UTC [7356] postgres@postgres LOG:  duration: 0.014 ms  plan:
+	Query Text: select count(*) from orders where user_id in (1,2,3,4,5);
+	Aggregate  (cost=196.05..196.06 rows=1 width=8) (actual time=0.013..0.013 rows=1 loops=1)
+	  Buffers: shared hit=21
+	  ->  Bitmap Heap Scan on orders  (cost=21.86..195.92 rows=50 width=0) (actual time=0.005..0.011 rows=50 loops=1)
+	        Recheck Cond: (user_id = ANY ('{1,2,3,4,5}'::integer[]))
+	        Heap Blocks: exact=11
+	        Buffers: shared hit=21
+	        ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..21.85 rows=50 width=0) (actual time=0.003..0.003 rows=50 loops=1)
+	              Index Cond: (user_id = ANY ('{1,2,3,4,5}'::integer[]))
+	              Buffers: shared hit=10
+2026-12-26 12:44:17.366 UTC [7356] postgres@postgres LOG:  duration: 1.163 ms  plan:
+	Query Text: select count(*) from users where name = any(
+	'{a,b}'::text[]
+	);
+	Aggregate  (cost=407.00..407.01 rows=1 width=8) (actual time=1.160..1.161 rows=1 loops=1)
+	  Buffers: shared hit=157
+	  ->  Seq Scan on users  (cost=0.00..407.00 rows=2 width=0) (actual time=1.159..1.159 rows=0 loops=1)
+	        Filter: (name = ANY ('{a,b}'::text[]))
+	        Rows Removed by Filter: 20000
+	        Buffers: shared hit=157
+2026-12-26 12:44:17.368 UTC [7356] postgres@postgres LOG:  duration: 1.950 ms  plan:
+	Query Text: select '
+	{"a": 1}
+	'::jsonb, count(*) from users;
+	Aggregate  (cost=407.00..407.01 rows=1 width=40) (actual time=1.945..1.945 rows=1 loops=1)
+	  Buffers: shared hit=157
+	  ->  Seq Scan on users  (cost=0.00..357.00 rows=20000 width=0) (actual time=0.002..1.151 rows=20000 loops=1)
+	        Buffers: shared hit=157
+2026-12-26 12:44:17.383 UTC [7356] postgres@postgres LOG:  duration: 15.141 ms  plan:
+	Query Text: select count(*) from orders where status='open';
+	Finalize Aggregate  (cost=2634.69..2634.70 rows=1 width=8) (actual time=15.090..15.135 rows=1 loops=1)
+	  Buffers: shared hit=1572
+	  ->  Gather  (cost=2634.68..2634.69 rows=2 width=8) (actual time=8.263..15.127 rows=3 loops=1)
+	        Workers Planned: 2
+	        Workers Launched: 2
+	        Buffers: shared hit=1572
+	        ->  Partial Aggregate  (cost=2634.68..2634.69 rows=1 width=8) (actual time=3.822..3.822 rows=1 loops=3)
+	              Buffers: shared hit=1572
+	              ->  Parallel Seq Scan on orders  (cost=0.00..2613.67 rows=8405 width=0) (actual time=0.006..3.553 rows=6667 loops=3)
+	                    Filter: (status = 'open'::text)
+	                    Rows Removed by Filter: 60000
+	                    Buffers: shared hit=1572
+2026-12-26 12:44:17.423 UTC [7356] postgres@postgres LOG:  duration: 39.773 ms  plan:
+	Query Text: select o.status, count(*) from orders o join users u on u.id=o.user_id group by o.status;
+	Finalize GroupAggregate  (cost=4265.34..4265.43 rows=2 width=13) (actual time=38.058..39.751 rows=2 loops=1)
+	  Group Key: o.status
+	  Buffers: shared hit=1773, temp read=897 written=1076
+	  ->  Gather Merge  (cost=4265.34..4265.39 rows=4 width=13) (actual time=38.052..39.742 rows=6 loops=1)
+	        Workers Planned: 2
+	        Workers Launched: 2
+	        Buffers: shared hit=1773, temp read=897 written=1076
+	        ->  Sort  (cost=4265.32..4265.32 rows=2 width=13) (actual time=36.205..36.208 rows=2 loops=3)
+	              Sort Key: o.status
+	              Sort Method: quicksort  Memory: 25kB
+	              Buffers: shared hit=1773, temp read=897 written=1076
+	              Worker 0:  Sort Method: quicksort  Memory: 25kB
+	              Worker 1:  Sort Method: quicksort  Memory: 25kB
+	              ->  Partial HashAggregate  (cost=4265.29..4265.31 rows=2 width=13) (actual time=36.187..36.190 rows=2 loops=3)
+	                    Group Key: o.status
+	                    Batches: 1  Memory Usage: 24kB
+	                    Buffers: shared hit=1757, temp read=897 written=1076
+	                    Worker 0:  Batches: 1  Memory Usage: 24kB
+	                    Worker 1:  Batches: 1  Memory Usage: 24kB
+	                    ->  Parallel Hash Join  (cost=377.50..3848.62 rows=83333 width=5) (actual time=22.500..29.075 rows=66667 loops=3)
+	                          Hash Cond: (o.user_id = u.id)
+	                          Buffers: shared hit=1757, temp read=897 written=1076
+	                          ->  Parallel Seq Scan on orders o  (cost=0.00..2405.33 rows=83333 width=9) (actual time=0.013..5.602 rows=66667 loops=3)
+	                                Buffers: shared hit=1572
+	                          ->  Parallel Hash  (cost=240.33..240.33 rows=8333 width=4) (actual time=2.636..2.637 rows=6667 loops=3)
+	                                Buckets: 4096  Batches: 16  Memory Usage: 160kB
+	                                Buffers: shared hit=157, temp written=180
+	                                ->  Parallel Seq Scan on users u  (cost=0.00..240.33 rows=8333 width=4) (actual time=0.007..0.451 rows=6667 loops=3)
+	                                      Buffers: shared hit=157
+2026-12-26 12:44:17.430 UTC [7356] postgres@postgres LOG:  duration: 0.029 ms  plan:
+	Query Text: select count(*)        from orders where user_id = i
+	Aggregate  (cost=42.13..42.14 rows=1 width=8) (actual time=0.027..0.027 rows=1 loops=1)
+	  Buffers: shared hit=12
+	  ->  Bitmap Heap Scan on orders  (cost=4.37..42.10 rows=10 width=0) (actual time=0.013..0.025 rows=10 loops=1)
+	        Recheck Cond: (user_id = 7)
+	        Heap Blocks: exact=10
+	        Buffers: shared hit=12
+	        ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..4.37 rows=10 width=0) (actual time=0.008..0.008 rows=10 loops=1)
+	              Index Cond: (user_id = 7)
+	              Buffers: shared hit=2
+2026-12-26 12:44:17.430 UTC [7356] postgres@postgres CONTEXT:  SQL statement "select count(*)        from orders where user_id = i"
+	PL/pgSQL function f(integer) line 1 at SQL statement
+2026-12-26 12:44:17.430 UTC [7356] postgres@postgres LOG:  duration: 0.229 ms  plan:
+	Query Text: select f(7);
+	Result  (cost=0.00..0.26 rows=1 width=8) (actual time=0.226..0.226 rows=1 loops=1)
+	  Buffers: shared hit=16

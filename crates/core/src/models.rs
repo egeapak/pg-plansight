@@ -256,6 +256,10 @@ pub struct ProcessedQuery {
 
     // Phase 3: Plan Analysis Engine Results
     pub plan_analysis: Option<crate::analysis::engine::EngineResult>,
+
+    /// The fingerprint from an imported file whose query text was redacted.
+    /// It cannot be computed again, because the text that was hashed is gone.
+    pub imported_fingerprint: Option<String>,
 }
 
 impl ProcessedQuery {
@@ -263,6 +267,9 @@ impl ProcessedQuery {
     /// CLI export, the extension and the exporter. Group map keys may carry a
     /// database suffix, so ids are always taken from here.
     pub fn fingerprint(&self) -> String {
+        if let Some(imported) = &self.imported_fingerprint {
+            return imported.clone();
+        }
         format!(
             "{:016x}",
             xxhash_rust::xxh3::xxh3_64(self.normalized_query().as_bytes())

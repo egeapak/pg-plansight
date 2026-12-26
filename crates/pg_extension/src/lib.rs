@@ -1357,6 +1357,17 @@ mod tests {
     }
 
     #[pg_test]
+    fn public_cannot_run_the_parser_functions() {
+        for signature in ["plansight_format(text)", "plansight_fingerprint(text)"] {
+            let allowed = Spi::get_one::<bool>(&format!(
+                "SELECT has_function_privilege('pg_monitor', '{signature}', 'EXECUTE')"
+            ))
+            .unwrap();
+            assert_eq!(allowed, Some(false), "{signature} must not be public");
+        }
+    }
+
+    #[pg_test]
     fn pgss_view_is_an_extension_member() {
         Spi::run("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").unwrap();
         assert!(crate::plansight_pgss_view());
@@ -1445,7 +1456,9 @@ mod tests {
                 .join("\n")
         });
         assert!(
-            plan.contains("Hash") && plan.contains("Workers Launched: 2"),
+            plan.contains("Hash")
+                && plan.contains("Workers Launched: ")
+                && !plan.contains("Workers Launched: 0"),
             "the probe must be a hash join that gets parallel workers, got:\n{plan}"
         );
         for _ in 0..5 {

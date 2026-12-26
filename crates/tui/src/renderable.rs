@@ -104,6 +104,7 @@ impl Renderable for UtilityType {
         match self {
             UtilityType::Sort { .. } => "Sort".to_string(),
             UtilityType::Limit { .. } => "Limit".to_string(),
+            UtilityType::Gather { .. } => "Gather".to_string(),
             UtilityType::GatherMerge { .. } => "Gather Merge".to_string(),
             UtilityType::Materialize => "Materialize".to_string(),
             UtilityType::Memoize { .. } => "Memoize".to_string(),

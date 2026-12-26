@@ -80,7 +80,13 @@ CREATE INDEX query_histogram_bucket_idx ON plansight.query_histogram (bucket);
 CREATE TABLE plansight.ingest_offset (
     log_path    text        PRIMARY KEY,
     byte_offset bigint      NOT NULL,
-    updated_at  timestamptz NOT NULL DEFAULT now()
+    updated_at  timestamptz NOT NULL DEFAULT now(),
+    -- Set while the worker parses, cleared with the result. A worker that starts
+    -- and finds them knows that the previous one died there: attempt_end is the
+    -- end of the chunk, attempt_entry_end the end of the entry when the worker
+    -- was already reading one entry at a time.
+    attempt_end       bigint,
+    attempt_entry_end bigint
 );
 
 -- Human-friendly view that derives mean/stddev and carries the rich analysis.
