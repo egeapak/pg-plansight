@@ -42,15 +42,6 @@ pub struct LogCollector {
     drift_models: std::collections::HashMap<QueryKey, DriftModel>,
     /// FIFO insertion order for bounded eviction of `drift_models`.
     drift_model_order: std::collections::VecDeque<QueryKey>,
-    /// State not written yet; see [`LogCollector::with_deferred_state`].
-    /// `None` in the daemon, which writes state in every cycle.
-    deferred: Option<DeferredState>,
-}
-
-#[derive(Default)]
-struct DeferredState {
-    files: std::collections::HashMap<PathBuf, FileState>,
-    drift_models: std::collections::HashMap<QueryKey, [u8; DRIFT_MODEL_SERIALIZED_LEN]>,
 }
 
 /// Per-file runtime state that does not need to survive restarts.
@@ -257,7 +248,6 @@ impl LogCollector {
             slow_thresholds,
             drift_models: std::collections::HashMap::new(),
             drift_model_order: std::collections::VecDeque::new(),
-            deferred: None,
         })
     }
 
@@ -317,10 +307,6 @@ impl LogCollector {
     }
 
     async fn get_file_state_async(&self, log_path: &Path) -> Result<Option<FileState>> {
-        // Two patterns can match one file; the second must see the first read.
-        if let Some(state) = self.deferred.as_ref().and_then(|d| d.files.get(log_path)) {
-            return Ok(Some(state.clone()));
-        }
         let sm = self.state_manager.clone();
         let path = log_path.to_path_buf();
         tokio::task::spawn_blocking(move || sm.get_file_state(&path))
@@ -328,13 +314,7 @@ impl LogCollector {
             .context("SQLite get_file_state task panicked")?
     }
 
-    async fn update_file_state_async(&mut self, state: &FileState) -> Result<()> {
-        if let Some(deferred) = &mut self.deferred {
-            deferred
-                .files
-                .insert(state.file_path.clone(), state.clone());
-            return Ok(());
-        }
+    async fn update_file_state_async(&self, state: &FileState) -> Result<()> {
         let sm = self.state_manager.clone();
         let state = state.clone();
         tokio::task::spawn_blocking(move || sm.update_file_state(&state))
@@ -477,29 +457,20 @@ impl LogCollector {
         Ok(())
     }
 
-    /// Keep checkpoints and drift models in memory until
-    /// [`Self::commit_deferred_state`].
+    /// Keep checkpoints, query hashes and drift models out of the state
+    /// database until [`Self::commit_deferred_state`].
     ///
     /// For one-shot commands: their metrics are delivered by the final flush.
     /// If the process fails or is killed before that, the state database must
     /// not say that the logs were read.
-    pub fn with_deferred_state(mut self) -> Self {
-        self.deferred = Some(DeferredState::default());
-        self
+    pub fn with_deferred_state(mut self) -> Result<Self> {
+        self.state_manager = self.state_manager.staged()?;
+        Ok(self)
     }
 
     /// Write the state kept by [`Self::with_deferred_state`].
-    pub fn commit_deferred_state(&mut self) -> Result<()> {
-        let Some(deferred) = self.deferred.as_mut().map(std::mem::take) else {
-            return Ok(());
-        };
-        let files: Vec<FileState> = deferred.files.into_values().collect();
-        let models: Vec<DriftModelEntry> = deferred
-            .drift_models
-            .into_iter()
-            .map(|((hash, database), blob)| (hash, database, blob))
-            .collect();
-        self.state_manager.commit_run(&files, &models)
+    pub fn commit_deferred_state(&self) -> Result<()> {
+        self.state_manager.commit_staged()
     }
 
     async fn process_log_file(&mut self, log_path: &Path, pattern: &str) -> Result<usize> {
@@ -986,13 +957,6 @@ impl LogCollector {
                     batch_models
                         .entry(key.clone())
                         .or_insert_with(|| cached.clone());
-                } else if let Some(model) = self
-                    .deferred
-                    .as_ref()
-                    .and_then(|d| d.drift_models.get(key))
-                    .and_then(|blob| DriftModel::decode(blob).ok())
-                {
-                    batch_models.insert(key.clone(), model);
                 } else if missing_seen.insert(key.clone()) {
                     missing_keys.push(key.clone());
                 }
@@ -1042,18 +1006,10 @@ impl LogCollector {
                 });
             }
 
-            if let Some(deferred) = &mut self.deferred {
-                deferred.drift_models.extend(
-                    to_upsert
-                        .into_iter()
-                        .map(|(hash, database, blob)| ((hash, database), blob)),
-                );
-            } else {
-                let sm = self.state_manager.clone();
-                tokio::task::spawn_blocking(move || sm.upsert_drift_models(&to_upsert))
-                    .await
-                    .context("drift-model upsert batch task panicked")??;
-            }
+            let sm = self.state_manager.clone();
+            tokio::task::spawn_blocking(move || sm.upsert_drift_models(&to_upsert))
+                .await
+                .context("drift-model upsert batch task panicked")??;
 
             // Commit updated batch models into the bounded in-memory cache
             // only after SQLite persistence succeeded.
@@ -2099,7 +2055,7 @@ mod tests {
         let pattern = log.to_string_lossy().to_string();
         config.log_parsing.log_paths = vec![pattern.clone(), pattern];
         let (collector, metrics) = make_counting_collector(config, &db);
-        let mut collector = collector.with_deferred_state();
+        let mut collector = collector.with_deferred_state().unwrap();
         collector.collect_remaining_metrics().await.unwrap();
 
         let executions = metrics
@@ -2112,10 +2068,50 @@ mod tests {
         let keys = [(hash, database)];
         assert!(state.get_all_file_states().unwrap().is_empty());
         assert!(state.load_drift_models(&keys).unwrap().is_empty());
+        assert_eq!(saved_query_hashes(&state), 0);
 
         collector.commit_deferred_state().unwrap();
         assert!(state.get_all_file_states().unwrap().contains_key(&log));
         assert_eq!(state.load_drift_models(&keys).unwrap().len(), 1);
+        // The five statements differ only in a literal, so they are one query.
+        assert_eq!(saved_query_hashes(&state), 1);
+    }
+
+    fn saved_query_hashes(state: &StateManager) -> i64 {
+        state
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT count(*) FROM query_hashes", [], |r| r.get(0))?)
+            })
+            .unwrap()
+    }
+
+    /// A one-shot run steps a model that left the in-memory cache from where the
+    /// run left it, and not from the older one in the database.
+    #[tokio::test]
+    async fn deferred_drift_models_survive_eviction_from_the_cache() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut config = make_minimal_config();
+        config.metrics.max_query_cardinality = 2;
+        for name in ["a.log", "b.log"] {
+            let log = dir.path().join(name);
+            std::fs::write(&log, distinct_queries_log(5)).unwrap();
+            let pattern = log.to_string_lossy().to_string();
+            config.log_parsing.log_paths.push(pattern);
+        }
+        let (collector, metrics) = make_counting_collector(config, &db);
+        let mut collector = collector.with_deferred_state().unwrap();
+        collector.collect_metrics().await.unwrap();
+        assert_eq!(collector.drift_models.len(), 2);
+        collector.commit_deferred_state().unwrap();
+
+        let keys = metrics.execution_series.lock().unwrap().clone();
+        let state = StateManager::new(&db);
+        let models = state.load_drift_models(&keys).unwrap();
+        assert_eq!(models.len(), 5);
+        for blob in models.values() {
+            assert_eq!(DriftModel::decode(blob).unwrap().n_updates, 2);
+        }
     }
 
     /// 0 keeps the historical unbounded behaviour.
