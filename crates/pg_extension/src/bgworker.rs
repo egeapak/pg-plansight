@@ -3,9 +3,15 @@
 //!
 //! The worker reads only newly-appended bytes each tick, advancing a durable
 //! byte offset so restarts never double-count. To avoid splitting a log entry
-//! across two reads it only consumes up to the start of the *last* entry header
-//! in the new content (the trailing, possibly-incomplete entry is deferred to
-//! the next tick).
+//! across two reads it only consumes up to the start of the *last* log line in
+//! the new content (the trailing, possibly-incomplete entry is deferred to the
+//! next tick).
+//!
+//! A crash of this process restarts the whole server, so the worker must never
+//! crash twice on the same input. Before it parses a chunk it commits a marker
+//! with the chunk's position. A worker that starts and finds a marker knows that
+//! the previous one died there: it re-reads that chunk one entry at a time, and
+//! an entry that brings the server down again is skipped (see [`resume`]).
 
 use crate::aggregate::aggregate_captures;
 use crate::{capture_mode, ring, CaptureMode, GUC_DATABASE, GUC_FLUSH_INTERVAL, GUC_LOG_PATH};
@@ -13,16 +19,26 @@ use pg_plansight_core::ml::{
     DriftConfig, DriftModel, FeatureVector, SERIALIZED_LEN as DRIFT_MODEL_SERIALIZED_LEN,
 };
 use pgrx::bgworkers::{BackgroundWorker, BackgroundWorkerBuilder, SignalWakeFlags};
+use pgrx::pg_sys::panic::CaughtError;
 use pgrx::pg_sys::pg_try::PgTryBuilder;
 use pgrx::prelude::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
-use std::time::Duration;
+use std::panic::AssertUnwindSafe;
+use std::time::{Duration, Instant};
 
-/// Never read more than this many bytes from the log in a single tick, to bound
-/// the worker's transient memory. Larger backlogs drain over multiple ticks.
-const MAX_READ_BYTES: u64 = 128 * 1024 * 1024;
+/// Never hold more than this many bytes of the log in memory, to bound the
+/// worker's transient memory: a failed Rust allocation aborts the process, which
+/// restarts the server. A larger backlog is read as a series of windows.
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// First window tried when reading one entry at a time.
+const SINGLE_ENTRY_READ_BYTES: u64 = 256 * 1024;
+
+/// Longest time one tick spends on a log backlog before it returns to draining
+/// the capture ring.
+const MAX_TAIL_TIME: Duration = Duration::from_secs(10);
 
 /// Maximum number of per-query [`DriftModel`]s cached in worker-local memory
 /// (~5.5 MB max at 1,344 bytes/model). Evicted models reload cleanly from
@@ -58,6 +74,13 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
 
     log!("pg_plansight background worker started (database={db})");
 
+    let mut drain = DrainState {
+        // The counter is cumulative in shared memory; only report drops from now on.
+        last_dropped: ring::stats().2,
+        waiting_for_extension: false,
+    };
+    let mut tail = TailState::default();
+
     while BackgroundWorker::wait_latch(Some(Duration::from_secs(
         GUC_FLUSH_INTERVAL.get().max(1) as u64
     ))) {
@@ -68,55 +91,130 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
             unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
         }
 
+        let log_path = (capture_mode() == CaptureMode::Log)
+            .then(|| GUC_LOG_PATH.get())
+            .flatten()
+            .and_then(|c| c.to_str().ok().map(str::to_owned))
+            .filter(|path| !path.is_empty());
+
+        // Without the tables there is nowhere to persist to. Leave the captures
+        // in the ring: they are stored once the extension is created.
+        let mut has_attempt_columns = false;
+        if log_path.is_some() || ring::stats().0 > 0 {
+            let Some(schema) = guarded_transaction("schema check", installed_schema) else {
+                continue;
+            };
+            if !schema.has_tables {
+                if !drain.waiting_for_extension {
+                    warning!(
+                        "pg_plansight: the extension is not installed in database {db}; \
+                         nothing is stored until CREATE EXTENSION pg_plansight runs there"
+                    );
+                }
+                drain.waiting_for_extension = true;
+                continue;
+            }
+            drain.waiting_for_extension = false;
+            has_attempt_columns = schema.has_attempt_columns;
+        }
+
         // Always drain the in-process capture ring. A backend can enable hook
         // capture for just its session (capture_mode is Suset), filling the ring
         // even when the worker's own capture_mode is still off — so draining must
         // not be gated on the worker's view of capture_mode.
-        drain_hook_ring();
+        drain_hook_ring(&mut drain);
 
         // Beyond that, only log mode has worker-side work (tailing the file).
-        if capture_mode() != CaptureMode::Log {
-            continue;
-        }
-
-        let Some(path) = GUC_LOG_PATH
-            .get()
-            .and_then(|c| c.to_str().ok().map(str::to_owned))
-        else {
-            continue;
-        };
-        if path.is_empty() {
-            continue;
-        }
-
-        // Each cycle is its own transaction: the offset advances iff the stats
-        // it produced committed. A hard PG error aborts the transaction and the
-        // worker restarts (set_restart_time); a soft spi::Error is logged.
-        let start_gen = ring::drift_reset_gen();
-        match BackgroundWorker::transaction(|| flush_cycle(&path)) {
-            Ok((n, staged)) => {
-                commit_staged_drift(staged, start_gen);
-                if n > 0 {
-                    log!("pg_plansight: ingested {n} query group(s) from {path}");
-                }
+        if let Some(path) = log_path {
+            if tail_log(&path, &mut tail, has_attempt_columns) == Tail::Shutdown {
+                break;
             }
-            Err(e) => warning!("pg_plansight: flush failed: {e}"),
         }
     }
 
     log!("pg_plansight background worker exiting");
 }
 
+/// What the ring drain remembers between ticks.
+struct DrainState {
+    /// Cumulative dropped count seen last tick, to log only the new drops.
+    last_dropped: u64,
+    /// The missing-extension warning was logged and still applies.
+    waiting_for_extension: bool,
+}
+
+/// What the connected database offers. The module can be newer than the
+/// installed SQL (`ALTER EXTENSION UPDATE` not run yet) or have no SQL at all.
+struct InstalledSchema {
+    has_tables: bool,
+    /// `plansight.ingest_offset` has the `attempt_*` columns.
+    has_attempt_columns: bool,
+}
+
+fn installed_schema(client: &mut spi::SpiClient<'_>) -> Result<InstalledSchema, spi::Error> {
+    let row = client
+        .select(
+            "SELECT to_regclass('plansight.statements') IS NOT NULL, \
+                    EXISTS (SELECT 1 FROM pg_attribute \
+                            WHERE attrelid = to_regclass('plansight.ingest_offset') \
+                              AND attname = 'attempt_entry_end' AND NOT attisdropped)",
+            Some(1),
+            &[],
+        )?
+        .first();
+    Ok(InstalledSchema {
+        has_tables: row.get::<bool>(1)?.unwrap_or(false),
+        has_attempt_columns: row.get::<bool>(2)?.unwrap_or(false),
+    })
+}
+
+fn caught_message(error: &CaughtError) -> String {
+    match error {
+        CaughtError::PostgresError(report)
+        | CaughtError::ErrorReport(report)
+        | CaughtError::RustPanic {
+            ereport: report, ..
+        } => report.message().to_string(),
+    }
+}
+
+/// Run `body` in its own transaction. Any failure (a PostgreSQL ERROR, a panic,
+/// or an `spi::Error`) rolls the transaction back, logs a warning and returns
+/// `None`. Without this an ERROR ends the worker process, and the postmaster
+/// starts a new one that runs into the same error.
+fn guarded_transaction<R>(
+    what: &str,
+    body: impl FnOnce(&mut spi::SpiClient<'_>) -> Result<R, spi::Error>,
+) -> Option<R> {
+    PgTryBuilder::new(AssertUnwindSafe(|| {
+        Some(BackgroundWorker::transaction(AssertUnwindSafe(|| {
+            // Raise, so that a soft error rolls back like any other.
+            Spi::connect_mut(body).unwrap_or_else(|e| error!("{e}"))
+        })))
+    }))
+    .catch_others(|error| {
+        // SAFETY: ends whatever transaction the failed body left open; it is a
+        // no-op when none was started.
+        unsafe {
+            pg_sys::AbortCurrentTransaction();
+            pg_sys::MemoryContextSwitchTo(pg_sys::TopMemoryContext);
+        }
+        warning!(
+            "pg_plansight: {what} failed: {} (if the module was upgraded, run \
+             ALTER EXTENSION pg_plansight UPDATE)",
+            caught_message(&error)
+        );
+        None
+    })
+    .execute()
+}
+
 /// Drain the in-process capture ring (hook mode): aggregate off the hot path,
 /// then persist in a transaction.
-fn drain_hook_ring() {
-    // Cumulative dropped count seen last cycle, to log only the new drops.
-    thread_local! {
-        static LAST_DROPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    }
+fn drain_hook_ring(state: &mut DrainState) {
     let (captures, dropped_total, foreign) = ring::drain();
-    let new_drops = dropped_total.saturating_sub(LAST_DROPPED.with(std::cell::Cell::get));
-    LAST_DROPPED.with(|c| c.set(dropped_total));
+    let new_drops = dropped_total.saturating_sub(state.last_dropped);
+    state.last_dropped = dropped_total;
     if new_drops > 0 {
         warning!(
             "pg_plansight: capture ring full, dropped {new_drops} execution(s) \
@@ -148,126 +246,398 @@ fn drain_hook_ring() {
         return;
     }
     let start_gen = ring::drift_reset_gen();
-    match BackgroundWorker::transaction(move || {
+    if let Some((n, staged)) = guarded_transaction("storing captured statistics", |client| {
         let mut staged = Vec::new();
-        let written = Spi::connect_mut(|client| {
-            crate::persist_rows_with_drift_cache(client, &rows, true, &mut staged)
-        })?;
-        Ok::<_, spi::Error>((written, staged))
+        let n = crate::persist_rows_with_drift_cache(client, &rows, true, &mut staged)?;
+        Ok((n, staged))
     }) {
-        Ok((n, staged)) => {
-            commit_staged_drift(staged, start_gen);
-            if n > 0 {
-                log!("pg_plansight: captured {n} query group(s) via hook");
-            }
+        commit_staged_drift(staged, start_gen);
+        if n > 0 {
+            log!("pg_plansight: captured {n} query group(s) via hook");
         }
-        Err(e) => warning!("pg_plansight: hook persist failed: {e}"),
     }
 }
 
-/// One flush: read new complete log entries, aggregate, persist, advance offset.
-/// All SPI work runs in the surrounding `BackgroundWorker::transaction`.
-fn flush_cycle(path: &str) -> Result<(i64, StagedDrift), spi::Error> {
-    Spi::connect_mut(|client| {
-        let offset = current_offset(client, path)?;
-        let (text, new_offset) = match read_new_complete(path, offset) {
-            Ok(v) => v,
+// ---- Log tailing -----------------------------------------------------------
+
+/// How a [`tail_log`] call ended.
+#[derive(PartialEq, Eq)]
+enum Tail {
+    /// Caught up, out of time, or failed: try again next tick.
+    Idle,
+    /// SIGTERM arrived; the worker must exit.
+    Shutdown,
+}
+
+/// What the worker remembers about the log it tails between ticks.
+#[derive(Default)]
+struct TailState {
+    /// The file whose stored position was already checked for a crash marker.
+    path: Option<String>,
+    /// Read one entry at a time up to this file position, because the worker
+    /// died or panicked on something before it. 0 when not needed.
+    careful_until: u64,
+}
+
+/// The stored position of one log file (`plansight.ingest_offset`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StoredOffset {
+    byte_offset: u64,
+    /// Set while a parse is running: the end of the chunk being worked through.
+    attempt_end: Option<u64>,
+    /// Set as well when that parse covers a single entry: the end of the entry.
+    attempt_entry_end: Option<u64>,
+}
+
+/// Where to continue after a worker start.
+#[derive(Debug, PartialEq, Eq)]
+struct Resume {
+    offset: u64,
+    careful_until: u64,
+    /// An entry was skipped because the previous worker died on it.
+    skipped: bool,
+}
+
+/// Decide where a new worker continues. A marker left in the table means that
+/// the previous worker did not survive the parse. If it was reading a whole
+/// chunk, read that chunk again one entry at a time; if it was reading a single
+/// entry, that entry is the cause, so skip it and stay careful for the rest.
+fn resume(stored: StoredOffset, file_size: u64) -> Resume {
+    let clean = Resume {
+        offset: stored.byte_offset,
+        careful_until: 0,
+        skipped: false,
+    };
+    match (stored.attempt_end, stored.attempt_entry_end) {
+        // The file was rotated since: the marker describes the old content.
+        (Some(end), _) if end > file_size => clean,
+        (Some(end), Some(entry_end)) => Resume {
+            offset: entry_end,
+            careful_until: end,
+            skipped: true,
+        },
+        (Some(end), None) => Resume {
+            careful_until: end,
+            ..clean
+        },
+        (None, _) => clean,
+    }
+}
+
+/// Read and store everything new in the log, window by window.
+fn tail_log(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Tail {
+    let started = Instant::now();
+    let mut ingested = 0i64;
+    let outcome = loop {
+        if BackgroundWorker::sigterm_received() {
+            break Tail::Shutdown;
+        }
+        if started.elapsed() >= MAX_TAIL_TIME {
+            break Tail::Idle;
+        }
+        match tail_step(path, state, has_attempt_columns) {
+            Some(n) => ingested += n,
+            None => break Tail::Idle,
+        }
+    };
+    if ingested > 0 {
+        log!("pg_plansight: ingested {ingested} query group(s) from {path}");
+    }
+    outcome
+}
+
+/// Process one window. Returns the number of query groups written, or `None`
+/// when there is nothing more to do in this tick.
+fn tail_step(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Option<i64> {
+    let stored = guarded_transaction("reading the log position", |client| {
+        load_offset(client, path, has_attempt_columns)
+    })?;
+    let mut offset = stored.byte_offset;
+    if state.path.as_deref() != Some(path) {
+        let size = match std::fs::metadata(path) {
+            Ok(meta) => meta.len(),
             Err(e) => {
                 warning!("pg_plansight: cannot read {path}: {e}");
-                return Ok((0, Vec::new()));
+                return None;
             }
         };
-        if text.is_empty() {
-            // Nothing complete yet; still record the (possibly rotation-reset)
-            // offset so a truncated file is handled.
-            if new_offset != offset {
-                store_offset(client, path, new_offset)?;
-            }
-            return Ok((0, Vec::new()));
+        let resumed = resume(stored, size);
+        if resumed.skipped {
+            warning!(
+                "pg_plansight: skipping the log entry at bytes {offset}..{} of {path}: \
+                 the worker stopped while it was parsing that entry",
+                resumed.offset
+            );
+            guarded_transaction("storing the log position", |client| {
+                store_offset(client, path, resumed.offset, has_attempt_columns)
+            })?;
+        } else if resumed.careful_until > 0 {
+            warning!(
+                "pg_plansight: the worker stopped while it was parsing {path}; reading \
+                 bytes {offset}..{} again, one entry at a time",
+                resumed.careful_until
+            );
         }
+        offset = resumed.offset;
+        state.careful_until = resumed.careful_until;
+        state.path = Some(path.to_owned());
+    }
 
-        let rows = crate::aggregate::aggregate_log(
-            &text,
+    let single = offset < state.careful_until;
+    let window = match read_window(path, offset, single) {
+        Ok(window) => window,
+        Err(e) => {
+            warning!("pg_plansight: cannot read {path}: {e}");
+            return None;
+        }
+    };
+    if window.start < offset {
+        // Rotated: the careful range belonged to the old content.
+        state.careful_until = 0;
+    }
+    let next = window.start + window.chunk.next as u64;
+    if window.chunk.skipped {
+        warning!(
+            "pg_plansight: skipping {} bytes of {path} at offset {}: no complete log \
+             entry in that range (an oversized entry, or lines without a leading \
+             timestamp)",
+            window.chunk.next,
+            window.start
+        );
+    }
+    let bytes = &window.bytes[window.chunk.parse.clone()];
+    if bytes.is_empty() {
+        if next == offset {
+            return None;
+        }
+        guarded_transaction("storing the log position", |client| {
+            store_offset(client, path, next, has_attempt_columns)
+        })?;
+        return Some(0);
+    }
+
+    if has_attempt_columns {
+        let attempt = StoredOffset {
+            byte_offset: window.start,
+            attempt_end: Some(if single { state.careful_until } else { next }),
+            attempt_entry_end: single.then_some(next),
+        };
+        guarded_transaction("marking the log position", |client| {
+            mark_attempt(client, path, attempt)
+        })?;
+    }
+
+    // Outside any transaction: this is pure computation, and it can be slow.
+    let rows = PgTryBuilder::new(AssertUnwindSafe(|| {
+        Some(crate::aggregate::aggregate_log(
+            &String::from_utf8_lossy(bytes),
             crate::GUC_SLO_THRESHOLD_MS.get(),
             crate::server_log_line_prefix(),
-        );
+        ))
+    }))
+    .catch_others(|_| None)
+    .execute();
+    let rows = match rows {
+        Some(rows) => rows,
+        None if single => {
+            warning!(
+                "pg_plansight: cannot analyze the log entry at bytes {}..{next} of {path}; \
+                 skipping it",
+                window.start
+            );
+            Vec::new()
+        }
+        None => {
+            state.careful_until = next;
+            return Some(0);
+        }
+    };
+
+    let start_gen = ring::drift_reset_gen();
+    let (n, staged) = guarded_transaction("storing log statistics", |client| {
         let mut staged = Vec::new();
-        let written = crate::persist_rows_with_drift_cache(client, &rows, true, &mut staged)?;
-        store_offset(client, path, new_offset)?;
-        Ok((written, staged))
+        let n = crate::persist_rows_with_drift_cache(client, &rows, true, &mut staged)?;
+        store_offset(client, path, next, has_attempt_columns)?;
+        Ok((n, staged))
+    })?;
+    commit_staged_drift(staged, start_gen);
+    Some(n)
+}
+
+fn load_offset(
+    client: &mut spi::SpiClient<'_>,
+    path: &str,
+    has_attempt_columns: bool,
+) -> Result<StoredOffset, spi::Error> {
+    let sql = if has_attempt_columns {
+        "SELECT byte_offset, attempt_end, attempt_entry_end \
+         FROM plansight.ingest_offset WHERE log_path = $1"
+    } else {
+        "SELECT byte_offset, NULL::bigint, NULL::bigint \
+         FROM plansight.ingest_offset WHERE log_path = $1"
+    };
+    let table = client.select(sql, Some(1), &[path.into()])?;
+    if table.is_empty() {
+        return Ok(StoredOffset::default());
+    }
+    let row = table.first();
+    let position = |column: usize| -> Result<Option<u64>, spi::Error> {
+        Ok(row.get::<i64>(column)?.map(|v| v.max(0) as u64))
+    };
+    Ok(StoredOffset {
+        byte_offset: position(1)?.unwrap_or(0),
+        attempt_end: position(2)?,
+        attempt_entry_end: position(3)?,
     })
 }
 
-fn current_offset(client: &mut spi::SpiClient<'_>, path: &str) -> Result<u64, spi::Error> {
-    let table = client.select(
-        "SELECT byte_offset FROM plansight.ingest_offset WHERE log_path = $1",
-        Some(1),
-        &[path.into()],
-    )?;
-    let off = match table.first().get::<i64>(1) {
-        Ok(Some(v)) => v.max(0) as u64,
-        _ => 0,
-    };
-    Ok(off)
-}
-
+/// Advance the stored position and clear the parse marker.
 fn store_offset(
     client: &mut spi::SpiClient<'_>,
     path: &str,
     offset: u64,
+    has_attempt_columns: bool,
 ) -> Result<(), spi::Error> {
-    client.update(
+    let sql = if has_attempt_columns {
         "INSERT INTO plansight.ingest_offset (log_path, byte_offset, updated_at) \
          VALUES ($1, $2, now()) \
-         ON CONFLICT (log_path) DO UPDATE SET byte_offset = EXCLUDED.byte_offset, updated_at = now()",
+         ON CONFLICT (log_path) DO UPDATE SET byte_offset = EXCLUDED.byte_offset, \
+             updated_at = now(), attempt_end = NULL, attempt_entry_end = NULL"
+    } else {
+        "INSERT INTO plansight.ingest_offset (log_path, byte_offset, updated_at) \
+         VALUES ($1, $2, now()) \
+         ON CONFLICT (log_path) DO UPDATE SET byte_offset = EXCLUDED.byte_offset, \
+             updated_at = now()"
+    };
+    client.update(sql, None, &[path.into(), (offset as i64).into()])?;
+    Ok(())
+}
+
+/// Record that a parse is about to start. The marker must survive a crash that
+/// follows at once, so its commit waits for the local disk even when the server
+/// runs with `synchronous_commit = off`.
+fn mark_attempt(
+    client: &mut spi::SpiClient<'_>,
+    path: &str,
+    attempt: StoredOffset,
+) -> Result<(), spi::Error> {
+    client.update("SET LOCAL synchronous_commit = local", None, &[])?;
+    client.update(
+        "INSERT INTO plansight.ingest_offset \
+             (log_path, byte_offset, updated_at, attempt_end, attempt_entry_end) \
+         VALUES ($1, $2, now(), $3, $4) \
+         ON CONFLICT (log_path) DO UPDATE SET byte_offset = EXCLUDED.byte_offset, \
+             updated_at = now(), attempt_end = EXCLUDED.attempt_end, \
+             attempt_entry_end = EXCLUDED.attempt_entry_end",
         None,
-        &[path.into(), (offset as i64).into()],
+        &[
+            path.into(),
+            (attempt.byte_offset as i64).into(),
+            attempt.attempt_end.map(|v| v as i64).into(),
+            attempt.attempt_entry_end.map(|v| v as i64).into(),
+        ],
     )?;
     Ok(())
 }
 
-/// Read newly-appended bytes from `path` starting at `offset`, returning the
-/// text up to the last complete entry boundary and the offset to resume from.
-/// Handles rotation (file shorter than the stored offset → restart at 0).
-fn read_new_complete(path: &str, offset: u64) -> std::io::Result<(String, u64)> {
+/// The part of a window to parse, and how far it advances the position. All
+/// positions are RAW byte offsets into the window: the durable offset must be a
+/// file position, and indexing into lossily-decoded text would drift whenever
+/// invalid UTF-8 is replaced (U+FFFD is 3 bytes standing in for 1-3 raw bytes).
+#[derive(Debug, PartialEq, Eq)]
+struct Chunk {
+    parse: std::ops::Range<usize>,
+    next: usize,
+    /// The window held no complete entry, and was passed over.
+    skipped: bool,
+}
+
+struct Window {
+    bytes: Vec<u8>,
+    /// File position of `bytes[0]`; 0 after a rotation.
+    start: u64,
+    chunk: Chunk,
+}
+
+/// Read the next window of `path` from `offset`. Handles rotation (file shorter
+/// than the stored offset → restart at 0).
+fn read_window(path: &str, offset: u64, single: bool) -> std::io::Result<Window> {
     let mut f = std::fs::File::open(path)?;
     let size = f.metadata()?.len();
     let start = if size < offset { 0 } else { offset };
-    if size <= start {
-        return Ok((String::new(), start));
+    let mut limit = if single {
+        SINGLE_ENTRY_READ_BYTES
+    } else {
+        MAX_READ_BYTES
+    };
+    loop {
+        f.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::with_capacity((size - start).min(limit) as usize);
+        (&mut f).take(limit).read_to_end(&mut bytes)?;
+        let full = bytes.len() as u64 == limit;
+        let chunk = next_chunk(&bytes, single, full && limit == MAX_READ_BYTES);
+        if full && chunk.next == 0 && limit < MAX_READ_BYTES {
+            limit = MAX_READ_BYTES;
+            continue;
+        }
+        return Ok(Window {
+            bytes,
+            start,
+            chunk,
+        });
     }
-    let to_read = (size - start).min(MAX_READ_BYTES);
-    f.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; to_read as usize];
-    f.read_exact(&mut buf)?;
-
-    // Compute the boundary on the RAW bytes: the durable offset must be a
-    // file position. Decoding first and indexing into the lossy string would
-    // drift whenever invalid UTF-8 is replaced (U+FFFD is 3 bytes standing in
-    // for 1-3 raw bytes), skipping or re-reading log content forever after.
-    let boundary = last_complete_boundary(&buf);
-    let text = String::from_utf8_lossy(&buf[..boundary]).into_owned();
-    Ok((text, start + boundary as u64))
 }
 
-/// Byte offset of the last auto_explain entry header in `bytes`. Entries before
-/// it are complete (each ends where the next begins); the trailing entry is
-/// deferred. Returns 0 when fewer than two entries are present.
-fn last_complete_boundary(bytes: &[u8]) -> usize {
-    let mut last_header: Option<usize> = None;
-    let mut header_count = 0usize;
+/// Find the complete log entries at the start of `bytes`. An entry is complete
+/// once another log line starts after it, so the trailing one is always
+/// deferred. With `single`, stop after the first plan entry.
+///
+/// `at_limit` says that `bytes` is as large as a window can get. If it still
+/// holds no complete entry then waiting cannot help, and the window is skipped;
+/// otherwise the worker would read the same bytes forever.
+fn next_chunk(bytes: &[u8], single: bool, at_limit: bool) -> Chunk {
+    let mut first = None;
+    let mut last = 0usize;
+    let mut plan_entry = None;
     let mut pos = 0usize;
     for line in bytes.split_inclusive(|&b| b == b'\n') {
-        if is_entry_header(line) {
-            header_count += 1;
-            last_header = Some(pos);
+        if pg_plansight_core::parser_utils::is_log_line_start(line) {
+            if let Some(entry) = plan_entry {
+                return Chunk {
+                    parse: entry..pos,
+                    next: pos,
+                    skipped: false,
+                };
+            }
+            if single && is_entry_header(line) {
+                plan_entry = Some(pos);
+            }
+            first.get_or_insert(pos);
+            last = pos;
         }
         pos += line.len();
     }
-    if header_count < 2 {
-        0
+    if last > 0 {
+        // With `single` there is no complete plan entry before `last`.
+        let from = if single { last } else { first.unwrap_or(last) };
+        return Chunk {
+            parse: from..last,
+            next: last,
+            skipped: false,
+        };
+    }
+    let next = if at_limit {
+        bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(bytes.len(), |newline| newline + 1)
     } else {
-        last_header.unwrap_or(0)
+        0
+    };
+    Chunk {
+        parse: 0..0,
+        next,
+        skipped: at_limit,
     }
 }
 
@@ -533,17 +903,107 @@ mod tests {
     const BODY: &str =
         "\tQuery Text: SELECT 1\n\tSeq Scan on t  (cost=0.00..1.10 rows=1 width=4)\n";
 
-    #[test]
-    fn no_boundary_for_single_entry() {
-        let text = format!("{H1}{BODY}");
-        assert_eq!(last_complete_boundary(text.as_bytes()), 0);
+    const OTHER: &str = "2025-06-25 00:03:52.000 UTC [1] LOG:  statement: SELECT 1\n";
+
+    fn chunk(parse: std::ops::Range<usize>, next: usize) -> Chunk {
+        Chunk {
+            parse,
+            next,
+            skipped: false,
+        }
     }
 
     #[test]
-    fn boundary_at_last_header_for_two_entries() {
-        let first = format!("{H1}{BODY}");
-        let text = format!("{first}{H1}{BODY}");
-        assert_eq!(last_complete_boundary(text.as_bytes()), first.len());
+    fn trailing_entry_is_deferred() {
+        let entry = format!("{H1}{BODY}");
+        assert_eq!(next_chunk(entry.as_bytes(), false, false), chunk(0..0, 0));
+        assert_eq!(next_chunk(entry.as_bytes(), true, false), chunk(0..0, 0));
+
+        let n = entry.len();
+        let two = format!("{entry}{entry}");
+        assert_eq!(next_chunk(two.as_bytes(), false, false), chunk(0..n, n));
+    }
+
+    #[test]
+    fn any_log_line_completes_an_entry() {
+        // A log with few plans between many other lines must still advance.
+        let entry = format!("{H1}{BODY}");
+        let text = format!("{entry}{OTHER}{OTHER}");
+        let last = entry.len() + OTHER.len();
+        assert_eq!(
+            next_chunk(text.as_bytes(), false, false),
+            chunk(0..last, last)
+        );
+    }
+
+    #[test]
+    fn single_mode_takes_one_plan_entry() {
+        let entry = format!("{H1}{BODY}");
+        let text = format!("{OTHER}{entry}{entry}{OTHER}");
+        let (from, to) = (OTHER.len(), OTHER.len() + entry.len());
+        assert_eq!(
+            next_chunk(text.as_bytes(), true, false),
+            chunk(from..to, to)
+        );
+        // No plan entry at all: pass over the lines without parsing them.
+        let text = format!("{OTHER}{OTHER}");
+        let last = OTHER.len();
+        assert_eq!(
+            next_chunk(text.as_bytes(), true, false),
+            chunk(last..last, last)
+        );
+    }
+
+    #[test]
+    fn full_window_without_a_complete_entry_is_skipped() {
+        let entry = format!("{H1}{BODY}\tcut off");
+        let skipped = next_chunk(entry.as_bytes(), false, true);
+        assert!(skipped.skipped && skipped.parse.is_empty());
+        assert_eq!(skipped.next, entry.len() - "\tcut off".len());
+        // One line without a newline still moves the position.
+        assert_eq!(next_chunk(b"xxxx", false, true).next, 4);
+    }
+
+    #[test]
+    fn leftover_continuation_lines_are_not_parsed() {
+        let entry = format!("{H1}{BODY}");
+        let text = format!("{BODY}{entry}{OTHER}");
+        let to = BODY.len() + entry.len();
+        assert_eq!(
+            next_chunk(text.as_bytes(), false, false),
+            chunk(BODY.len()..to, to)
+        );
+    }
+
+    #[test]
+    fn resume_narrows_a_crash_down_to_one_entry() {
+        let stored = |attempt_end, attempt_entry_end| StoredOffset {
+            byte_offset: 100,
+            attempt_end,
+            attempt_entry_end,
+        };
+        let resumed = |offset, careful_until, skipped| Resume {
+            offset,
+            careful_until,
+            skipped,
+        };
+        // Clean stop.
+        assert_eq!(resume(stored(None, None), 900), resumed(100, 0, false));
+        // Died in a chunk: same place, one entry at a time.
+        assert_eq!(
+            resume(stored(Some(800), None), 900),
+            resumed(100, 800, false)
+        );
+        // Died in a single entry: skip it, stay careful for the rest.
+        assert_eq!(
+            resume(stored(Some(800), Some(200)), 900),
+            resumed(200, 800, true)
+        );
+        // The file is shorter than the marker: it was rotated.
+        assert_eq!(
+            resume(stored(Some(800), Some(200)), 500),
+            resumed(100, 0, false)
+        );
     }
 
     #[test]
@@ -569,7 +1029,10 @@ mod tests {
         text.extend_from_slice(H1.as_bytes());
         text.extend_from_slice(BODY.as_bytes());
 
-        assert_eq!(last_complete_boundary(&text), first.len());
+        assert_eq!(
+            next_chunk(&text, false, false),
+            chunk(0..first.len(), first.len())
+        );
     }
 
     #[test]
