@@ -36,7 +36,7 @@ cargo pgrx init --pg16 /usr/lib/postgresql/16/bin/pg_config
 
 ```bash
 just ext-package 16          # -> crates/pg_extension/target/{debian,generate-rpm}/
-just ext-package-all         # all of PG 12..18
+just ext-package-all         # every supported major
 # release-grade build in an ubuntu:18.04 container, zig-linked for a glibc 2.17 floor, the way CI
 # builds the shipped packages; add a platform for another arch:
 just ext-package-bionic 16
@@ -51,8 +51,8 @@ just ext-build 16 /opt/pg16/bin/pg_config
 Output (verified end-to-end on PG16/amd64):
 
 ```
-crates/pg_extension/target/debian/postgresql-16-plansight_0.2.0-1_amd64.deb
-crates/pg_extension/target/generate-rpm/plansight_16-0.2.0-1.x86_64.rpm
+crates/pg_extension/target/debian/postgresql-16-plansight_<version>-1_amd64.deb
+crates/pg_extension/target/generate-rpm/plansight_16-<version>-1.x86_64.rpm
 ```
 
 The `.deb` declares `Depends: postgresql-16`; the `.rpm` declares no hard
@@ -64,17 +64,43 @@ cluster.
 
 ```bash
 # Debian/Ubuntu (PGDG):
-sudo dpkg -i postgresql-16-plansight_0.3.0-1_amd64.deb
+sudo dpkg -i postgresql-16-plansight_<version>-1_amd64.deb
 # RHEL/Rocky/Alma with PGDG (installs under /usr/pgsql-16, not the distro
 # postgresql's /usr/lib64/pgsql):
-sudo rpm -Uvh plansight_16-0.3.0-1.x86_64.rpm
-
-# then enable + create (see below for why the restart):
-echo "shared_preload_libraries = 'pg_plansight'" | sudo tee -a /etc/postgresql/16/main/postgresql.conf
-echo "plansight.capture_mode = 'hook'"           | sudo tee -a /etc/postgresql/16/main/postgresql.conf
-sudo systemctl restart postgresql@16-main
-sudo -u postgres psql -c "CREATE EXTENSION pg_plansight;"
+sudo rpm -Uvh plansight_16-<version>-1.x86_64.rpm
 ```
+
+Then enable it. First look at the libraries that are already preloaded:
+
+```bash
+sudo -u postgres psql -Atc 'SHOW shared_preload_libraries;'
+```
+
+**Add `pg_plansight` to that list. Do not append a second
+`shared_preload_libraries` line:** PostgreSQL uses only the last one, so a new line
+silently turns off `pg_stat_statements`, `auto_explain` and any other library that
+was preloaded. Edit `postgresql.conf` (Debian/Ubuntu:
+`/etc/postgresql/16/main/postgresql.conf`, RHEL family:
+`/var/lib/pgsql/16/data/postgresql.conf`):
+
+```ini
+# The command above printed: pg_stat_statements
+shared_preload_libraries = 'pg_stat_statements,pg_plansight'
+plansight.capture_mode = 'hook'
+plansight.database = 'myapp'        # the database your application uses
+```
+
+If `auto_explain` is in the list, put `pg_plansight` before it. In the other
+order, `hook` mode captures nothing.
+
+```bash
+sudo systemctl restart postgresql@16-main     # RHEL family: postgresql-16
+sudo -u postgres psql -d myapp -c 'CREATE EXTENSION pg_plansight;'
+sudo -u postgres psql -d myapp -c 'SELECT * FROM plansight_check();'
+```
+
+`hook` mode stores only the queries that run in `plansight.database` (default:
+`postgres`), so it covers one database per cluster.
 
 > **Removing the package** while `pg_plansight` is still in
 > `shared_preload_libraries` stops PostgreSQL from starting

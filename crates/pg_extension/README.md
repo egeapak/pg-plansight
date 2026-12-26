@@ -21,6 +21,9 @@ double-counting one execution from two sources):
 - `hook` (**Phase 2b, implemented**) — in-process executor hooks render the plan
   and push a compact record into a bounded shared-memory ring; the background
   worker drains it off the query hot path. No auto_explain, no log file.
+  It stores only the queries that run in `plansight.database`, so it covers
+  **one database per cluster**. Captures from other databases are dropped, with a
+  warning in the server log.
 
   Tuning GUCs (all superuser-settable per session; full reference in
   [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md), measured costs in
@@ -65,9 +68,11 @@ double-counting one execution from two sources):
 ### `hook` mode
 
 ```ini
-# postgresql.conf
+# postgresql.conf. Keep the libraries that are already listed, and put
+# pg_plansight before auto_explain.
 shared_preload_libraries = 'pg_plansight'
 plansight.capture_mode = 'hook'
+plansight.database = 'myapp'      # default 'postgres'; the database your application uses
 plansight.sample_rate = 0.8       # default 0.8 (set 1.0 for exhaustive capture, lower for high QPS)
 plansight.min_duration_ms = 1.0   # default 1.0 (set 0 to capture fast queries too)
 # Cost knobs (optional; see docs/CONFIGURATION.md):
@@ -75,6 +80,13 @@ plansight.min_duration_ms = 1.0   # default 1.0 (set 0 to capture fast queries t
 #plansight.capture_plan = on      # off -> stats-only (numbers, no plan; cheapest)
 #plansight.sample_by    = random  # query_id -> guarantee rare query shapes
 ```
+
+Run `CREATE EXTENSION pg_plansight;` in that same database.
+
+If a first test shows few rows, that is usually the defaults: queries faster than
+1 ms are skipped, and `calls` counts only the captured 80% of the rest. For a test,
+run `SET plansight.min_duration_ms = 0; SET plansight.sample_rate = 1.0;` as a
+superuser in the session that runs the queries.
 
 Captured rows carry the same full analysis (plan, complexity, metadata,
 findings, histogram) as the other modes. `SELECT * FROM plansight_capture_stats()`
@@ -180,6 +192,10 @@ Every table, view, and column — with example rows — is documented in
   `stddev_time_ms`, and carries the rich analysis columns.
 - `plansight.top_by_total_time` — the summary ordered by cumulative time.
 - `plansight.query_timeline` — per-bucket view with derived mean.
+- `plansight.query_drift` — the drift model and the latest drift score per
+  `(fingerprint, database)` (since 0.3.0).
+- `plansight.drifting_queries` — the summary joined to the drift score, highest
+  score first. `plansight.drift_enabled = off` stops the scoring.
 - `plansight.metrics`, `plansight.metrics_latency_buckets`,
   `plansight.metrics_recent`, `plansight.metrics_capture` — label-safe
   monitoring views readable by `pg_read_all_stats` (no query or plan text),
@@ -260,14 +276,14 @@ SELECT * FROM plansight.statements_summary ORDER BY total_time_ms DESC;
 
 Tagging `vX.Y.Z` (which must equal both the `pg-plansight` and `pg_plansight`
 crate versions — they move in lockstep) publishes one `.deb` and one `.rpm` per
-PostgreSQL major (12–19) for `x86_64` and `arm64`, attached to the GitHub
-release. The `x86_64` `.deb` for each major is smoke-tested (`CREATE EXTENSION
+PostgreSQL major (12–19; the 0.2.0 release has 12–18) for `x86_64` and `arm64`,
+attached to the GitHub release. The `x86_64` `.deb` for each major is smoke-tested (`CREATE EXTENSION
 pg_plansight` in a real `postgres:NN` container) before publish.
 
 ```bash
 # Debian/Ubuntu, e.g. PG16 on x86_64:
 sudo dpkg -i postgresql-16-plansight_X.Y.Z-1_amd64.deb
-# then, in the target database:
+# then set plansight.database and, in that database:
 #   CREATE EXTENSION pg_plansight;
 ```
 

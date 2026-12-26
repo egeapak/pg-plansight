@@ -95,6 +95,28 @@ restarts never double-count.
  /var/log/postgresql/postgresql.log   |    104857600|  2025-06-25 02:00:03+00
 ```
 
+### `plansight.query_drift`
+
+Since 0.3.0. One row per `(fingerprint, database)` with the drift model and its latest
+score. The worker writes it while `plansight.drift_enabled` is `on`. Read it through
+[`plansight.drifting_queries`](#plansightdrifting_queries).
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `fingerprint` | `text` **PK** part | Query group. |
+| `database` | `text` **PK** part | Database of the group. Together with `fingerprint` a foreign key to `statements` (`ON DELETE CASCADE`). |
+| `drift_score` | `double precision` | Latest score, from `0` to `1`. It is `0` during the first 32 updates. A value near `1` means that the query is far from its own baseline. |
+| `top_feature` | `text` | The measurement that moved most (list below). |
+| `n_updates` | `bigint` | How many batches the model has seen. |
+| `model_blob` | `bytea` | Model state (internal format). |
+| `updated_at` | `timestamptz` | Last update. |
+
+`top_feature` is one of `log_mean_ms`, `log_p95_ms`, `latency_cv`, `log_plan_cost`,
+`row_est_log_err` (planner row estimate error), `shared_hit_ratio`, `log_shared_read`,
+`log_temp_blocks`, `log_heap_fetches`, `log_rows_removed_ratio`, `seq_scan_ratio` or
+`plan_flip` (the plan shape changed). A name that starts with `log_` means that the model
+uses the logarithm of the value.
+
 ---
 
 ## Views
@@ -154,6 +176,24 @@ for charting and regression.
  a1b2c3d4    | 2025-06-25 00:00:00+00  |     2 |          31.0 |        15.50 |        10.5 |        20.5
  e5f6a7b8    | 2025-06-25 00:00:00+00  |   800 |       16000.0 |        20.00 |        16.0 |        41.0
  e5f6a7b8    | 2025-06-25 01:00:00+00  |   700 |       14000.0 |        20.00 |        16.5 |        42.0
+```
+
+### `plansight.drifting_queries`
+
+Since 0.3.0. Queries ordered by drift score, highest first. A query appears only after
+the worker has scored it.
+
+| Column | Source |
+|--------|--------|
+| `fingerprint`, `database`, `query_id`, `normalized_query`, `calls`, `mean_time_ms`, `max_time_ms`, `stddev_time_ms`, `cv`, `slo_breach_pct`, `last_seen`, `plan_analysis` | `statements_summary` |
+| `drift_score`, `top_feature`, `n_updates` | `query_drift` |
+| `drift_updated_at` | `query_drift.updated_at` |
+
+```sql
+SELECT normalized_query, mean_time_ms, drift_score, top_feature
+FROM   plansight.drifting_queries
+WHERE  drift_score > 0
+LIMIT  10;
 ```
 
 ### `plansight.statements_with_pgss` (created on demand)
