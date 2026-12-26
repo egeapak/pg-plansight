@@ -650,6 +650,12 @@ async fn run() -> io::Result<()> {
     // Live PostgreSQL TUI mode: pull into a temporary indexed Parquet bundle and open TUI.
     if let Some(dsn) = cli.pg_dsn {
         let dsn = dsn::resolve(dsn).map_err(io::Error::other)?;
+        let warnings: Vec<String> = dsn::plaintext_warning(&dsn).into_iter().collect();
+        // Print it before the connection, which can fail or wait. The TUI then
+        // covers the terminal, so it shows the warning too.
+        for warning in &warnings {
+            eprintln!("warning: {warning}");
+        }
         let tmp = tempfile::TempDir::new()?;
         let bundle_dir = tmp.path().join("live.plansight");
         let opts = PullOptions {
@@ -666,7 +672,7 @@ async fn run() -> io::Result<()> {
             .map_err(io::Error::other)?;
         let store = IndexedParquetStore::open(&bundle_dir).map_err(io::Error::other)?;
         let app = App::with_llm_config(llm_config);
-        let res = app.start_from_store(Box::new(store)).await;
+        let res = app.start_from_store(Box::new(store), warnings).await;
         drop(tmp);
         return res;
     }
@@ -832,7 +838,7 @@ async fn run_subcommand(cmd: Commands) -> io::Result<()> {
                 .map_err(io::Error::other)?;
             if tui {
                 let app = App::new();
-                return app.start_from_store(Box::new(store)).await;
+                return app.start_from_store(Box::new(store), Vec::new()).await;
             }
             let filter = QueryFilter {
                 only_plan_changed: plan_changed_only,
@@ -885,6 +891,9 @@ async fn run_subcommand(cmd: Commands) -> io::Result<()> {
                 },
             };
             let pg_dsn = dsn::resolve(pg_dsn).map_err(io::Error::other)?;
+            if let Some(warning) = dsn::plaintext_warning(&pg_dsn) {
+                eprintln!("warning: {warning}");
+            }
             let manifest = pull_snapshot(&pg_dsn, &out, &opts)
                 .await
                 .map_err(io::Error::other)?;
@@ -905,6 +914,9 @@ async fn run_subcommand(cmd: Commands) -> io::Result<()> {
             dry_run,
         } => {
             let pg_dsn = dsn::resolve(pg_dsn).map_err(io::Error::other)?;
+            if let Some(warning) = dsn::plaintext_warning(&pg_dsn) {
+                eprintln!("warning: {warning}");
+            }
             let summary = archive_history(
                 &pg_dsn,
                 &out,
