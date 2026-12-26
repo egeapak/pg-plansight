@@ -13,6 +13,9 @@ pub type SeenTimestamps = (DateTime<Utc>, DateTime<Utc>);
 /// `(query_hash, database)`: the same statement in two databases is two series.
 pub type QueryKey = (String, String);
 
+/// `(query_hash, database, serialized drift model)`.
+pub type DriftModelEntry = (String, String, [u8; DRIFT_MODEL_SERIALIZED_LEN]);
+
 fn parse_rfc3339(value: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(value)
         .with_context(|| format!("Invalid timestamp in state database: {value}"))?
@@ -251,24 +254,26 @@ impl StateManager {
     }
 
     pub fn update_file_state(&self, state: &FileState) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO processed_files \
-                 (file_path, last_position, last_modified_time, file_size, last_processed_at, \
-                  dev, ino) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    state.file_path.to_string_lossy(),
-                    state.last_position as i64,
-                    state.last_modified_time,
-                    state.file_size as i64,
-                    state.last_processed_at.to_rfc3339(),
-                    state.dev.map(|v| v as i64),
-                    state.ino.map(|v| v as i64),
-                ],
-            )?;
-            Ok(())
-        })
+        self.with_conn(|conn| Self::write_file_state(conn, state))
+    }
+
+    fn write_file_state(conn: &Connection, state: &FileState) -> Result<()> {
+        conn.execute(
+            "INSERT OR REPLACE INTO processed_files \
+             (file_path, last_position, last_modified_time, file_size, last_processed_at, \
+              dev, ino) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                state.file_path.to_string_lossy(),
+                state.last_position as i64,
+                state.last_modified_time,
+                state.file_size as i64,
+                state.last_processed_at.to_rfc3339(),
+                state.dev.map(|v| v as i64),
+                state.ino.map(|v| v as i64),
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn get_all_file_states(&self) -> Result<HashMap<PathBuf, FileState>> {
@@ -390,27 +395,41 @@ impl StateManager {
     }
 
     /// Batch-upsert serialized drift model blobs in **one** transaction.
-    pub fn upsert_drift_models(
-        &self,
-        entries: &[(String, String, [u8; DRIFT_MODEL_SERIALIZED_LEN])],
-    ) -> Result<()> {
+    pub fn upsert_drift_models(&self, entries: &[DriftModelEntry]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
 
-        let now = Utc::now().to_rfc3339();
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO query_drift_models \
-                     (query_hash, database, model_blob, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                )?;
-                for (hash, database, blob) in entries {
-                    stmt.execute(params![hash, database, blob.as_slice(), now])?;
-                }
+            Self::write_drift_models(&tx, entries)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    fn write_drift_models(conn: &Connection, entries: &[DriftModelEntry]) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO query_drift_models \
+             (query_hash, database, model_blob, updated_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (hash, database, blob) in entries {
+            stmt.execute(params![hash, database, blob.as_slice(), now])?;
+        }
+        Ok(())
+    }
+
+    /// Write the checkpoints and drift models of one finished run in **one**
+    /// transaction.
+    pub fn commit_run(&self, files: &[FileState], models: &[DriftModelEntry]) -> Result<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            for state in files {
+                Self::write_file_state(&tx, state)?;
             }
+            Self::write_drift_models(&tx, models)?;
             tx.commit()?;
             Ok(())
         })
