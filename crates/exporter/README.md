@@ -188,6 +188,10 @@ pg-plansight-exporter --config config.toml state reset
 - `pg_plansight_query_scan_types_total` - Scan type counters (seq scan, index scan, etc.)
 - `pg_plansight_query_join_types_total` - Join type counters (hash join, nested loop, etc.)
 
+These three metrics count executions: a query that ran 100 times with one sequential
+scan adds 100 to `seq_scan`. The exporter keeps one plan per query for each read of a
+log file (the plan of the slowest execution) and uses it for all executions in that read.
+
 The exporter also registers `query_rows_examined`, `database_avg_query_duration_seconds`,
 `database_queries_per_second`, `database_unique_queries_total`, and
 `query_plan_node_types_total`. It does not record values for them yet, so they do
