@@ -74,6 +74,12 @@ pub(crate) static GUC_DATABASE: StringGuc = string_guc(Some(c"postgres"));
 pub(crate) static GUC_FLUSH_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(10);
 /// Minutes of per-minute history kept in `plansight.metrics_window`.
 pub(crate) static GUC_METRICS_WINDOW_MINUTES: GucSetting<i32> = GucSetting::<i32>::new(15);
+/// Most rows the worker keeps in `plansight.statements`; the least recently seen
+/// ones are removed first. 0 = no limit.
+pub(crate) static GUC_MAX_STATEMENTS: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// Days of hourly history the worker keeps in `plansight.query_histogram`.
+/// 0 = no limit.
+pub(crate) static GUC_HISTOGRAM_RETENTION_DAYS: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// In `hook` mode, skip capturing executions faster than this (milliseconds).
 ///
 /// Defaults to 1 ms rather than 0. At 0 every statement is captured, including
@@ -222,6 +228,28 @@ pub extern "C-unwind" fn _PG_init() {
         &GUC_METRICS_WINDOW_MINUTES,
         1,
         1440,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    compat::define_int_guc(
+        c"plansight.max_statements",
+        c"Most rows the background worker keeps in plansight.statements; 0 = no limit.",
+        c"The least recently seen statements are removed first, with their histogram \
+          and drift rows. Checked about once a minute, so the table can be larger \
+          for a short time.",
+        &GUC_MAX_STATEMENTS,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    compat::define_int_guc(
+        c"plansight.histogram_retention_days",
+        c"Days of hourly history the worker keeps in plansight.query_histogram; 0 = no limit.",
+        c"Checked about once a minute while statistics are being stored.",
+        &GUC_HISTOGRAM_RETENTION_DAYS,
+        0,
+        36_500,
         GucContext::Sighup,
         GucFlags::default(),
     );
@@ -658,6 +686,41 @@ pub(crate) fn persist_rows_with_drift_cache(
         &[GUC_METRICS_WINDOW_MINUTES.get().into()],
     )?;
     Ok(written)
+}
+
+/// Apply `plansight.max_statements` and `plansight.histogram_retention_days`.
+/// Returns how many statements and histogram rows were removed.
+pub(crate) fn enforce_retention(
+    client: &mut pgrx::spi::SpiClient<'_>,
+    max_statements: i32,
+    histogram_days: i32,
+) -> Result<(usize, usize), spi::Error> {
+    let mut removed = (0, 0);
+    if max_statements > 0 {
+        // The histogram and drift rows go with it (ON DELETE CASCADE).
+        removed.0 = client
+            .update(
+                "DELETE FROM plansight.statements s USING ( \
+                     SELECT fingerprint, database FROM plansight.statements \
+                     ORDER BY last_seen DESC, fingerprint, database OFFSET $1 \
+                 ) old \
+                 WHERE s.fingerprint = old.fingerprint AND s.database = old.database",
+                None,
+                &[i64::from(max_statements).into()],
+            )?
+            .len();
+    }
+    if histogram_days > 0 {
+        removed.1 = client
+            .update(
+                "DELETE FROM plansight.query_histogram \
+                 WHERE bucket < now() - make_interval(days => $1)",
+                None,
+                &[histogram_days.into()],
+            )?
+            .len();
+    }
+    Ok(removed)
 }
 
 /// Pretty-print a SQL statement using the same formatter the analyzer/TUI uses.
@@ -1152,6 +1215,23 @@ mod tests {
          Seq Scan on orders  (cost=0.00..1.10 rows=10 width=4)\n";
 
     #[pg_test]
+    fn failed_store_takes_the_parse_marker_back() {
+        use crate::bgworker::{load_offset, mark_attempt, unmarked, StoredOffset};
+        let marked = StoredOffset {
+            byte_offset: 100,
+            attempt_end: Some(800),
+            attempt_entry_end: Some(200),
+        };
+        Spi::connect_mut(|client| {
+            for position in [marked, unmarked(100)] {
+                mark_attempt(client, "/marker-test.log", position).unwrap();
+                let stored = load_offset(client, "/marker-test.log", true).unwrap();
+                assert_eq!(stored, position);
+            }
+        });
+    }
+
+    #[pg_test]
     fn ingest_then_query_summary() {
         // Two executions of the same normalized query => one group, calls = 2.
         let written = crate::plansight_ingest(SAMPLE_LOG);
@@ -1354,6 +1434,74 @@ mod tests {
             formatted.contains("SELECT") && formatted.contains("FROM"),
             "expected pretty-printed SQL, got: {formatted}"
         );
+    }
+
+    #[pg_test]
+    fn retention_removes_the_oldest_statements_and_buckets() {
+        Spi::run("TRUNCATE plansight.statements CASCADE").unwrap();
+        // q1 is the most recently seen. Each has one bucket per day of its age.
+        Spi::run(
+            "INSERT INTO plansight.statements \
+                 (fingerprint, normalized_query, representative_sql, representative_plan, \
+                  min_time_ms, max_time_ms, database, last_seen) \
+             SELECT 'q' || i, '', '', '', 1, 1, 'db', now() - make_interval(days => i) \
+             FROM generate_series(1, 5) i; \
+             INSERT INTO plansight.query_histogram \
+             SELECT fingerprint, last_seen, 1, 1, 1, 1, database FROM plansight.statements",
+        )
+        .unwrap();
+        let retain = |max, days| {
+            Spi::connect_mut(|client| crate::enforce_retention(client, max, days)).unwrap()
+        };
+        let kept = |table: &str| {
+            Spi::get_one::<String>(&format!(
+                "SELECT string_agg(fingerprint, ',' ORDER BY fingerprint) FROM plansight.{table}"
+            ))
+            .unwrap()
+            .unwrap_or_default()
+        };
+
+        assert_eq!(retain(0, 0), (0, 0), "0 means no limit");
+        assert_eq!(retain(5, 90), (0, 0), "nothing is over the limits");
+        assert_eq!(retain(3, 0), (2, 0));
+        assert_eq!(kept("statements"), "q1,q2,q3");
+        assert_eq!(kept("query_histogram"), "q1,q2,q3", "removed by cascade");
+        assert_eq!(retain(0, 2), (0, 1), "a bucket at the cutoff is kept");
+        assert_eq!(kept("query_histogram"), "q1,q2");
+        assert_eq!(kept("statements"), "q1,q2,q3");
+    }
+
+    #[pg_test]
+    fn full_ring_drops_are_counted_without_instrumenting() {
+        use std::time::Instant;
+        Spi::run("SET plansight.capture_mode = 'off'").unwrap();
+        let _ = crate::ring::drain();
+        let my_db = unsafe { pg_sys::MyDatabaseId };
+        while !crate::ring::is_full() {
+            crate::ring::push(1.0, 5.0, 1, my_db, b"select 1", b"", Instant::now());
+        }
+        let dropped = || crate::ring::stats().2;
+        Spi::run("SET plansight.sample_rate = 1.0").unwrap();
+        Spi::run("SET plansight.synchronous = off").unwrap();
+        Spi::run("SET plansight.track_nested = on").unwrap();
+
+        // Below the duration gate: would never have been captured, so no drop.
+        Spi::run("SET plansight.min_duration_ms = 60000").unwrap();
+        Spi::run("SET plansight.capture_mode = 'hook'").unwrap();
+        let before = dropped();
+        Spi::run("SELECT count(*) FROM pg_class").unwrap();
+        assert_eq!(dropped(), before);
+
+        Spi::run("SET plansight.min_duration_ms = 0").unwrap();
+        let before = dropped();
+        Spi::run("SELECT count(*) FROM pg_class").unwrap();
+        Spi::run("SET plansight.capture_mode = 'off'").unwrap();
+        assert!(dropped() > before, "the skipped capture must be counted");
+
+        let (captures, _, _) = crate::ring::drain();
+        assert_eq!(captures.len(), crate::ring::capacity());
+        assert!(!crate::ring::is_full(), "a drain makes room again");
+        Spi::run("SET plansight.track_nested = off").unwrap();
     }
 
     #[pg_test]
