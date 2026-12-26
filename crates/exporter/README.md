@@ -161,8 +161,8 @@ systemctl enable pg-plansight-exporter
 `process` and `process-rest` read logs, push the metrics, and exit. They need the
 `opentelemetry` backend. With only the `prometheus` backend they stop with an error
 and read nothing, because Prometheus metrics exist only while the daemon runs.
-If the collector does not accept the metrics, then the command fails and does not mark
-the logs as read, so you can run it again.
+The logs are marked as read only after the collector accepts the metrics. If the command
+fails or is stopped before that, then you can run it again.
 
 ```bash
 # Process specific log files once

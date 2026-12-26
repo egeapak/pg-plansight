@@ -56,13 +56,14 @@ pub async fn connect(dsn: &str) -> Result<Client> {
 /// Also accepts `sslrootcert` (see [`ssl_root_cert`]) and
 /// `sslmode=verify-ca` / `verify-full`. Both modes mean `require` here, because
 /// `require` already verifies the certificate and the host name.
-/// `sslrootcert=system` makes `require` the default mode, as in libpq.
+/// `sslrootcert=system` makes `require` the default and refuses a weaker mode.
 pub fn connection_config(dsn: &str) -> Result<tokio_postgres::Config> {
     let extracted = dsn::extract(dsn);
     let mut config: tokio_postgres::Config =
         extracted.dsn.parse().context("invalid PostgreSQL DSN")?;
     if extracted.ssl_root_cert.as_deref() == Some("system") {
-        // libpq uses verify-full by default here and refuses a weaker mode.
+        // libpq accepts only verify-full here, and makes it the default. In this
+        // client `require` does the same checks, so `require` is accepted too.
         match extracted.ssl_mode.as_deref() {
             None => {
                 config.ssl_mode(SslMode::Require);
