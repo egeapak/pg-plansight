@@ -1,3 +1,5 @@
+pub mod dsn;
+pub mod log_inputs;
 pub mod pg_bridge;
 pub mod plan_renderer;
 pub mod renderable;

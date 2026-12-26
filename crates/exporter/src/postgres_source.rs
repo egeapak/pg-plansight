@@ -287,6 +287,26 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Offline findings on the TLS settings of `postgres.dsn`, for `check-config`.
+///
+/// Warnings only: the package scripts replace a config that `check-config`
+/// rejects.
+pub fn check_connection_security(config: &PostgresConfig) -> Vec<Finding> {
+    let warning = |code, message| Finding::new(Severity::Warn, code, "postgres", message);
+    let mut findings = Vec::new();
+    if let Ok(parsed) = pg_plansight_pg_client::connection_config(&config.dsn)
+        && let Some(message) = pg_plansight_pg_client::plaintext_warning(&parsed)
+    {
+        findings.push(warning("postgres.plaintext", message));
+    }
+    if let Some(path) = pg_plansight_pg_client::ssl_root_cert(&config.dsn)
+        && let Err(e) = pg_plansight_pg_client::tls_connector(Some(&path))
+    {
+        findings.push(warning("postgres.sslrootcert", format!("{e:#}")));
+    }
+    findings
+}
+
 /// Timeout for the one-shot `check-config --check-db` probe.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -677,6 +697,23 @@ mod tests {
         assert!(!socket_only(&mixed));
         let none = connection_config("user=monitor").unwrap();
         assert!(!socket_only(&none));
+    }
+
+    #[test]
+    fn connection_security_findings_are_warnings() {
+        let codes = |dsn: &str| {
+            let findings = check_connection_security(&PostgresConfig {
+                dsn: dsn.to_string(),
+                poll_interval: "30s".to_string(),
+                max_series: 0,
+            });
+            assert!(findings.iter().all(|f| f.severity == Severity::Warn));
+            findings.len()
+        };
+        assert_eq!(codes("host=/var/run/postgresql"), 0);
+        assert_eq!(codes("host=db.example sslmode=require"), 0);
+        assert_eq!(codes("host=db.example"), 1);
+        assert_eq!(codes("host=db.example sslrootcert=/nonexistent/ca.pem"), 2);
     }
 
     #[test]

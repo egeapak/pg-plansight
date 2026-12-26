@@ -1072,8 +1072,12 @@ impl LogCollector {
             }
         }
 
-        // Plan analysis metrics using parsed plan
+        // Plan analysis metrics, weighted by the executions they stand for.
+        // Recording them once per group made the values depend on how many
+        // cycles the same executions were spread over. The grouper keeps one
+        // plan per group (the slowest), so it represents every execution.
         {
+            let executions = query.statistics.executions.len() as u64;
             let parsed_plan = query.parsed_plan();
 
             // Extract plan cost from parsed plan
@@ -1081,10 +1085,11 @@ impl LogCollector {
             let mut labels_map = std::collections::HashMap::new();
             labels_map.insert("normalized_query_hash", query_hash.to_string());
             labels_map.insert("database", database.to_string());
-            self.metrics.record_query_plan_cost(&labels_map, cost);
+            for _ in 0..executions {
+                self.metrics.record_query_plan_cost(&labels_map, cost);
+            }
 
-            // Count plan node types using proper parsing
-            self.update_plan_metrics(database, parsed_plan);
+            self.count_node_metrics(&parsed_plan.root, database, executions);
         }
 
         // Derived per-query metrics (F7). share-of-total is scoped to the
@@ -1112,13 +1117,14 @@ impl LogCollector {
         }
     }
 
-    /// Count plan node types. Infallible and synchronous, as above.
-    fn update_plan_metrics(&self, database: &str, parsed_plan: &pg_plansight_core::ParsedPlan) {
-        // Recursively walk the plan tree and count node types
-        self.count_node_metrics(&parsed_plan.root, database);
-    }
-
-    fn count_node_metrics(&self, node: &pg_plansight_core::PlanNode, database: &str) {
+    /// Count the scan and join nodes under `node`, once per execution.
+    /// Infallible and synchronous, as above.
+    fn count_node_metrics(
+        &self,
+        node: &pg_plansight_core::PlanNode,
+        database: &str,
+        executions: u64,
+    ) {
         use pg_plansight_core::{JoinType, NodeType, ScanType};
 
         // Count scan types
@@ -1134,7 +1140,7 @@ impl LogCollector {
             let mut labels_map = std::collections::HashMap::new();
             labels_map.insert("scan_type", scan_label.to_string());
             labels_map.insert("database", database.to_string());
-            self.metrics.increment_scan_type(&labels_map);
+            self.metrics.increment_scan_type_by(&labels_map, executions);
         }
 
         // Count join types
@@ -1148,12 +1154,12 @@ impl LogCollector {
             let mut labels_map = std::collections::HashMap::new();
             labels_map.insert("join_type", join_label.to_string());
             labels_map.insert("database", database.to_string());
-            self.metrics.increment_join_type(&labels_map);
+            self.metrics.increment_join_type_by(&labels_map, executions);
         }
 
         // Recursively process children
         for child in &node.children {
-            self.count_node_metrics(child, database);
+            self.count_node_metrics(child, database, executions);
         }
     }
 
@@ -2111,6 +2117,67 @@ mod tests {
             total, 1,
             "an entry larger than the budget must eventually be read, exactly once"
         );
+    }
+
+    /// The plan metrics of a log must not depend on how many cycles read it.
+    #[cfg(feature = "prometheus")]
+    #[tokio::test]
+    async fn plan_metrics_count_executions_not_cycles() {
+        use crate::metrics::PrometheusBackend;
+
+        // `(scan count, join count, plan cost observations)` after `cycles`
+        // collection cycles that each see an equal share of 12 executions.
+        async fn totals(cycles: usize) -> (f64, f64, u64) {
+            use std::io::Write as _;
+
+            const EXECUTIONS: usize = 12;
+            let entry = "2025-01-15 10:00:00.000 UTC [1] LOG:  duration: 10.0 ms  plan:\n\
+                \tQuery Text: SELECT * FROM a JOIN b ON a.id = b.id\n\
+                \tHash Join  (cost=1.00..9.00 rows=1 width=4)\n\
+                \t  Hash Cond: (a.id = b.id)\n\
+                \t  ->  Seq Scan on a  (cost=0.00..4.00 rows=1 width=4)\n\
+                \t  ->  Hash  (cost=1.00..1.00 rows=1 width=4)\n\
+                \t        ->  Seq Scan on b  (cost=0.00..1.00 rows=1 width=4)\n";
+
+            let dir = tempdir().unwrap();
+            let log = dir.path().join("pg.log");
+            let state_manager = crate::state::StateManager::new(dir.path().join("state.db"));
+            state_manager.initialize().unwrap();
+            let backend = Arc::new(PrometheusBackend::new("t", vec![1.0], 0).unwrap());
+            let mut config = make_minimal_config();
+            config.log_parsing.log_paths = vec![log.to_string_lossy().to_string()];
+            let mut collector = LogCollector::new(config, state_manager, backend.clone()).unwrap();
+
+            for _ in 0..cycles {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                    .unwrap();
+                file.write_all(entry.repeat(EXECUTIONS / cycles).as_bytes())
+                    .unwrap();
+                file.write_all(BARRIER.as_bytes()).unwrap();
+                collector.collect_metrics().await.unwrap();
+            }
+
+            let (mut scans, mut joins, mut costs) = (0.0, 0.0, 0);
+            for family in backend.registry.gather() {
+                for metric in family.get_metric() {
+                    match family.name() {
+                        "t_query_scan_types_total" => scans += metric.get_counter().value(),
+                        "t_query_join_types_total" => joins += metric.get_counter().value(),
+                        "t_query_plan_cost" => {
+                            costs += metric.get_histogram().get_sample_count();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (scans, joins, costs)
+        }
+
+        assert_eq!(totals(1).await, (24.0, 12.0, 12));
+        assert_eq!(totals(4).await, (24.0, 12.0, 12));
     }
 
     /// 0 keeps the historical unbounded behaviour.
