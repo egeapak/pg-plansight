@@ -44,7 +44,7 @@ Plansight maps `Sort Method: external merge` / `Sort Space Type: Disk` and the
 
 > **Sort spilled to disk** (High)
 > Operation 'Sort' performed an external (disk-based) sort using 12000 kB. It
-> exceeded work_mem (4096 kB) and spilled to disk.
+> exceeded work_mem (assumed 4096 kB) and spilled to disk.
 > **Fix:** Raise work_mem to fit the sort in memory, add an index providing the
 > required sort order, or reduce the number of rows before sorting.
 

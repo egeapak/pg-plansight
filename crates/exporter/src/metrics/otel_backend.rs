@@ -406,9 +406,9 @@ impl MetricsBackend for OpenTelemetryBackend {
     }
 
     fn shutdown(&self) -> Result<()> {
-        if let Err(e) = self._meter_provider.shutdown() {
-            tracing::error!("Failed to shutdown meter provider: {:?}", e);
-        }
-        Ok(())
+        use anyhow::Context as _;
+        self._meter_provider
+            .shutdown()
+            .context("the final OpenTelemetry export failed")
     }
 }

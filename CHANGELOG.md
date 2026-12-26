@@ -39,6 +39,22 @@ comparison link at the bottom of this file when you promote a section.
   query without text got the same one.
 - Exports store when the slowest execution ran (`plan_timestamp`). Before, an
   imported plan showed the time of the last execution.
+- **One query group per statement on PostgreSQL 16 and later.** The parser added
+  the `Query Parameters:` line to the query text, so each set of parameter values
+  became its own group. The new group has a different fingerprint, so it does not
+  continue the history of the old ones.
+- **Multi-line queries in text logs keep their exact text.** The parser kept the
+  tab that PostgreSQL adds to each log line. The fingerprint changes for a query in
+  which a dollar-quoted string or a quoted identifier spans lines, and for a
+  multi-line query that does not parse.
+- **Entries no longer disappear** when a line of a multi-line query opens a `[` or
+  `{` without closing it. The parser now logs a warning when it drops an entry.
+- **Text and JSON plans give the same node types and findings.** Outer, semi and
+  anti joins, `HashAggregate`, `GroupAggregate` and `Gather` were not recognised in
+  text plans, and JSON plans had no buffer, WAL or sort findings. Hash aggregates
+  that spill to disk are now reported. The plan shape of affected queries changes,
+  so each of them can report one plan change and one drift plan flip after the
+  upgrade, and stored node-type names can differ from new ones.
 
 ### Changed
 

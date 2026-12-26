@@ -1,0 +1,166 @@
+//! The part of an auto_explain entry between `Query Text:` and the plan.
+//! Every case runs through the streaming parser and through the line-at-a-time
+//! `LogEntryParser`, which must agree.
+
+use pg_plansight_core::parsing::LogParsingState;
+use pg_plansight_core::{LogEntryParser, PostgreSQLLogParser, calculate_query_fingerprint};
+
+const HEADER: &str = "2025-06-15 10:00:00.000 UTC [1] app@shop LOG:  duration: 5.000 ms  plan:\n";
+const PLAN: &str = "\tSeq Scan on t  (cost=0.00..1.00 rows=10 width=8)\n\t  Filter: (a = 1)\n";
+
+/// Parse entries that each have the given body, and return the query texts.
+fn queries(bodies: &[&str]) -> Vec<String> {
+    let log: String = bodies
+        .iter()
+        .map(|body| format!("{HEADER}{body}"))
+        .collect();
+
+    let streamed = PostgreSQLLogParser::new()
+        .parse_string_with_progress(&log, |_, _| {})
+        .expect("log parses");
+
+    let parser = LogEntryParser::new().expect("parser");
+    let mut state = LogParsingState::None;
+    let mut by_line = Vec::new();
+    for line in log.lines() {
+        by_line.extend(
+            parser
+                .process_line(line, None, &mut state)
+                .expect("line parses"),
+        );
+    }
+    by_line.extend(state.finish());
+
+    let texts = |plans: &[pg_plansight_core::QueryPlan]| -> Vec<String> {
+        plans.iter().map(|p| p.query_text().to_string()).collect()
+    };
+    assert_eq!(texts(&streamed), texts(&by_line));
+    texts(&streamed)
+}
+
+#[test]
+fn parameters_are_not_query_text() {
+    let sql = "SELECT * FROM t WHERE a = $1 AND b = $2";
+    let entry = |params: &str| format!("\tQuery Text: {sql}\n{params}{PLAN}");
+    let found = queries(&[
+        &entry("\tQuery Parameters: $1 = '42', $2 = NULL\n"),
+        &entry("\tQuery Parameters: $1 = '43', $2 = 'x'\n"),
+        // A value can span lines and can look like JSON.
+        &entry("\tQuery Parameters: $1 = '1', $2 = 'first\n\t{\"a\": [\n\tlast'\n"),
+        &entry(""),
+    ]);
+    assert_eq!(found, vec![sql; 4]);
+}
+
+#[test]
+fn postgresql_16_prepared_statement_is_one_query() {
+    let plans = PostgreSQLLogParser::new()
+        .parse_string_with_progress(
+            include_str!("fixtures/pg16_query_parameters.log"),
+            |_, _| {},
+        )
+        .expect("fixture parses");
+    // Three runs of one statement, logged as text and as JSON.
+    assert_eq!(plans.len(), 6);
+    let mut fingerprints: Vec<_> = plans
+        .iter()
+        .map(|p| calculate_query_fingerprint(p.query_text()).expect("fingerprint"))
+        .collect();
+    fingerprints.dedup();
+    assert_eq!(fingerprints.len(), 1);
+}
+
+#[test]
+fn query_text_may_mention_parameters() {
+    let found = queries(&[&format!(
+        "\tQuery Text: SELECT 1 -- see\n\tQuery Parameters: none\n{PLAN}"
+    )]);
+    assert_eq!(found, ["SELECT 1 -- see\nQuery Parameters: none"]);
+}
+
+/// The log gives this line the same single tab as a real parameter line, so
+/// only the open literal or comment before it tells them apart.
+#[test]
+fn parameter_line_inside_a_literal_or_comment_is_query_text() {
+    let sql = [
+        "SELECT a FROM t WHERE b = '\nQuery Parameters: $1 = fake' AND a = 12;",
+        "SELECT a /*\nQuery Parameters: $1 = '9' */ FROM t",
+        "SELECT $q$ it's\nQuery Parameters: $1 = '9'\n$q$ FROM t",
+        // The bracket sends the parser through JSON detection first.
+        "SELECT a FROM t WHERE b = '\n[1,\nQuery Parameters: $1 = fake' AND a = 12;",
+    ];
+    for params in ["", "\tQuery Parameters: $1 = 'real'\n"] {
+        let bodies: Vec<String> = sql
+            .iter()
+            .map(|sql| {
+                format!(
+                    "\tQuery Text: {}\n{params}{PLAN}",
+                    sql.replace('\n', "\n\t")
+                )
+            })
+            .collect();
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        assert_eq!(queries(&bodies), sql);
+    }
+}
+
+#[test]
+fn plan_line_inside_a_parameter_value_is_not_the_plan() {
+    let log = format!(
+        "{HEADER}\tQuery Text: SELECT $1\n\tQuery Parameters: $1 = 'it''s\n\
+         \tSeq Scan on evil  (cost=0.00..9.99 rows=7 width=7)\n\tx', $2 = NULL\n{PLAN}"
+    );
+    let plans = PostgreSQLLogParser::new()
+        .parse_string_with_progress(&log, |_, _| {})
+        .expect("log parses");
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].parsed().root.extract_table_name(), "t");
+}
+
+#[test]
+fn unbalanced_bracket_in_a_literal_keeps_the_plan() {
+    let found = queries(&[
+        &format!("\tQuery Text: SELECT a FROM t WHERE note = '\n\t[1,2'\n{PLAN}"),
+        &format!("\tQuery Text: SELECT a FROM t WHERE note = '\n\t{{\"a\": '\n{PLAN}"),
+        &format!(
+            "\tQuery Text: SELECT a FROM t WHERE note = '\n\t[1,2' AND b = $1\n\
+             \tQuery Parameters: $1 = '7'\n{PLAN}"
+        ),
+        &format!("\tQuery Text: SELECT 2\n{PLAN}"),
+    ]);
+    assert_eq!(
+        found,
+        [
+            "SELECT a FROM t WHERE note = '\n[1,2'",
+            "SELECT a FROM t WHERE note = '\n{\"a\": '",
+            "SELECT a FROM t WHERE note = '\n[1,2' AND b = $1",
+            "SELECT 2",
+        ]
+    );
+}
+
+#[test]
+fn json_plan_that_mentions_a_cost_is_still_json() {
+    let found = queries(&["\tQuery Text: SELECT 1\n\t[\n\t  {\n\t    \"Plan\": {\n\
+         \t      \"Node Type\": \"Result\",\n\
+         \t      \"Filter\": \"(x = '(cost=0.00..1.00 rows=10 width=8)')\",\n\
+         \t      \"Startup Cost\": 0.0, \"Total Cost\": 1.0, \"Plan Rows\": 1, \"Plan Width\": 4\n\
+         \t    }\n\t  }\n\t]\n"]);
+    assert_eq!(found, ["SELECT 1"]);
+}
+
+#[test]
+fn only_the_tab_of_the_log_format_is_removed() {
+    let found = queries(&[
+        &format!("\tQuery Text: SELECT '\n\t\tindented\n\t  spaced\n\tflush'\n{PLAN}"),
+        // The bracket sends these lines through JSON detection first.
+        &format!("\tQuery Text: SELECT '\n\t  {{\"a\":\n\t    1}}'\n{PLAN}"),
+    ]);
+    assert_eq!(
+        found,
+        [
+            "SELECT '\n\tindented\n  spaced\nflush'",
+            "SELECT '\n  {\"a\":\n    1}'",
+        ]
+    );
+}
