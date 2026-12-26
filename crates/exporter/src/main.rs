@@ -505,6 +505,25 @@ async fn run_state_command(action: StateAction, state_manager: StateManager) -> 
     Ok(())
 }
 
+/// Send the metrics of a one-shot run. If that fails, put the checkpoints back:
+/// the process is about to exit, so its metrics exist nowhere else.
+fn finish_one_shot(
+    collector: &LogCollector,
+    checkpoints: &[(PathBuf, Option<pg_plansight_exporter::FileState>)],
+    metrics: &dyn pg_plansight_exporter::metrics::MetricsBackend,
+) -> Result<()> {
+    let Err(e) = metrics.shutdown() else {
+        return Ok(());
+    };
+    collector
+        .restore_checkpoints(checkpoints)
+        .with_context(|| format!("{e:#}; the logs also stay marked as read"))?;
+    Err(e.context(
+        "The metrics were not delivered. The logs are not marked as read, \
+         so you can run the same command again",
+    ))
+}
+
 async fn run_process_command(
     config: Config,
     state_manager: StateManager,
@@ -524,11 +543,9 @@ async fn run_process_command(
     process_config.log_parsing.log_paths = log_patterns;
 
     let mut collector = LogCollector::new(process_config, state_manager, metrics)?;
+    let checkpoints = collector.checkpoints()?;
     let result = collector.collect_metrics().await;
-
-    if let Err(e) = metrics_for_shutdown.shutdown() {
-        error!("Failed to shut down metrics backends cleanly: {}", e);
-    }
+    finish_one_shot(&collector, &checkpoints, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing completed successfully");
@@ -557,13 +574,11 @@ async fn run_process_rest_command(
     }
 
     let mut collector = LogCollector::new(process_config, state_manager, metrics)?;
+    let checkpoints = collector.checkpoints()?;
 
     // Process only the remaining content (from last checkpoint to end)
     let result = collector.collect_remaining_metrics().await;
-
-    if let Err(e) = metrics_for_shutdown.shutdown() {
-        error!("Failed to shut down metrics backends cleanly: {}", e);
-    }
+    finish_one_shot(&collector, &checkpoints, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing remaining content completed successfully");

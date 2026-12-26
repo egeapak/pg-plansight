@@ -15,6 +15,8 @@ pub(crate) struct Extracted {
     pub dsn: String,
     /// `sslrootcert`; the last one wins, as in libpq.
     pub ssl_root_cert: Option<String>,
+    /// `sslmode` as written in the DSN; the last one wins.
+    pub ssl_mode: Option<String>,
 }
 
 pub(crate) fn extract(dsn: &str) -> Extracted {
@@ -41,11 +43,13 @@ fn extract_uri(dsn: &str) -> Extracted {
         return Extracted {
             dsn: dsn.to_string(),
             ssl_root_cert: None,
+            ssl_mode: None,
         };
     };
     let (base, query) = dsn.split_at(after_credentials + question_mark);
 
     let mut ssl_root_cert = None;
+    let mut ssl_mode = None;
     let mut kept: Vec<Cow<'_, str>> = Vec::new();
     for parameter in query[1..].split('&') {
         let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
@@ -53,7 +57,14 @@ fn extract_uri(dsn: &str) -> Extracted {
         let value = percent_decode_str(value).decode_utf8_lossy();
         match key.as_ref() {
             "sslrootcert" => ssl_root_cert = Some(value.into_owned()),
-            "sslmode" if is_verify_mode(&value) => kept.push("sslmode=require".into()),
+            "sslmode" => {
+                kept.push(if is_verify_mode(&value) {
+                    "sslmode=require".into()
+                } else {
+                    parameter.into()
+                });
+                ssl_mode = Some(value.into_owned());
+            }
             _ => kept.push(parameter.into()),
         }
     }
@@ -63,18 +74,30 @@ fn extract_uri(dsn: &str) -> Extracted {
     } else {
         format!("{base}?{}", kept.join("&"))
     };
-    Extracted { dsn, ssl_root_cert }
+    Extracted {
+        dsn,
+        ssl_root_cert,
+        ssl_mode,
+    }
 }
 
 fn extract_key_value(dsn: &str) -> Extracted {
     let mut ssl_root_cert = None;
+    let mut ssl_mode = None;
     let mut kept = String::with_capacity(dsn.len());
     let mut rest = dsn;
     while let Some((key, value, tail)) = next_key_value(rest) {
         let source = &rest[..rest.len() - tail.len()];
         match key {
             "sslrootcert" => ssl_root_cert = Some(value),
-            "sslmode" if is_verify_mode(&value) => kept.push_str(" sslmode=require"),
+            "sslmode" => {
+                kept.push_str(if is_verify_mode(&value) {
+                    " sslmode=require"
+                } else {
+                    source
+                });
+                ssl_mode = Some(value);
+            }
             _ => kept.push_str(source),
         }
         rest = tail;
@@ -83,6 +106,7 @@ fn extract_key_value(dsn: &str) -> Extracted {
     Extracted {
         dsn: kept,
         ssl_root_cert,
+        ssl_mode,
     }
 }
 

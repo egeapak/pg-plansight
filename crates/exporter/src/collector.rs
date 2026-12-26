@@ -431,6 +431,30 @@ impl LogCollector {
         Ok(())
     }
 
+    /// The checkpoint of every file that matches `log_paths` now, to undo a run
+    /// with [`Self::restore_checkpoints`].
+    pub fn checkpoints(&self) -> Result<Vec<(PathBuf, Option<FileState>)>> {
+        self.expand_log_paths()?
+            .into_iter()
+            .map(|(path, _)| {
+                let state = self.state_manager.get_file_state(&path)?;
+                Ok((path, state))
+            })
+            .collect()
+    }
+
+    /// Put back checkpoints taken before a run whose metrics were not
+    /// delivered, so that the next run reads the same content again.
+    pub fn restore_checkpoints(&self, saved: &[(PathBuf, Option<FileState>)]) -> Result<()> {
+        for (path, state) in saved {
+            match state {
+                Some(state) => self.state_manager.update_file_state(state)?,
+                None => self.state_manager.delete_file_state(path)?,
+            }
+        }
+        Ok(())
+    }
+
     async fn process_log_file(&mut self, log_path: &Path, pattern: &str) -> Result<usize> {
         // Use async file metadata to avoid blocking the runtime
         let metadata = tokio::fs::metadata(log_path).await?;

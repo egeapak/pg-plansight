@@ -56,11 +56,24 @@ pub async fn connect(dsn: &str) -> Result<Client> {
 /// Also accepts `sslrootcert` (see [`ssl_root_cert`]) and
 /// `sslmode=verify-ca` / `verify-full`. Both modes mean `require` here, because
 /// `require` already verifies the certificate and the host name.
+/// `sslrootcert=system` makes `require` the default mode, as in libpq.
 pub fn connection_config(dsn: &str) -> Result<tokio_postgres::Config> {
-    dsn::extract(dsn)
-        .dsn
-        .parse()
-        .context("invalid PostgreSQL DSN")
+    let extracted = dsn::extract(dsn);
+    let mut config: tokio_postgres::Config =
+        extracted.dsn.parse().context("invalid PostgreSQL DSN")?;
+    if extracted.ssl_root_cert.as_deref() == Some("system") {
+        // libpq uses verify-full by default here and refuses a weaker mode.
+        match extracted.ssl_mode.as_deref() {
+            None => {
+                config.ssl_mode(SslMode::Require);
+            }
+            Some("require" | "verify-ca" | "verify-full") => {}
+            Some(weak) => anyhow::bail!(
+                "invalid PostgreSQL DSN: sslrootcert=system needs sslmode=require, not {weak}"
+            ),
+        }
+    }
+    Ok(config)
 }
 
 /// The CA file named by `sslrootcert` in `dsn`.
@@ -229,6 +242,24 @@ mod tests {
         }
         assert_eq!(ssl_root_cert("host=db sslrootcert=system"), None);
         assert_eq!(ssl_root_cert("host=db"), None);
+    }
+
+    #[test]
+    fn sslrootcert_system_requires_tls() {
+        for dsn in [
+            "host=db sslrootcert=system",
+            "postgres://db/app?sslrootcert=system&sslmode=verify-full",
+        ] {
+            let config = connection_config(dsn).unwrap();
+            assert_eq!(config.get_ssl_mode(), SslMode::Require, "{dsn}");
+        }
+        for mode in ["prefer", "disable"] {
+            let dsn = format!("host=db sslmode={mode} sslrootcert=system");
+            let err = connection_config(&dsn).unwrap_err().to_string();
+            assert!(err.contains(mode), "{err}");
+        }
+        let file = connection_config("host=db sslrootcert=/etc/ca.pem").unwrap();
+        assert_eq!(file.get_ssl_mode(), SslMode::Prefer);
     }
 
     #[test]
