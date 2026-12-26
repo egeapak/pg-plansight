@@ -596,7 +596,10 @@ impl MetadataExtractor {
                     table: table_name,
                     alias: alias.as_ref().map(|a| a.name.to_string()),
                     access_type: TableAccessType::Joined,
-                    join_type: Some(format!("{:?}", join.join_operator)),
+                    join_type: Some(
+                        super::redaction::join_type_name(&format!("{:?}", join.join_operator))
+                            .to_string(),
+                    ),
                 });
             }
         }

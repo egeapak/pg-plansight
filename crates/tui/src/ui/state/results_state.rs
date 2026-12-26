@@ -3360,6 +3360,7 @@ mod tests {
             metadata: None,
             regression_analysis: None,
             plan_analysis: None,
+            imported_fingerprint: None,
         }
     }
 
