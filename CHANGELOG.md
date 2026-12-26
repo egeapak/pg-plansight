@@ -24,7 +24,7 @@ comparison link at the bottom of this file when you promote a section.
 - PostgreSQL connections of the CLI and the exporter accept `sslrootcert` for a private CA
   and `sslmode=verify-ca` / `verify-full`, and read `PGPASSWORD` when the DSN has no
   password. With `sslrootcert=system`, `sslmode` defaults to `require`. (#84, #93)
-- The exporter warns when a remote connection does not require TLS. (#84)
+- The CLI and the exporter warn when a remote PostgreSQL connection can be unencrypted. (#84, #94)
 - TUI: `?` opens a help screen, `w` saves the SQL and the plan to a file, and `Tab` selects
   the pane to scroll in the detail view. Copying works over SSH in terminals that support
   OSC 52. (#87)

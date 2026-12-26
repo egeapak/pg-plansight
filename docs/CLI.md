@@ -93,7 +93,7 @@ authentication.
 For a remote server, add `sslmode=require` to the connection string. It encrypts the
 connection and verifies the certificate and the host name. For a private CA, also add
 `sslrootcert=/path/to/ca.pem`. Without `sslmode`, the connection continues without
-encryption when the server refuses TLS.
+encryption when the server refuses TLS. pg-plansight warns when a connection string allows this.
 
 ## Subcommands
 
