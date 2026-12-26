@@ -8,6 +8,9 @@
 # Loopback by default: the /metrics endpoint is unauthenticated, so exposing it
 # on all interfaces is unsafe. To scrape remotely, bind an explicit address and
 # front it with TLS/auth rather than binding 0.0.0.0 directly.
+#
+# 9090 is also the default port of the Prometheus server. If both run on this
+# host, change this port, for example to 127.0.0.1:9187.
 bind_address = "127.0.0.1:9090"
 metrics_path = "/metrics"
 
@@ -33,7 +36,7 @@ max_read_bytes_per_cycle = 67108864         # 64 MiB
 
 [metrics]
 namespace = "pg_plansight"
-backends = ["prometheus"]                   # "prometheus" and/or "opentelemetry"
+backends = ["prometheus"]                   # "prometheus" and/or "opentelemetry" (which needs [metrics.opentelemetry])
 histogram_buckets = [0.001, 0.01, 0.1, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0]
 
 # Slow-query counter thresholds. Each entry must end in "ms" or "s"; an
@@ -71,9 +74,18 @@ database_path = "/var/lib/pg-plansight-exporter/state.db"
 # min_duration_ms = 100
 # exclude_query_patterns = ["^BEGIN$", "^COMMIT$", "^SET "]
 
+# Online drift detection, on by default. See "Drift detection" in the README.
+# [drift]
+# enabled = true
+# warmup_samples = 32                       # Updates per query before a score is emitted (min 8)
+# learning_rate = 0.015                     # In (0.0, 1.0]
+
 # Example usage (--config is accepted on either side of the subcommand):
 #
-# 1. Initialize state:   pg-plansight-exporter --config config.toml state init
-# 2. Backfill old logs:  pg-plansight-exporter --config config.toml process --logs "/var/log/old/*.log"
-# 3. Process remainder:  pg-plansight-exporter --config config.toml process-rest
-# 4. Run continuously:   pg-plansight-exporter --config config.toml daemon
+# 1. Check this file:    pg-plansight-exporter --config config.toml check-config
+# 2. Run continuously:   pg-plansight-exporter --config config.toml daemon
+#
+# The daemon creates the state database. It reads each file that matches
+# log_paths from the start the first time it sees it, so old logs need no extra
+# step. The one-shot commands `process` and `process-rest` need the
+# "opentelemetry" backend: Prometheus metrics exist only while the daemon runs.

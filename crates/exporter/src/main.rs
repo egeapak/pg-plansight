@@ -4,7 +4,7 @@ use pg_plansight_exporter::{Config, ConfigReloader, LogCollector, Scheduler, Sta
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::signal;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// Environment override for the state database path.
 ///
@@ -59,7 +59,10 @@ enum Commands {
         #[command(subcommand)]
         action: StateAction,
     },
-    /// Process log files once (useful for testing/backfill)
+    /// Process log files once, for example to backfill old logs.
+    ///
+    /// Needs the opentelemetry backend: Prometheus metrics exist only while the
+    /// daemon runs.
     Process {
         #[arg(long, help = "Log file paths or patterns")]
         logs: Vec<String>,
@@ -77,6 +80,8 @@ enum Commands {
         check_db: bool,
     },
     /// Process remaining unread content from last checkpoint to end of files
+    ///
+    /// Needs the opentelemetry backend, like `process`.
     ProcessRest {
         #[arg(
             long,
@@ -114,7 +119,6 @@ async fn main() -> Result<()> {
         Config::load_from_file(path)
             .with_context(|| format!("Failed to load config from {}", path.display()))?
     } else {
-        info!("No config file specified, using defaults");
         Config::default()
     };
 
@@ -189,6 +193,13 @@ async fn run_daemon(
     config_path: Option<PathBuf>,
 ) -> Result<()> {
     info!("Starting pg-plansight-exporter daemon");
+    if config_path.is_none() {
+        warn!(
+            "No --config given; the daemon runs with built-in defaults: log_paths={:?}, \
+             bind_address={}, state database={}. Pass --config <path> to use a file.",
+            config.log_parsing.log_paths, config.server.bind_address, config.state.database_path
+        );
+    }
 
     // Initialize state database
     state_manager
@@ -496,6 +507,7 @@ async fn run_process_command(
     state_manager: StateManager,
     log_patterns: Vec<String>,
 ) -> Result<()> {
+    pg_plansight_exporter::metrics::ensure_one_shot_export(&config.metrics, "process")?;
     info!("Processing log files: {:?}", log_patterns);
 
     state_manager.initialize()?;
@@ -526,6 +538,7 @@ async fn run_process_rest_command(
     state_manager: StateManager,
     log_patterns: Option<Vec<String>>,
 ) -> Result<()> {
+    pg_plansight_exporter::metrics::ensure_one_shot_export(&config.metrics, "process-rest")?;
     info!("Processing remaining unread content from files");
 
     state_manager.initialize()?;
