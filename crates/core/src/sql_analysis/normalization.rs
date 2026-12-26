@@ -3,12 +3,11 @@
 //! This module replaces the simple regex-based normalization with a sophisticated
 //! AST-based approach that properly handles all types of literals and expressions.
 
+use super::guarded_parse::parse_statements;
 use crate::analysis::consolidated_config::NormalizationConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{Expr, InTarget, Statement, Value, visit_expressions_mut};
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -82,9 +81,8 @@ impl QueryNormalizer {
         self.literals.clear();
         self.truncated = false;
 
-        let dialect = PostgreSqlDialect {};
-        let mut statements = Parser::parse_sql(&dialect, sql)
-            .with_context(|| format!("Failed to parse SQL: {}", sql))?;
+        let mut statements =
+            parse_statements(sql).with_context(|| format!("Failed to parse SQL: {}", sql))?;
 
         // Apply normalization to each statement
         for statement in &mut statements {
