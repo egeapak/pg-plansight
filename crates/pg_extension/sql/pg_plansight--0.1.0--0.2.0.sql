@@ -283,26 +283,19 @@ GRANT SELECT ON plansight.metrics, plansight.metrics_latency_buckets,
     TO pg_read_all_stats;
 
 -- Install-time configuration check (CREATE EXTENSION and ALTER EXTENSION UPDATE):
--- warnings and info reach the client as WARNING / NOTICE, and an error-level
--- finding (capture is enabled but cannot work) aborts the statement. The same
--- findings are available later from plansight_check().
+-- findings reach the client as WARNING or NOTICE. They never fail the statement: a
+-- setting can be fixed afterwards, but a failed CREATE EXTENSION breaks a restore
+-- into another database. The same findings are available from plansight_check().
 DO $plansight_check$
 DECLARE
     finding record;
-    problems text := '';
 BEGIN
     FOR finding IN SELECT severity, category, message FROM plansight_check() LOOP
-        IF finding.severity = 'error' THEN
-            problems := problems || E'\n  - ' || finding.category || ': ' || finding.message;
-        ELSIF finding.severity = 'warning' THEN
+        IF finding.severity IN ('error', 'warning') THEN
             RAISE WARNING 'pg_plansight: %: %', finding.category, finding.message;
         ELSIF finding.severity = 'info' THEN
             RAISE NOTICE 'pg_plansight: %: %', finding.category, finding.message;
         END IF;
     END LOOP;
-    IF problems <> '' THEN
-        RAISE EXCEPTION 'pg_plansight: configuration errors:%', problems
-            USING HINT = 'Fix the settings above (see plansight_check()) and retry.';
-    END IF;
 END
 $plansight_check$;
