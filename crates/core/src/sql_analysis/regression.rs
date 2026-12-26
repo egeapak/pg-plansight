@@ -1977,6 +1977,7 @@ mod tests {
         assert!(analysis.metric_regressions.is_empty());
     }
 
+    #[cfg(feature = "regression-analysis")]
     #[test]
     fn test_anomalies_carry_the_median_as_expected_value() {
         let mut data: Vec<_> = (0..40)
