@@ -91,7 +91,9 @@ The default binary is the TUI (`crates/tui`). See
 | `p` / `t` / `b` | Sort by **p**99 / **t**otal time / SLO **b**reaches |
 | `d` | Sort by change in mean time (only in `pg-plansight diff --tui`) |
 | `Ctrl+S` / `Ctrl+E` | Copy the **S**QL / the **E**xecution plan to the clipboard |
+| `w` | Save the SQL and the plan of the selected query to `pg_query_<fingerprint>_<time>.txt` in the current directory |
 | `Ctrl+X` | Export the analysis to a Parquet bundle in the current directory |
+| `?` | Show all keys, and the problems of this run such as files that cannot be read |
 | `q` | Quit |
 
 Press the same sort key again to reverse the order.
@@ -101,13 +103,19 @@ In the detail view:
 | Key | Action |
 |-----|--------|
 | `1` – `5` | Show the Statistics / Complexity / Metadata / Regression / Insights tab |
-| `↑` / `↓`, `PgUp` / `PgDn` | Scroll |
+| `Tab` | Select the pane to scroll |
+| `↑` / `↓`, `PgUp` / `PgDn` | Scroll the selected pane |
 | `Ctrl+S` / `Ctrl+E` | Copy the SQL / the execution plan |
+| `w` | Save the SQL and the plan to a file |
 | `Esc` or `Backspace` | Back to the list |
 
 The search box takes words and filter tokens together, for example
 `orders db:shop p99>100`. The tokens are listed in
 [docs/CLI.md](docs/CLI.md#search-syntax).
+
+Over SSH without a forwarded display, copying uses the clipboard of your terminal (the
+OSC 52 escape sequence). Some terminals ignore it, and tmux needs `set -g set-clipboard on`.
+If nothing is copied, press `w` to save a file.
 
 ---
 

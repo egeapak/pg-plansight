@@ -21,9 +21,10 @@ comparison link at the bottom of this file when you promote a section.
 - **Signed build provenance** for release packages. Check a download with
   `gh attestation verify <file> --repo egeapak/pg-plansight`. (#85)
 - The CLI and exporter packages include their README. (#85)
-- The exporter's PostgreSQL connection accepts `sslrootcert` for a private CA and
-  `sslmode=verify-ca` / `verify-full`, reads `PGPASSWORD` when the DSN has no password,
-  and warns when a remote connection may be unencrypted. (#84)
+- PostgreSQL connections of the CLI and the exporter accept `sslrootcert` for a private CA
+  and `sslmode=verify-ca` / `verify-full`, and read `PGPASSWORD` when the DSN has no
+  password. With `sslrootcert=system`, `sslmode` defaults to `require`. (#84, #93)
+- The exporter warns when a remote connection does not require TLS. (#84)
 - TUI: `?` opens a help screen, `w` saves the SQL and the plan to a file, and `Tab` selects
   the pane to scroll in the detail view. Copying works over SSH in terminals that support
   OSC 52. (#87)
@@ -36,6 +37,8 @@ comparison link at the bottom of this file when you promote a section.
   the upgrade: check the alerts and dashboards that use them. (#84)
 - Exporter `process` and `process-rest` stop with an error when Prometheus is the only
   backend. Before, they marked the logs as read and lost the metrics. (#84)
+- Exporter `process` and `process-rest` fail and leave the logs unread when the
+  OpenTelemetry collector does not accept the metrics. (#93)
 - Exporter `check-config` rejects a backend that the build does not include, and an
   `opentelemetry` backend without its section. `daemon` without `--config` logs the
   defaults in use. (#84)
@@ -47,6 +50,10 @@ comparison link at the bottom of this file when you promote a section.
 - Text and JSON plans give the same node types and findings. The plan shape hash changes for
   the affected plans, so drift detection can report one plan change per query after the
   upgrade. (#89)
+- `CREATE EXTENSION` and `ALTER EXTENSION UPDATE` report configuration errors as `WARNING`
+  and continue. Before, they failed, which also broke a restore into a database with
+  another name. (#92)
+- Groups with fewer than about 8 executions no longer report a regression. (#90)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
   corrected setup steps for the extension. (#85)
 
@@ -54,10 +61,17 @@ comparison link at the bottom of this file when you promote a section.
 
 - Extension `hook` mode no longer makes parallel queries fail with
   `could not find key ... in shm TOC`. (#83)
+- The extension's background worker no longer restarts the server again and again when a log
+  entry crashes it: it skips that entry. An SQL error no longer ends the worker, and it reads
+  at most 8 MiB of the log at a time. (#92)
+- Regression detection no longer reports regressions in stable latencies. It needs a
+  statistically significant slowdown. (#90)
 - Error messages of the CLI include the cause. (#87)
 
 ### Security
 
+- `PUBLIC` can no longer execute `plansight_format` and `plansight_fingerprint`. Roles that
+  are not superusers and call them need `GRANT EXECUTE`. (#92)
 - **Long SQL no longer crashes the process.** A long operator chain, a long
   `UNION` chain, or many joins without a condition overflowed the stack. In the
   extension, any role could restart the whole server this way, and one such query

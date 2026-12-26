@@ -56,6 +56,15 @@ Successfully exported Parquet bundle + FTS5 index to: monday.plansight
 
 An export to the path of an existing bundle or JSON file replaces it.
 
+If something is wrong with the input, then `--export` does this:
+
+| Input | Export written | Exit code |
+|-------|----------------|-----------|
+| Some paths cannot be read | Yes, with the other files | `1` |
+| No path can be read | No | `1` |
+| No file looks like a PostgreSQL log | No | `1` |
+| The log has no plans, or none in the `--since` / `--until` period | Yes, with 0 queries, and a warning | `0` |
+
 ### From the terminal interface
 
 Press **Ctrl+X** in the query list. pg-plansight writes a bundle named
@@ -95,8 +104,8 @@ pg-plansight "/var/log/postgresql/postgresql-${DATE}.log" \
 0 1 * * * /path/to/daily_analysis.sh
 ```
 
-An export of 0 queries still succeeds, for example when the log has no `auto_explain`
-output. To catch that in a script, check the count:
+The script fails when the log cannot be read. A log without plans gives an export of 0
+queries, a warning and exit code `0`. To catch that in a script, check the count:
 
 ```bash
 jq -e '.query_count > 0' "/var/reports/postgresql/${DATE}.plansight/manifest.json"
@@ -268,11 +277,14 @@ jq '.format_version, .version, .query_count' monday.json
 A file with a `format_version` newer than your pg-plansight knows is rejected. Install the
 newer version.
 
-**The export has 0 queries.** Check these in order:
+**The export has 0 queries.** The warning names the reason. Check these in order:
 
-1. Your user can read the log file.
-2. The log contains `auto_explain` output: `grep -c 'plan:' postgresql.log`
-3. The server's `log_line_prefix` starts with `%m` or `%t`.
+1. The log contains `auto_explain` output: `grep -c 'plan:' postgresql.log`
+2. The `--since` / `--until` period contains plans.
+3. `--log-line-prefix` is the same as the server's `log_line_prefix`.
+
+**"Nothing was exported."** No line starts with a timestamp. The server's `log_line_prefix`
+must start with `%m` or `%t`, and the log must be in the `stderr` format, not CSV or JSON.
 
 **The bundle is too large.** Use `--no-executions`, or limit the period with `--since`
 and `--until`.

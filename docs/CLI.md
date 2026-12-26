@@ -58,7 +58,8 @@ pg-plansight --export monday.json      /var/log/postgresql/*.log   # JSON
 pg-plansight --import monday.plansight
 ```
 
-The options and formats are described in [EXPORT_IMPORT.md](EXPORT_IMPORT.md).
+The options and formats, and what happens when a file cannot be read, are described in
+[EXPORT_IMPORT.md](EXPORT_IMPORT.md).
 
 ## Read from the extension
 
@@ -72,8 +73,27 @@ pg-plansight --pg-dsn 'host=/var/run/postgresql dbname=myapp user=postgres'
 This copies the current statistics into a temporary bundle and opens it. The view does not
 update while it is open. `--since` and `--until` work here too.
 
-A password in the connection string is visible to other users of the machine in the process
-list. Prefer a local socket with peer authentication where you can.
+### Connection string
+
+To keep the connection string out of the command, set `PG_PLANSIGHT_DSN`. Then pass
+`--pg-dsn` without a value, and leave the option out for `pull` and `archive`:
+
+```bash
+export PG_PLANSIGHT_DSN='host=/var/run/postgresql dbname=myapp user=postgres'
+pg-plansight --pg-dsn
+pg-plansight pull --out today.plansight
+```
+
+If you set both, then the value of `--pg-dsn` is used.
+
+A password in `--pg-dsn` is visible to other users of the machine in the process list. Put
+the password in `PGPASSWORD` or in `PG_PLANSIGHT_DSN`, or use a local socket with peer
+authentication.
+
+For a remote server, add `sslmode=require` to the connection string. It encrypts the
+connection and verifies the certificate and the host name. For a private CA, also add
+`sslrootcert=/path/to/ca.pem`. Without `sslmode`, the connection continues without
+encryption when the server refuses TLS.
 
 ## Subcommands
 
@@ -185,7 +205,7 @@ pg-plansight pull --pg-dsn 'host=/var/run/postgresql dbname=myapp' --out today.p
 
 | Option | Meaning |
 |--------|---------|
-| `--pg-dsn <DSN>` | Connection string. Required |
+| `--pg-dsn <DSN>` | [Connection string](#connection-string). Required, unless `PG_PLANSIGHT_DSN` is set |
 | `-o`, `--out <PATH>` | Bundle to write. Required |
 | `--database <NAME>` | Only this database |
 | `--since <TIME>`, `--until <TIME>` | Only this period |
@@ -212,7 +232,7 @@ pg-plansight archive --pg-dsn 'host=/var/run/postgresql dbname=myapp' \
 
 | Option | Meaning |
 |--------|---------|
-| `--pg-dsn <DSN>` | Connection string. Required |
+| `--pg-dsn <DSN>` | [Connection string](#connection-string). Required, unless `PG_PLANSIGHT_DSN` is set |
 | `-o`, `--out <PATH>` | Bundle to write. It must not exist yet, so use a new name for each run. Required |
 | `--histogram-older-than <TIME>` | Archive and delete hourly rows older than this. Required |
 | `--prune-inactive-statements <TIME>` | Also archive and delete queries that last ran before this time. It must not be later than `--histogram-older-than` |
@@ -247,5 +267,5 @@ The cache directory is `$XDG_CACHE_HOME/pg-plansight/models/`.
 | Code | Meaning |
 |------|---------|
 | `0` | The command finished |
-| `1` | The command failed. The reason is on standard error |
-| `2` | An option is wrong, or `--log-line-prefix` cannot be used |
+| `1` | The command failed, `--export` could not read every path, or `--since` is later than `--until`. The reason is on standard error |
+| `2` | An option is unknown or its value cannot be read, or `--log-line-prefix` cannot be used |
