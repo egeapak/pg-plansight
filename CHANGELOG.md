@@ -39,14 +39,6 @@ comparison link at the bottom of this file when you promote a section.
   query without text got the same one.
 - Exports store when the slowest execution ran (`plan_timestamp`). Before, an
   imported plan showed the time of the last execution.
-
-### Changed
-
-- Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
-  `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each.
-
-### Fixed
-
 - **One query group per statement on PostgreSQL 16 and later.** The parser added
   the `Query Parameters:` line to the query text, so each set of parameter values
   became its own group. The new group has a different fingerprint, so it does not
@@ -63,6 +55,11 @@ comparison link at the bottom of this file when you promote a section.
   that spill to disk are now reported. The plan shape of affected queries changes,
   so each of them can report one plan change and one drift plan flip after the
   upgrade, and stored node-type names can differ from new ones.
+
+### Changed
+
+- Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
+  `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each.
 
 ## [0.3.0] - 2026-12-20
 
