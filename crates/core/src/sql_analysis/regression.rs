@@ -1304,11 +1304,34 @@ pub trait RegressionEngine {
     fn analyze(&self, data: &[PerformanceDataPoint]) -> Option<RegressionAnalysis>;
 }
 
+/// The split into earlier and later executions with the strongest evidence of a
+/// change, and its p-value.
+///
+/// One split at the middle dilutes a slowdown that starts late: most of the
+/// second half is still fast. So this also tries the last quarter (at least
+/// three executions). The p-value is not corrected for the second try. For a
+/// slowdown, the two tries together give about 4% false alarms at p < 0.05.
+fn strongest_split(durations: &[f64]) -> (usize, f64) {
+    let n = durations.len();
+    let p_value_at = |split: usize| {
+        let (earlier, later) = durations.split_at(split);
+        mann_whitney_p_value(earlier, later)
+    };
+    let middle = (n / 2, p_value_at(n / 2));
+    let late_split = (n * 3 / 4).min(n.saturating_sub(3));
+    if late_split <= n / 2 {
+        return middle;
+    }
+    let late = (late_split, p_value_at(late_split));
+    if late.1 < middle.1 { late } else { middle }
+}
+
 /// Regression analysis for small datasets, and for builds without `statrs`.
 ///
-/// Compares the first half of the executions with the second half. A change
-/// counts only when it is statistically significant, so fewer than about eight
-/// executions never report a regression: the evidence cannot rule out chance.
+/// Compares later executions with earlier ones at two split points, see
+/// [`strongest_split`]. A change counts only when it is statistically
+/// significant, so fewer than eight executions report no regression in
+/// practice: the evidence cannot rule out chance.
 /// The cutoffs are fixed constants; `thresholds` is accepted for interface
 /// symmetry.
 pub fn basic_regression(
@@ -1327,22 +1350,20 @@ pub fn basic_regression(
     let durations: Vec<f64> = sorted_points.iter().map(|p| p.execution_time_ms).collect();
     let avg_duration = durations.iter().sum::<f64>() / durations.len() as f64;
 
-    // Simple trend analysis: compare first half vs second half
-    let mid_point = durations.len() / 2;
-    let (first_half, second_half) = durations.split_at(mid_point);
-    let first_half_avg = if mid_point == 0 {
+    let (split_point, p_value) = strongest_split(&durations);
+    let (baseline, current) = durations.split_at(split_point);
+    let baseline_avg = if baseline.is_empty() {
         avg_duration
     } else {
-        mean(first_half)
+        mean(baseline)
     };
-    let second_half_avg = mean(second_half);
+    let current_avg = mean(current);
 
     // Report no change when the difference can be chance. A zero baseline also
-    // gives no change: with `auto_explain.log_min_duration = 0`, a first half
+    // gives no change: with `auto_explain.log_min_duration = 0`, a baseline
     // of `0.000 ms` entries is routine and the ratio against it is undefined.
-    let p_value = mann_whitney_p_value(first_half, second_half);
     let percentage_change = if p_value < DEFAULT_SIGNIFICANCE_LEVEL {
-        typical_change(first_half, second_half) * 100.0
+        typical_change(baseline, current) * 100.0
     } else {
         0.0
     };
@@ -1372,11 +1393,11 @@ pub fn basic_regression(
             } else {
                 RegressionSeverity::High
             },
-            current_value: second_half_avg,
-            baseline_value: first_half_avg,
-            percentage_change: (second_half_avg - first_half_avg) / first_half_avg * 100.0,
+            current_value: current_avg,
+            baseline_value: baseline_avg,
+            percentage_change: (current_avg - baseline_avg) / baseline_avg * 100.0,
             statistical_significance: p_value,
-            regression_start: sorted_points.get(mid_point).map(|p| p.timestamp),
+            regression_start: sorted_points.get(split_point).map(|p| p.timestamp),
         }]
     } else {
         vec![]
@@ -1460,7 +1481,7 @@ pub fn basic_regression(
             distribution: DistributionAnalysis {
                 distribution_type: DistributionType::Normal,
                 mean: avg_duration,
-                std_dev: (second_half_avg - first_half_avg).abs().max(1.0), // Simple approximation
+                std_dev: (current_avg - baseline_avg).abs().max(1.0), // Simple approximation
                 skewness: 0.0,           // Not calculated for basic analysis
                 kurtosis: 0.0,           // Not calculated for basic analysis
                 outlier_percentage: 0.0, // Not calculated for basic analysis
@@ -1888,16 +1909,51 @@ mod tests {
             Box::new(BasicRegressionEngine::default()),
         ];
         for engine in &engines {
-            for count in [4, 9, 20, 40, 100, 400] {
+            for count in [4, 8, 10, 15, 20, 29, 40, 100, 400] {
                 let rate = regression_rate(engine.as_ref(), count, 1.0);
-                assert!(rate <= 0.05, "{count} executions: {rate} flagged");
+                // About 4% expected with two splits; the rest is sampling noise.
+                assert!(rate <= 0.06, "{count} executions: {rate} flagged");
             }
         }
     }
 
-    // The basic engine compares halves, so it sees only part of a slowdown that
-    // starts in the last quarter.
-    #[cfg(feature = "regression-analysis")]
+    #[test]
+    fn test_late_slowdown_is_detected_in_small_groups() {
+        // The slowdown starts in the last quarter, so half of the second half
+        // is still fast.
+        for (count, slowdown, minimum) in [(10, 5.0, 0.5), (20, 2.5, 0.45), (29, 2.5, 0.65)] {
+            for engine in [
+                default_regression_engine(),
+                Box::new(BasicRegressionEngine::default()),
+            ] {
+                let rate = regression_rate(engine.as_ref(), count, slowdown);
+                assert!(
+                    rate >= minimum,
+                    "{count} executions, {slowdown}x: {rate} detected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_late_slowdown_with_little_noise_is_always_detected() {
+        for count in 10..30 {
+            let start = count * 3 / 4;
+            let data: Vec<_> = (0..count)
+                .map(|i| {
+                    let base = if i < start { 100.0 } else { 250.0 };
+                    basic_point(i as i64, base + (i * 7 % 11) as f64)
+                })
+                .collect();
+            let analysis = basic_regression(&data, &RegressionThresholds::default());
+            assert_eq!(analysis.status, RegressionStatus::Critical, "{count}");
+            assert_eq!(
+                analysis.metric_regressions[0].regression_start,
+                Some(data[start].timestamp)
+            );
+        }
+    }
+
     #[test]
     fn test_real_slowdown_is_still_detected_in_noisy_data() {
         let engine = default_regression_engine();
