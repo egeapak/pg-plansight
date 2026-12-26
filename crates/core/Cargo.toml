@@ -56,9 +56,6 @@ approx = "0.5"
 criterion = { workspace = true }
 memchr = "2.8"
 tempfile = { workspace = true }
-testcontainers = { workspace = true }
-tokio = { workspace = true }
-tokio-postgres = { workspace = true }
 
 # Compares against the statrs-backed Modified Z-Score baseline.
 [[example]]

@@ -7,13 +7,11 @@
 yanked = "deny"
 
 # Report unmaintained crates only when they are a direct workspace dependency —
-# something this project can actually act on. The transitive ones today
-# (bincode, yaml-rust via syntect; paste) are all inside syntect's tree with no
-# safe upgrade available, and they are reachable only through syntect's
-# *syntax/theme definition* loading. This project calls
-# `SyntaxSet::load_defaults_newlines()`, i.e. syntect's bundled dumps — no
-# user-supplied .sublime-syntax or .tmTheme ever reaches those parsers, and log
-# input certainly does not.
+# something this project can actually act on. The transitive one today is
+# bincode, inside syntect's tree with no safe upgrade available. syntect uses it
+# to load its own bundled syntax and theme dumps
+# (`SyntaxSet::load_defaults_newlines()`); no user-supplied file and no log
+# input ever reaches it.
 #
 # This is deliberately a policy rather than an ignore-list of advisory IDs: an
 # ID list would also silence a *new* unmaintained crate appearing in the tree.

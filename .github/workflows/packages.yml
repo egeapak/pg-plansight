@@ -22,14 +22,15 @@ jobs:
     name: Verify (fmt, clippy, tests)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -41,7 +42,7 @@ jobs:
         run: cargo test --workspace --all-features --locked
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny
 
@@ -71,10 +72,12 @@ jobs:
           - i686-unknown-linux-musl
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       # Packages are versioned from Cargo.toml, so a tag that doesn't match
       # would publish artifacts under the wrong version. (Runs after the
@@ -113,13 +116,13 @@ jobs:
           done
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
           cache-on-failure: true
 
       - name: Install packaging tools
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deb,cargo-generate-rpm@0.19.0
 
@@ -129,7 +132,7 @@ jobs:
         run: cargo install cross --locked --git https://github.com/cross-rs/cross --rev "$CROSS_REV"
 
       - name: Install just
-        uses: extractions/setup-just@v4
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
       - name: Build packages for ${{ matrix.target }}
         run: just build-all ${{ matrix.target }}
@@ -145,14 +148,14 @@ jobs:
         run: just validate-static ${{ matrix.target }}
 
       - name: Upload DEB packages as artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deb-packages-${{ matrix.target }}
           path: target/${{ matrix.target }}/debian/*.deb
           retention-days: 30
 
       - name: Upload RPM packages as artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rpm-packages-${{ matrix.target }}
           path: target/${{ matrix.target }}/generate-rpm/*.rpm
@@ -180,12 +183,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install just
-        uses: extractions/setup-just@v4
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build, package and check the glibc floor (ubuntu:18.04)
         run: just ext-package-bionic ${{ matrix.pg }}
@@ -196,14 +199,14 @@ jobs:
           cp crates/pg_extension/target/bionic/*/*.deb crates/pg_extension/target/bionic/*/*.rpm out/
 
       - name: Upload DEB
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ext-deb-${{ matrix.arch }}-pg${{ matrix.pg }}
           path: out/*.deb
           retention-days: 30
 
       - name: Upload RPM
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ext-rpm-${{ matrix.arch }}-pg${{ matrix.pg }}
           path: out/*.rpm
@@ -229,7 +232,7 @@ jobs:
 
     steps:
       - name: Download extension DEB (${{ matrix.arch }})
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ext-deb-${{ matrix.arch }}-pg${{ matrix.pg }}
           path: pkg
@@ -273,10 +276,10 @@ jobs:
             runner: ubuntu-24.04-arm
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download extension DEB (${{ matrix.arch }})
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ext-deb-${{ matrix.arch }}-pg${{ matrix.pg }}
           path: pkg
@@ -295,7 +298,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: plan
         run: |
           rows=""
@@ -316,16 +319,16 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.e2e-plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download CLI + exporter packages
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.family }}-packages-${{ matrix.target }}
           path: root/${{ matrix.family }}
 
       - name: Download extension package
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ext-${{ matrix.family }}-${{ matrix.arch }}-pg${{ matrix.pg }}
           path: root/${{ matrix.family }}
@@ -352,10 +355,10 @@ jobs:
             runner: ubuntu-24.04-arm
             debarch: arm64
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download the new extension package
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ext-deb-${{ matrix.arch }}-pg${{ matrix.pg }}
           path: pkgs
@@ -387,14 +390,18 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     # Publishing a release + uploading assets needs write access to repo
     # contents; the default GITHUB_TOKEN is read-only, which 403s action-gh-release.
+    # id-token and attestations let actions/attest sign and store the build
+    # provenance.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: packages
 
@@ -419,8 +426,17 @@ jobs:
           # here rather than on a user's machine.
           sha256sum --check --strict SHA256SUMS
 
+      # SHA256SUMS sits next to the packages, so whoever can replace one can
+      # replace both. This signs a statement that this workflow, at this commit,
+      # built each file. Verify with:
+      #   gh attestation verify <file> --repo egeapak/pg-plansight
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release-packages/SHA256SUMS
+
       - name: Create release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: release-packages/*
           generate_release_notes: true
@@ -448,10 +464,10 @@ jobs:
             debarch: arm64
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download DEB packages
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: deb-packages-${{ matrix.target }}
           path: packages
@@ -735,7 +751,7 @@ jobs:
           dnf install -y rpm dpkg systemd
 
       - name: Download RPM packages
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rpm-packages-${{ matrix.target }}
           path: packages
@@ -842,14 +858,14 @@ jobs:
 
     steps:
       - name: Download all DEB artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*deb-*'
           path: deb-packages
           merge-multiple: true
 
       - name: Download all RPM artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*rpm-*'
           path: rpm-packages

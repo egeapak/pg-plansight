@@ -30,6 +30,12 @@ env:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the older run. Runs on master are never
+# cancelled: each has its own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     name: Build & test (PG ${{ matrix.pg }})
@@ -41,7 +47,7 @@ jobs:
         # cfg-gated for InstrAlloc's PG12/13 two-arg, PG14–18 three-arg, and PG19+ one-arg + query_instr forms).
         pg: [13, 14, 15, 16, 17, 18, 19]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Add the PGDG apt repository
         # Ensures every major (13-19) is installable, not just the one shipped
@@ -59,11 +65,12 @@ jobs:
             libclang-dev clang
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/pg_extension
           cache-on-failure: true
@@ -115,7 +122,7 @@ jobs:
     # pgrx 0.13.1's bindgen fails on Ubuntu 26.04's clang/system headers.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Add the PGDG apt repository
         run: |
@@ -129,11 +136,12 @@ jobs:
             postgresql-12 postgresql-server-dev-12 libclang-dev clang
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/pg_extension/pg12
           cache-on-failure: true

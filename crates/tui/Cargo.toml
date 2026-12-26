@@ -74,11 +74,14 @@ priority = "optional"
 assets = [
     ["build/release/pg-plansight", "usr/bin/", "755"],
     ["../../LICENSE", "usr/share/doc/pg-plansight/", "644"],
+    ["../../README.md", "usr/share/doc/pg-plansight/", "644"],
 ]
 
 [package.metadata.generate-rpm]
 assets = [
     { source = "build/release/pg-plansight", dest = "/usr/bin/pg-plansight", mode = "755" },
+    { source = "../../LICENSE", dest = "/usr/share/doc/pg-plansight/LICENSE", mode = "644", doc = true },
+    { source = "../../README.md", dest = "/usr/share/doc/pg-plansight/README.md", mode = "644", doc = true },
 ]
 
 

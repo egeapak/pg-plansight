@@ -43,14 +43,28 @@ shared_preload_libraries = 'auto_explain'
 auto_explain.log_min_duration = 0      # log every statement (tune for prod)
 auto_explain.log_analyze = on
 auto_explain.log_buffers = on
-auto_explain.log_format = text         # 'text' or 'json' are both supported
+auto_explain.log_format = text         # or json, see the table below
 ```
+
+| Reader | `auto_explain.log_format` |
+|--------|---------------------------|
+| `pg-plansight` and `pg-plansight-exporter` | `text` or `json` |
+| `pg_plansight` extension, `log` mode | `text` only |
+| `pg_plansight` extension, `hook` mode | not used (no `auto_explain`, no log file) |
+
+PostgreSQL log files are usually readable only by the `postgres` user and one
+group (`adm` on Debian and Ubuntu). If you get `Permission denied`, run the
+command as a user in that group.
 
 ### Build and run from source
 
 ```bash
 # Build the whole workspace
 cargo build --release --workspace
+
+# The exporter's OpenTelemetry backend is optional in source builds
+# (the release packages include it)
+cargo build --release -p pg-plansight-exporter --features opentelemetry
 
 # Run the TUI against a log file
 cargo run --release -- /path/to/postgresql.log
@@ -65,31 +79,71 @@ The default binary is the TUI (`crates/tui`). See
 
 | Key | Action |
 |-----|--------|
-| `↑` / `↓` | Move between queries |
-| `Tab` | Switch focus between panes |
-| `Enter` | Open the detailed view for the selected query |
-| `PgUp` / `PgDn`, `←` / `→` | Scroll |
+| `↑` / `↓` | Move between queries, or scroll the focused pane |
+| `PgUp` / `PgDn` | Move 20 queries, or scroll the focused pane faster |
+| `←` / `→` | Scroll the execution plan sideways (when the plan pane has focus) |
+| `Tab` | Switch focus between the query list, the query and the plan |
+| `Enter` | Open the detail view for the selected query |
+| `/` | Search and filter (see below). `Enter` keeps the filter and `Esc` clears it |
+| `[` / `]` | Limit the results to a one-hour window, and move it back / forward |
+| `r` | Clear the search and the time window |
 | `c` / `m` / `n` / `x` / `s` | Sort by **c**ount / **m**ean / mi**n** / ma**x** / **s**tddev |
+| `p` / `t` / `b` | Sort by **p**99 / **t**otal time / SLO **b**reaches |
+| `d` | Sort by change in mean time (only in `pg-plansight diff --tui`) |
 | `Ctrl+S` / `Ctrl+E` | Copy the **S**QL / the **E**xecution plan to the clipboard |
-| `Esc` | Back |
+| `w` | Save the SQL and the plan of the selected query to `pg_query_<fingerprint>_<time>.txt` in the current directory |
+| `Ctrl+X` | Export the analysis to a Parquet bundle in the current directory |
+| `?` | Show all keys, and the problems of this run such as files that cannot be read |
 | `q` | Quit |
+
+Press the same sort key again to reverse the order.
+
+In the detail view:
+
+| Key | Action |
+|-----|--------|
+| `1` – `5` | Show the Statistics / Complexity / Metadata / Regression / Insights tab |
+| `Tab` | Select the pane to scroll |
+| `↑` / `↓`, `PgUp` / `PgDn` | Scroll the selected pane |
+| `Ctrl+S` / `Ctrl+E` | Copy the SQL / the execution plan |
+| `w` | Save the SQL and the plan to a file |
+| `Esc` or `Backspace` | Back to the list |
+
+The search box takes words and filter tokens together, for example
+`orders db:shop p99>100`. The tokens are listed in
+[docs/CLI.md](docs/CLI.md#search-syntax).
+
+Over SSH without a forwarded display, copying uses the clipboard of your terminal (the
+OSC 52 escape sequence). Some terminals ignore it, and tmux needs `set -g set-clipboard on`.
+If nothing is copied, press `w` to save a file.
 
 ---
 
 ## Export / import
 
-Plansight can parse logs without opening the TUI and persist the analysis as
-JSON for archiving, diffing, or sharing:
+Plansight can parse logs without opening the TUI and save the analysis. The file
+name selects the format: a name that ends in `.json` gives one JSON file, and any
+other name gives a compressed Parquet bundle (a directory).
 
 ```bash
 # Parse and export (non-interactive)
-pg-plansight --export analysis.json /var/log/postgresql/postgresql.log
+pg-plansight --export monday.plansight /var/log/postgresql/postgresql.log
+pg-plansight --export monday.json      /var/log/postgresql/postgresql.log
 
-# Re-open a previous analysis instantly, no re-parsing
-pg-plansight --import analysis.json
+# Open a saved analysis again, without parsing the log
+pg-plansight --import monday.plansight
 ```
 
-See [docs/EXPORT_IMPORT.md](docs/EXPORT_IMPORT.md) for the format and details.
+Bundles can also be searched and compared from the command line:
+
+```bash
+pg-plansight query monday.plansight -q 'orders p99>100'
+pg-plansight diff monday.plansight tuesday.plansight
+```
+
+Bundles and the subcommands are new in 0.3.0. See
+[docs/EXPORT_IMPORT.md](docs/EXPORT_IMPORT.md) for the formats and
+[docs/CLI.md](docs/CLI.md) for every subcommand and option.
 
 ---
 
@@ -113,12 +167,26 @@ See the [exporter README](crates/exporter/README.md) and
 
 `pg_plansight` is a [`pgrx`](https://github.com/pgcentralfoundation/pgrx)
 extension that captures cumulative query statistics *inside* the server (no log
-files), supporting **PostgreSQL 12–19**:
+files). It supports **PostgreSQL 12–19**; packages for 19 start with 0.3.0, and
+the 0.2.0 packages cover 12–18.
+
+```ini
+# postgresql.conf (needs a restart). Keep the libraries that are already listed.
+shared_preload_libraries = 'pg_plansight'
+plansight.capture_mode = 'hook'
+plansight.database = 'myapp'        # the database your application uses
+```
 
 ```sql
+-- in the same database, here: myapp
 CREATE EXTENSION pg_plansight;
 SELECT * FROM plansight.statements_summary ORDER BY total_time_ms DESC;
 ```
+
+`hook` mode stores only the queries that run in `plansight.database` (default:
+`postgres`), so it covers **one database per cluster**. By default it also skips
+queries faster than 1 ms and captures 80% of the rest. See
+[docs/INSTALLATION.md](docs/INSTALLATION.md#enable).
 
 See the [extension README](crates/pg_extension/README.md),
 [docs/PGRX_EXTENSION_DESIGN.md](docs/PGRX_EXTENSION_DESIGN.md), and
@@ -135,16 +203,22 @@ extension — are in [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 The CLI and exporter are static binaries with no libc dependency; the extension
 needs glibc 2.17 or newer (RHEL/CentOS 7+, Debian 9+, Ubuntu 16.04+). Asset
-names carry a package revision after the version, so 0.3.0 ships as
-`pg-plansight_0.3.0-1_amd64.deb`:
+names carry a package revision after the version, for example
+`pg-plansight_0.2.0-1_amd64.deb`:
 
 ```bash
 # Debian / Ubuntu
 sudo dpkg -i pg-plansight_<version>-1_amd64.deb
+sudo dpkg -i postgresql-16-plansight_<version>-1_amd64.deb   # extension, PostgreSQL 16
 
 # RHEL / Fedora
-sudo dnf install pg-plansight-<version>-1.x86_64.rpm
+sudo dnf install ./pg-plansight-<version>-1.x86_64.rpm
+sudo dnf install ./plansight_16-<version>-1.x86_64.rpm       # extension, PostgreSQL 16
 ```
+
+This page describes the `master` branch. Run `pg-plansight --version` to see what
+you have, and see [CHANGELOG.md](CHANGELOG.md) for what each version added. If you
+need a feature that is not released yet, build from source.
 
 Upgrading from 0.1.0 needs a few manual steps — see
 [docs/INSTALLATION.md](docs/INSTALLATION.md#upgrading-from-010).
@@ -158,8 +232,11 @@ crates/
   core/          # Parsing + analysis engine (shared library)
   tui/           # Interactive terminal UI  ->  pg-plansight binary
   exporter/      # Prometheus/OTel daemon   ->  pg-plansight-exporter binary
+  storage/       # Parquet bundles and the search index
+  pg-client/     # Shared PostgreSQL client (TLS setup)
+  ml-llm/        # Local root-cause summaries and LoRA training
   pg_extension/  # pgrx PostgreSQL extension (own workspace; PG 12–19)
-  bench-harness/ # Cross-version benchmarking harness (Docker)
+  bench-harness/ # Docker-based benchmarks and the real-PostgreSQL parser test
   core/examples/ # Runnable library examples (cargo run -p pg-plansight-core --example ...)
 docs/            # Installation, configuration, design, and feature docs
 ```
@@ -173,6 +250,7 @@ docs/            # Installation, configuration, design, and feature docs
 | Installation | [docs/INSTALLATION.md](docs/INSTALLATION.md) |
 | Configuration | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) |
 | Development & building from source | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) |
+| Command-line reference | [docs/CLI.md](docs/CLI.md) |
 | Export / import format | [docs/EXPORT_IMPORT.md](docs/EXPORT_IMPORT.md) |
 | Packaging (deb/rpm, extension) | [docs/PACKAGING.md](docs/PACKAGING.md) |
 | PostgreSQL extension design | [docs/PGRX_EXTENSION_DESIGN.md](docs/PGRX_EXTENSION_DESIGN.md) |
@@ -190,8 +268,12 @@ cargo fmt --all
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 ```
 
-Integration tests that spin up real PostgreSQL containers are gated behind
-`#[ignore]` (they require Docker); run them with `cargo test -- --ignored`.
+The tests that start a real PostgreSQL container need Docker, so they are marked
+`#[ignore]`. To run them:
+
+```bash
+cargo test -p pg-plansight-bench-harness --test auto_explain_integration -- --ignored
+```
 
 ### Native-CPU builds (opt-in)
 

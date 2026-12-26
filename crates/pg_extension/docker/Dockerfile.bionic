@@ -18,7 +18,20 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
         bison flex binutils clang-10 libclang-10-dev rpm dpkg-dev fakeroot >/dev/null
 ENV LIBCLANG_PATH=/usr/lib/llvm-10/lib CLANG_PATH=/usr/bin/clang-10
 ARG RUST_VERSION=1.96.0
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal >/dev/null
+# rustup-init is pinned and checked; it verifies the toolchain it downloads.
+ARG RUSTUP_VERSION=1.29.4
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+        x86_64) sum=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 ;; \
+        aarch64) sum=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 ;; \
+        *) echo "no rustup checksum for $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/$arch-unknown-linux-gnu/rustup-init"; \
+    echo "$sum  /tmp/rustup-init" | sha256sum -c - >/dev/null; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --default-toolchain ${RUST_VERSION} --profile minimal >/dev/null; \
+    rm /tmp/rustup-init
 ENV PATH=/root/.cargo/bin:$PATH
 RUN cargo install cargo-deb@3.8.0 cargo-generate-rpm@0.19.0 --locked
 ARG ZIG_VERSION=0.15.1
@@ -39,19 +52,31 @@ COPY crates/pg_extension/docker/zig-link /usr/local/bin/zig-link
 FROM toolchain AS postgres
 ARG PG_MAJOR=16
 # Pinned minor per major so a tag rebuilds the same headers; only headers and
-# pg_config are needed to build against. Override with --build-arg PG_VERSION=.
+# pg_config are needed to build against. To build another minor, pass both
+# --build-arg PG_VERSION= and --build-arg PG_SHA256= (the .tar.bz2 checksum that
+# postgresql.org publishes next to the file).
 ARG PG_VERSION=
+ARG PG_SHA256=
 RUN set -eu; \
-    v="${PG_VERSION}"; \
+    v="${PG_VERSION}"; sum="${PG_SHA256}"; \
     if [ -z "$v" ]; then \
         case "${PG_MAJOR}" in \
-            12) v=12.22 ;; 13) v=13.23 ;; 14) v=14.24 ;; 15) v=15.19 ;; \
-            16) v=16.15 ;; 17) v=17.11 ;; 18) v=18.6 ;; 19) v=19.0 ;; \
+            12) v=12.22; sum=8df3c0474782589d3c6f374b5133b1bd14d168086edbc13c6e72e67dd4527a3b ;; \
+            13) v=13.23; sum=6ec3c82726af92b7dec873fa1cdf881eca92a4219787dfad05acb6b10e041fd6 ;; \
+            14) v=14.24; sum=a7fa7ed3d558172355f51406097a7bd4f6b473be80f311ef7cda96bf383d8897 ;; \
+            15) v=15.19; sum=e1a64a87a46b825b88c082e4518161a47aab53c45694964f8ba1df28f7859f89 ;; \
+            16) v=16.15; sum=c1575341fa7bd40f5274ea465b34390f4dc64cdd0770af327005caaeb9f6b7ed ;; \
+            17) v=17.11; sum=dd27f2b3c59e73ed14aa3324901242bf69a032a6347805f274e6260322d42979 ;; \
+            18) v=18.6; sum=555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f ;; \
+            19) v=19.0; sum=a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d ;; \
             *) echo "no pinned PostgreSQL minor for ${PG_MAJOR}" >&2; exit 1 ;; \
         esac; \
     fi; \
+    [ -n "$sum" ] || { echo "PG_VERSION=$v needs PG_SHA256 too" >&2; exit 1; }; \
     echo "building PostgreSQL $v"; \
-    curl -fsSL "https://ftp.postgresql.org/pub/source/v$v/postgresql-$v.tar.bz2" | tar xj -C /tmp; \
+    curl -fsSL -o /tmp/postgresql.tar.bz2 "https://ftp.postgresql.org/pub/source/v$v/postgresql-$v.tar.bz2"; \
+    echo "$sum  /tmp/postgresql.tar.bz2" | sha256sum -c - >/dev/null; \
+    tar xjf /tmp/postgresql.tar.bz2 -C /tmp && rm /tmp/postgresql.tar.bz2; \
     cd "/tmp/postgresql-$v"; \
     ./configure --prefix="/usr/lib/postgresql/${PG_MAJOR}" \
         --datadir="/usr/share/postgresql/${PG_MAJOR}" \

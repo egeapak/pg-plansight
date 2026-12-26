@@ -16,50 +16,104 @@ comparison link at the bottom of this file when you promote a section.
 
 ## [Unreleased]
 
+### Added
+
+- **Signed build provenance** for release packages. Check a download with
+  `gh attestation verify <file> --repo egeapak/pg-plansight`. (#85)
+- The CLI and exporter packages include their README. (#85)
+- PostgreSQL connections of the CLI and the exporter accept `sslrootcert` for a private CA
+  and `sslmode=verify-ca` / `verify-full`, and read `PGPASSWORD` when the DSN has no
+  password. With `sslrootcert=system`, `sslmode` defaults to `require`. (#84, #93)
+- The CLI and the exporter warn when a remote PostgreSQL connection can be unencrypted. (#84, #94)
+- TUI: `?` opens a help screen, `w` saves the SQL and the plan to a file, and `Tab` selects
+  the pane to scroll in the detail view. Copying works over SSH in terminals that support
+  OSC 52. (#87)
+- Extension settings `plansight.max_statements` and `plansight.histogram_retention_days` limit
+  the stored statistics. Both are `0` by default, which means no limit. (#98)
+- `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
+
+### Changed
+
+- **Exporter scan type, join type and plan cost metrics count executions.** They counted
+  poll cycles before, so the values changed with `poll_interval`. The values go up after
+  the upgrade: check the alerts and dashboards that use them. (#84)
+- Exporter `process` and `process-rest` stop with an error when Prometheus is the only
+  backend. Before, they marked the logs as read and lost the metrics. (#84)
+- Exporter `process` and `process-rest` fail and leave the logs unread when the
+  OpenTelemetry collector does not accept the metrics. A run that is killed after it sent a
+  part of the metrics sends that part again the next time. (#93)
+- Exporter `check-config` rejects a backend that the build does not include, and an
+  `opentelemetry` backend without its section. `daemon` without `--config` logs the
+  defaults in use. (#84)
+- **`--export` exits non-zero when it cannot read a path.** It still exports the files that
+  it can read. It writes nothing when no file looks like a PostgreSQL log. A log without
+  plans gives a warning and exit code 0. (#87)
+- The TUI shows read errors and the reason for an empty result, stacks its panes below 120
+  columns, and shows measured time, rows and loops for each plan node. (#87)
+- `CREATE EXTENSION` and `ALTER EXTENSION UPDATE` report configuration errors as `WARNING`
+  and continue. Before, they failed, which also broke a restore into a database with
+  another name. (#92)
+- Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
+  `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
+- Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
+  corrected setup steps for the extension. (#85)
+
+### Fixed
+
+- Extension `hook` mode no longer makes parallel queries fail with
+  `could not find key ... in shm TOC`. (#83)
+- The extension's background worker no longer restarts the server again and again when a log
+  entry crashes it: it skips that entry. An SQL error no longer ends the worker, and it reads
+  at most 8 MiB of the log at a time. (#92)
+- When the extension's capture ring is full, queries skip the plan capture and its cost. The
+  worker empties the ring earlier, and does not capture its own statements. (#98)
+- Regression detection no longer reports regressions in stable latencies. It needs a
+  statistically significant slowdown. (#90, #100)
+- Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
+  startup costs on healthy plans. The severity of inefficient filters is correct inside loops
+  and parallel workers, which can add findings. (#96, #100)
+- Error messages of the CLI include the cause. (#87)
+- **One query group per statement on PostgreSQL 16 and later.** The parser added
+  the `Query Parameters:` line to the query text, so each set of parameter values
+  became its own group. The new group has a different fingerprint, so it does not
+  continue the history of the old ones. (#95, #99)
+- **Multi-line queries in text logs keep their exact text.** The parser kept the
+  tab that PostgreSQL adds to each log line. The fingerprint changes for a query in
+  which a dollar-quoted string, a `U&'...'` string or a quoted identifier spans
+  lines, and for a multi-line query that does not parse. (#95, #99)
+- **Entries no longer disappear** when a line of a multi-line query opens a `[` or
+  `{` without closing it. The parser now logs a warning when it drops entries. (#95, #99)
+- **Text and JSON plans give the same node types and findings.** Outer, semi and
+  anti joins, `HashAggregate`, `GroupAggregate` and `Gather` were not recognised in
+  text plans, and JSON plans had no buffer, WAL or sort findings. Hash aggregates
+  that spill to disk are now reported. The plan shape of affected queries changes,
+  so each of them can report one plan change and one drift plan flip after the
+  upgrade, and stored node-type names can differ from new ones. (#89)
+- Importing a redacted file keeps the original query fingerprints. Before, every
+  query without text got the same one. (#91)
+- Exports store when the slowest execution ran (`plan_timestamp`). Before, an
+  imported plan showed the time of the last execution. (#91)
+
 ### Security
 
+- `PUBLIC` can no longer execute `plansight_format` and `plansight_fingerprint`. Roles that
+  are not superusers and call them need `GRANT EXECUTE`. (#92)
 - **Long SQL no longer crashes the process.** A long operator chain, a long
   `UNION` chain, or many joins without a condition overflowed the stack. In the
   extension, any role could restart the whole server this way, and one such query
   in the log crashed the CLI, the exporter and the log-mode worker. Statements over
   256 KiB, 1,500 chained operators, 100 joins, or 16 joins without a condition are
   now treated as SQL that does not parse: they are grouped by their exact text.
+  The fingerprint of such a statement can change. (#86)
 - **`--redact` no longer leaves literal values in the output.** It kept values from
   statements that do not parse, from statements with more literals than the
   parameter limit, and from forms such as `DATE '...'`. Parquet bundles also kept
   the constants of join conditions in the query metadata. Check redacted files that
   you shared before. Redaction now checks every token: a remaining string becomes
-  `'?'`, a remaining number becomes `0`, and text that does not parse is dropped.
+  `'?'`, a remaining number becomes `0`, and text that does not parse is dropped. (#91)
 - **Bundles from other people are checked.** A `manifest.json` can no longer name a
-  file outside the bundle, or abort the CLI with a wrong row count.
-
-### Fixed
-
-- Importing a redacted file keeps the original query fingerprints. Before, every
-  query without text got the same one.
-- Exports store when the slowest execution ran (`plan_timestamp`). Before, an
-  imported plan showed the time of the last execution.
-- **One query group per statement on PostgreSQL 16 and later.** The parser added
-  the `Query Parameters:` line to the query text, so each set of parameter values
-  became its own group. The new group has a different fingerprint, so it does not
-  continue the history of the old ones.
-- **Multi-line queries in text logs keep their exact text.** The parser kept the
-  tab that PostgreSQL adds to each log line. The fingerprint changes for a query in
-  which a dollar-quoted string or a quoted identifier spans lines, and for a
-  multi-line query that does not parse.
-- **Entries no longer disappear** when a line of a multi-line query opens a `[` or
-  `{` without closing it. The parser now logs a warning when it drops an entry.
-- **Text and JSON plans give the same node types and findings.** Outer, semi and
-  anti joins, `HashAggregate`, `GroupAggregate` and `Gather` were not recognised in
-  text plans, and JSON plans had no buffer, WAL or sort findings. Hash aggregates
-  that spill to disk are now reported. The plan shape of affected queries changes,
-  so each of them can report one plan change and one drift plan flip after the
-  upgrade, and stored node-type names can differ from new ones.
-
-### Changed
-
-- Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
-  `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each.
+  file outside the bundle, or abort the CLI with a wrong row count. (#91)
 
 ## [0.3.0] - 2026-12-20
 

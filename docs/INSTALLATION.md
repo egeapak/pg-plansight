@@ -6,18 +6,23 @@ This guide covers installation of pg-plansight from pre-built packages for vario
 
 ### Debian/Ubuntu (.deb packages)
 
-Asset names carry a Debian revision after the version, so the file for 0.3.0 is
-`pg-plansight_0.3.0-1_amd64.deb` — not `pg-plansight_0.3.0_amd64.deb`. Substitute
-the whole `<version>-1` string below, or copy the link from the
-[releases page](https://github.com/egeapak/pg-plansight/releases).
+Look up the newest version on the
+[releases page](https://github.com/egeapak/pg-plansight/releases) and set it once.
+Asset names carry a package revision (`-1`) after the version.
 
 ```bash
-# Download the appropriate package for your architecture
-wget https://github.com/egeapak/pg-plansight/releases/latest/download/pg-plansight_<version>-1_amd64.deb
-wget https://github.com/egeapak/pg-plansight/releases/latest/download/pg-plansight-exporter_<version>-1_amd64.deb
+VERSION=0.2.0
+ARCH=amd64          # or arm64, armhf, i386
+BASE=https://github.com/egeapak/pg-plansight/releases/download/v$VERSION
+
+# Download the packages you need, and the checksums
+wget $BASE/pg-plansight_$VERSION-1_$ARCH.deb
+wget $BASE/pg-plansight-exporter_$VERSION-1_$ARCH.deb
+wget $BASE/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
 
 # Install packages
-sudo dpkg -i pg-plansight_<version>-1_amd64.deb pg-plansight-exporter_<version>-1_amd64.deb
+sudo dpkg -i pg-plansight_$VERSION-1_$ARCH.deb pg-plansight-exporter_$VERSION-1_$ARCH.deb
 
 # Fix dependencies if needed
 sudo apt-get install -f
@@ -29,27 +34,54 @@ systemctl status pg-plansight-exporter.service
 
 ### RHEL/Fedora/CentOS (.rpm packages)
 
-RPM assets carry a release number too: `pg-plansight-0.3.0-1.x86_64.rpm`.
-
 ```bash
-# Download the appropriate package for your architecture
-wget https://github.com/egeapak/pg-plansight/releases/latest/download/pg-plansight-<version>-1.x86_64.rpm
-wget https://github.com/egeapak/pg-plansight/releases/latest/download/pg-plansight-exporter-<version>-1.x86_64.rpm
+VERSION=0.2.0
+ARCH=x86_64         # or aarch64, armv7, i686
+BASE=https://github.com/egeapak/pg-plansight/releases/download/v$VERSION
 
-# Install packages (choose one method)
+# Download the packages you need, and the checksums
+wget $BASE/pg-plansight-$VERSION-1.$ARCH.rpm
+wget $BASE/pg-plansight-exporter-$VERSION-1.$ARCH.rpm
+wget $BASE/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
 
-# Method 1: Using rpm (basic)
-sudo rpm -i pg-plansight-<version>-1.x86_64.rpm pg-plansight-exporter-<version>-1.x86_64.rpm
-
-# Method 2: Using dnf (recommended - handles dependencies)
-sudo dnf install pg-plansight-<version>-1.x86_64.rpm pg-plansight-exporter-<version>-1.x86_64.rpm
-
-# Method 3: Using yum (older systems)
-sudo yum install pg-plansight-<version>-1.x86_64.rpm pg-plansight-exporter-<version>-1.x86_64.rpm
+# Install packages. dnf also installs dependencies. On older systems use yum.
+sudo dnf install ./pg-plansight-$VERSION-1.$ARCH.rpm ./pg-plansight-exporter-$VERSION-1.$ARCH.rpm
 
 # Verify installation
 pg-plansight --version
 systemctl status pg-plansight-exporter.service
+```
+
+### PostgreSQL extension
+
+The extension has one package per PostgreSQL major, for x86_64 and arm64. The
+0.2.0 release has PostgreSQL 12–18. Packages for PostgreSQL 19 start with 0.3.0.
+`BASE` and `VERSION` are the same as above.
+
+```bash
+PG=16
+
+# Debian/Ubuntu, amd64 or arm64
+wget $BASE/postgresql-$PG-plansight_$VERSION-1_amd64.deb
+sudo dpkg -i postgresql-$PG-plansight_$VERSION-1_amd64.deb
+
+# RHEL family, x86_64 or aarch64, with PostgreSQL from the PGDG yum repository
+wget $BASE/plansight_$PG-$VERSION-1.x86_64.rpm
+sudo dnf install ./plansight_$PG-$VERSION-1.x86_64.rpm
+```
+
+The package only copies files. Nothing is captured until you
+[enable the extension](#enable).
+
+### Verify where a package was built
+
+`SHA256SUMS` detects a damaged download. Releases after 0.2.0 also carry a signed
+build provenance statement. To check that this repository's release workflow built
+the file, use the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify <package file> --repo egeapak/pg-plansight
 ```
 
 ## Supported Platforms
@@ -163,7 +195,9 @@ The pg-plansight suite consists of three main components:
 ### 3. pg_plansight (PostgreSQL extension)
 - **Purpose**: in-database query-statistics capture (like `pg_stat_statements`),
   no log file required
-- **Install**: built with `pgrx` (PostgreSQL 12–19) — see
+- **Package**: `postgresql-NN-plansight` (DEB) or `plansight_NN` (RPM), where `NN`
+  is the PostgreSQL major
+- **Setup**: see
   [PostgreSQL extension](#postgresql-extension-in-database-capture) below
 - **Config**: `plansight.*` GUCs — see [CONFIGURATION.md](CONFIGURATION.md)
 
@@ -171,13 +205,21 @@ The pg-plansight suite consists of three main components:
 
 Separate from the TUI/exporter above, `pg_plansight` is also a **PostgreSQL
 extension** that captures cumulative query statistics *inside the server* (like
-`pg_stat_statements`), with no log file. Supported majors: **PostgreSQL 12–19**.
+`pg_stat_statements`), with no log file. Supported majors: **PostgreSQL 12–19**
+(packages: 12–18 in 0.2.0, and 19 from 0.3.0).
 
-### Build & install
+Most users install the [release package](#postgresql-extension) and go to
+[Enable](#enable).
 
-The extension is built with [`pgrx`](https://github.com/pgcentralfoundation/pgrx):
+### Build from source
+
+The extension is built with [`pgrx`](https://github.com/pgcentralfoundation/pgrx).
+On Debian or Ubuntu, with the PGDG repository enabled:
 
 ```bash
+sudo apt-get install build-essential pkg-config libssl-dev clang libclang-dev \
+    postgresql-server-dev-16
+
 cargo install cargo-pgrx --locked --version "=0.19.1"
 cargo pgrx init --pg16 "$(which pg_config)"     # or point at your server's pg_config
 
@@ -203,15 +245,40 @@ versioned packages (`postgresql-16-plansight_<version>-1_<arch>.deb` /
 
 ```ini
 # postgresql.conf  (requires a restart — it preloads a worker + executor hooks)
+# Keep the libraries that are already listed, for example:
+#   shared_preload_libraries = 'pg_stat_statements,pg_plansight'
 shared_preload_libraries = 'pg_plansight'
 plansight.capture_mode  = 'hook'      # in-process capture (no auto_explain)
+plansight.database      = 'myapp'     # the database your application uses
 ```
 
 ```sql
--- in the database named by plansight.database (default: postgres)
+-- in the database named by plansight.database, here: myapp
 CREATE EXTENSION pg_plansight;
+SELECT * FROM plansight_check();      -- reports settings that do not work together
 SELECT * FROM plansight.statements_summary ORDER BY total_time_ms DESC;
 ```
+
+Three defaults can make the first result look empty or wrong:
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `plansight.database` | `postgres` | `hook` mode stores only the queries that run in this database. Captures from every other database are dropped, and the only sign is a warning in the server log. |
+| `plansight.min_duration_ms` | `1.0` | Queries faster than 1 ms are skipped. In a small test, that is nearly all of them. |
+| `plansight.sample_rate` | `0.8` | 80% of the remaining executions are captured. `calls` and `total_time_ms` count only the captured ones. |
+
+The worker writes a new capture after at most `plansight.flush_interval` seconds
+(default 10). To see every query in a test, use this and reconnect:
+
+```sql
+ALTER SYSTEM SET plansight.min_duration_ms = 0;
+ALTER SYSTEM SET plansight.sample_rate = 1.0;
+SELECT pg_reload_conf();
+```
+
+**One database per cluster:** there is one worker, and it writes to one database.
+To cover several databases, analyze the server log with `pg-plansight` or the
+exporter, or use the extension's `log` mode with `%d` in `log_line_prefix`.
 
 `CREATE EXTENSION` works without `shared_preload_libraries` too (manual
 `plansight_ingest()` and all SQL functions), but automatic `hook`/`log` capture
@@ -259,6 +326,42 @@ sudo -u pg-plansight head -c1 /var/log/postgresql/postgresql.log >/dev/null \
 > world-readable exposes that to every local user. Grant access via group
 > membership as above; if the log directory's group is not `postgres`, adjust
 > the group rather than the world bits.
+
+On Debian and Ubuntu the log files belong to the group `adm`. The DEB package adds
+the user to both groups.
+
+#### RHEL, Rocky, Alma and Fedora
+
+On these systems the group is not enough, for two reasons:
+
+- PostgreSQL logs to `/var/lib/pgsql/<major>/data/log` by default, and the exporter's
+  default `log_paths` is `/var/log/postgresql/*.log`, so it finds no files.
+- The data directory has mode `0700` and new log files have mode `0600`, so members
+  of the `postgres` group cannot read them.
+
+Do not loosen the mode of the data directory. Move the logs out of it:
+
+```bash
+sudo install -d -o postgres -g postgres -m 0750 /var/log/postgresql
+```
+
+```ini
+# postgresql.conf
+log_directory = '/var/log/postgresql'
+log_file_mode = 0640
+```
+
+```bash
+sudo -u postgres psql -c 'SELECT pg_reload_conf();'
+sudo usermod -a -G postgres pg-plansight
+sudo systemctl restart pg-plansight-exporter
+```
+
+If SELinux is enforcing, give the new directory its default label:
+
+```bash
+sudo restorecon -Rv /var/log/postgresql
+```
 
 ## Upgrading from 0.1.0
 
@@ -486,12 +589,9 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for building from source.
 
 ### Container Images
 
-Container images are not published yet — see
-[PRODUCTION_FEATURES.md](PRODUCTION_FEATURES.md). Build locally from source in
-the meantime.
+Container images are not published. Build locally from source.
 
 ## Getting Help
 
 - **Issues**: https://github.com/egeapak/pg-plansight/issues
-- **Discussions**: https://github.com/egeapak/pg-plansight/discussions
-- **Documentation**: https://github.com/egeapak/pg-plansight/tree/main/docs
+- **Documentation**: https://github.com/egeapak/pg-plansight/tree/master/docs
