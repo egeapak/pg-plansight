@@ -52,7 +52,7 @@ file-io = ["dep:flate2", "dep:bzip2", "dep:hostname"]
 [dev-dependencies]
 # `memchr` is already in the tree via `regex`; it is named here only so
 # `benches/simd_candidates.rs` can measure the scanners against `memmem`.
-approx = "0.5"
+approx = "0.7"
 criterion = { workspace = true }
 memchr = "2.8"
 tempfile = { workspace = true }
