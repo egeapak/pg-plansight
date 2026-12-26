@@ -19,7 +19,7 @@
 //!   tracked around ExecutorRun/Finish (pg_stat_statements-style) rather than
 //!   Start/End, because cursor portals run ExecutorStart at DECLARE and
 //!   ExecutorEnd at CLOSE — a Start/End counter would stay raised for every
-//!   statement executed while a cursor is open. Those two hooks live in
+//!   statement executed while a cursor is open. All four hook functions live in
 //!   `nesting.c`, **not** here: they sit on the executor error path, and a Rust
 //!   frame there strips `constraint_name`/`table_name`/`cursorpos` from every
 //!   error the cluster raises. See `src/nesting.c`.
@@ -45,6 +45,7 @@ use crate::{
     GUC_TRACK_COSTS, GUC_TRACK_IO, GUC_TRACK_NESTED, GUC_TRACK_SETTINGS, GUC_TRACK_TIMING,
     GUC_TRACK_VERBOSE,
 };
+use pgrx::pg_sys::panic::CaughtError;
 use pgrx::pg_sys::pg_try::PgTryBuilder;
 use pgrx::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -104,9 +105,6 @@ fn plansight_capture_timings() -> TableIterator<
         (c / n) as i64,
     ))
 }
-
-static mut PREV_EXECUTOR_START: pg_sys::ExecutorStart_hook_type = None;
-static mut PREV_EXECUTOR_END: pg_sys::ExecutorEnd_hook_type = None;
 
 thread_local! {
     /// Set in the background worker, whose own statements must not be captured:
@@ -358,45 +356,28 @@ fn sampled(rate: f64) -> bool {
 /// Chain our executor hooks. Call only from `_PG_init` during
 /// `shared_preload_libraries` processing.
 pub(crate) fn install() {
-    // pgrx 0.13 (PG12) types the hook pointers `extern "C"`, 0.19 `extern
+    // pgrx 0.13 (PG12) types the callback pointer `extern "C"`, 0.19 `extern
     // "C-unwind"`. The two ABIs have the same representation, and the
-    // `#[pg_guard]` wrappers convert panics to PostgreSQL errors inside the
-    // functions, so reinterpreting the pointers is sound.
+    // `#[pg_guard]` wrapper converts panics to PostgreSQL errors inside the
+    // function, so reinterpreting the pointer is sound.
     #[cfg(not(feature = "pg12"))]
-    let (start_hook, end_hook, xact_cb) = (executor_start, executor_end, xact_callback);
+    let xact_cb = xact_callback;
     #[cfg(feature = "pg12")]
-    let (start_hook, end_hook, xact_cb) = unsafe {
-        (
-            std::mem::transmute::<
-                unsafe extern "C-unwind" fn(*mut pg_sys::QueryDesc, i32),
-                unsafe extern "C" fn(*mut pg_sys::QueryDesc, i32),
-            >(executor_start),
-            std::mem::transmute::<
-                unsafe extern "C-unwind" fn(*mut pg_sys::QueryDesc),
-                unsafe extern "C" fn(*mut pg_sys::QueryDesc),
-            >(executor_end),
-            std::mem::transmute::<
-                unsafe extern "C-unwind" fn(pg_sys::XactEvent::Type, *mut core::ffi::c_void),
-                unsafe extern "C" fn(pg_sys::XactEvent::Type, *mut core::ffi::c_void),
-            >(xact_callback),
-        )
+    let xact_cb = unsafe {
+        std::mem::transmute::<
+            unsafe extern "C-unwind" fn(pg_sys::XactEvent::Type, *mut core::ffi::c_void),
+            unsafe extern "C" fn(pg_sys::XactEvent::Type, *mut core::ffi::c_void),
+        >(xact_callback)
     };
     unsafe {
-        PREV_EXECUTOR_START = pg_sys::ExecutorStart_hook;
-        pg_sys::ExecutorStart_hook = Some(start_hook);
-        // ExecutorRun/ExecutorFinish are chained by the C shim; see the
-        // `plansight_install_nesting_hooks` declaration for why they must not
-        // be Rust frames.
-        plansight_install_nesting_hooks();
-        PREV_EXECUTOR_END = pg_sys::ExecutorEnd_hook;
-        pg_sys::ExecutorEnd_hook = Some(end_hook);
+        plansight_install_executor_hooks(start_before, start_after, end_before);
         pg_sys::RegisterXactCallback(Some(xact_cb), std::ptr::null_mut());
     }
 }
 
-// The executor-nesting shim, implemented in C (`src/nesting.c`).
+// The executor hooks, implemented in C (`src/nesting.c`).
 //
-// ExecutorRun/ExecutorFinish are deliberately NOT hooked from Rust. Both sit on
+// The executor is deliberately NOT hooked from Rust. The hooks sit on
 // the executor error path, and pgrx cannot carry a PostgreSQL error across a
 // Rust frame intact: `#[pg_guard]` re-raises from a `CopyErrorData` snapshot,
 // which drops constraint_name, table_name, schema_name, column_name,
@@ -406,8 +387,12 @@ pub(crate) fn install() {
 // PG_RE_THROW resumes the original longjmp with the original ErrorData
 // untouched.
 unsafe extern "C" {
-    // Chain the C ExecutorRun/ExecutorFinish hooks. Call once, from _PG_init.
-    fn plansight_install_nesting_hooks();
+    // Chain the C executor hooks. Call once, from _PG_init.
+    fn plansight_install_executor_hooks(
+        start_before: unsafe extern "C-unwind" fn(*mut pg_sys::QueryDesc, core::ffi::c_int) -> u32,
+        start_after: unsafe extern "C-unwind" fn(*mut pg_sys::QueryDesc, u32),
+        end_before: unsafe extern "C-unwind" fn(*mut pg_sys::QueryDesc),
+    );
     // Current executor nesting depth (0 == top level).
     fn plansight_nesting_level_get() -> core::ffi::c_int;
     // Reset the depth to 0 at transaction end.
@@ -420,8 +405,17 @@ fn nesting_level() -> i32 {
     unsafe { plansight_nesting_level_get() }
 }
 
+// The capture decision, handed from `start_before` to `start_after` through the
+// C hook. No bit set means "do not capture".
+const WANT: u32 = 1;
+const TRACK_IO: u32 = 1 << 1;
+const TRACK_TIMING: u32 = 1 << 2;
+const CAPTURE_PLAN: u32 = 1 << 3;
+const RING_WAS_FULL: u32 = 1 << 4;
+
+/// Runs before the plan is started: decide, and request instrumentation.
 #[pg_guard]
-unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, eflags: i32) {
+unsafe extern "C-unwind" fn start_before(query_desc: *mut pg_sys::QueryDesc, eflags: i32) -> u32 {
     // Decide capture (incl. sampling) up front, so unsampled queries skip the
     // timing instrumentation entirely — that overhead is paid during execution
     // and cannot be recovered later. Top-level only by default (NESTING_LEVEL is
@@ -438,7 +432,9 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
         && !query_desc.is_null()
         && !CAPTURING.with(Cell::get)
         && (eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32) == 0
-        && (top_level || GUC_TRACK_NESTED.get());
+        && (top_level || GUC_TRACK_NESTED.get())
+        // The worker does not run on a standby, and nothing could be written.
+        && !pg_sys::RecoveryInProgress();
     // queryId is computed during planning, so it's available here — needed for
     // stratified `sample_by=query_id` sampling. 0 when unavailable (PG12/PG13/off).
     // `as i64` reads it uniformly across versions (uint64 ≤ PG17, int64 on
@@ -477,18 +473,26 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
         (*query_desc).instrument_options |= opts;
     }
 
-    match PREV_EXECUTOR_START {
-        Some(prev) => prev(query_desc, eflags),
-        None => pg_sys::standard_ExecutorStart(query_desc, eflags),
+    if !want {
+        return 0;
     }
+    let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+    WANT | flag(track_io, TRACK_IO)
+        | flag(track_timing, TRACK_TIMING)
+        | flag(capture_plan, CAPTURE_PLAN)
+        | flag(ring_was_full, RING_WAS_FULL)
+}
 
+/// Runs after the plan is started: time the query and remember the decision.
+#[pg_guard]
+unsafe extern "C-unwind" fn start_after(query_desc: *mut pg_sys::QueryDesc, decision: u32) {
     // standard_ExecutorStart instruments the plan nodes but does not allocate a
     // whole-query Instrumentation; do it ourselves (as auto_explain does) so
     // `totaltime` is finalized at ExecutorEnd. We own (and will capture) the
     // query only if WE allocated it — never finalize instrumentation another
     // extension (e.g. auto_explain) already allocated.
     let mut we_own = false;
-    if want && !query_desc.is_null() {
+    if decision & WANT != 0 && !query_desc.is_null() {
         let qd = &mut *query_desc;
         we_own = ensure_query_timer(qd);
     }
@@ -512,18 +516,19 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
             map.push((
                 query_desc as usize,
                 SampleEntry {
-                    track_io,
-                    track_timing,
-                    capture_plan,
-                    ring_was_full,
+                    track_io: decision & TRACK_IO != 0,
+                    track_timing: decision & TRACK_TIMING != 0,
+                    capture_plan: decision & CAPTURE_PLAN != 0,
+                    ring_was_full: decision & RING_WAS_FULL != 0,
                 },
             ));
         }
     });
 }
 
+/// Runs before the plan is shut down, while its instrumentation still exists.
 #[pg_guard]
-unsafe extern "C-unwind" fn executor_end(query_desc: *mut pg_sys::QueryDesc) {
+unsafe extern "C-unwind" fn end_before(query_desc: *mut pg_sys::QueryDesc) {
     let entry = SAMPLE_MAP.with(|s| {
         let mut map = s.borrow_mut();
         map.iter()
@@ -532,10 +537,6 @@ unsafe extern "C-unwind" fn executor_end(query_desc: *mut pg_sys::QueryDesc) {
     });
     if let Some(entry) = entry {
         maybe_capture(query_desc, entry);
-    }
-    match PREV_EXECUTOR_END {
-        Some(prev) => prev(query_desc),
-        None => pg_sys::standard_ExecutorEnd(query_desc),
     }
 }
 
@@ -758,6 +759,7 @@ unsafe fn with_rendered_plan(
     // concurrency here — a backend is single-threaded.
     let subxact_started = AtomicBool::new(false);
     let started_flag = &subxact_started;
+    let outer_holdoff = pg_sys::InterruptHoldoffCount;
 
     PgTryBuilder::new(move || {
         let scratch = render_context();
@@ -772,7 +774,12 @@ unsafe fn with_rendered_plan(
             prof_add(&PROF_CONSUME_NS, t_consume);
         } else {
             let t_render = prof_start();
+            // Hold interrupts, or a cancel or statement timeout that arrives now
+            // would be raised in here and swallowed with the other errors. Held,
+            // it stays pending and is raised at the next check after us.
+            pg_sys::InterruptHoldoffCount += 1;
             let rendered = render_plan(query_desc, track_io, track_timing);
+            pg_sys::InterruptHoldoffCount -= 1;
             prof_add(&PROF_RENDER_NS, t_render);
             if let Some((ptr, len)) = rendered {
                 let t_consume = prof_start();
@@ -782,7 +789,21 @@ unsafe fn with_rendered_plan(
         }
         pg_sys::ReleaseCurrentSubTransaction();
     })
-    .catch_others(|_| {
+    .catch_others(|error| {
+        pg_sys::InterruptHoldoffCount = outer_holdoff;
+        // Synchronous mode waits for locks in its UPSERT, where a cancel must
+        // work. Raise it again once the subtransaction is gone.
+        let code = match &error {
+            CaughtError::PostgresError(report)
+            | CaughtError::ErrorReport(report)
+            | CaughtError::RustPanic {
+                ereport: report, ..
+            } => report.sql_error_code(),
+        };
+        if code == PgSqlErrorCode::ERRCODE_QUERY_CANCELED {
+            pg_sys::QueryCancelPending = 1;
+            pg_sys::InterruptPending = 1;
+        }
         // Best-effort: capture never breaks the query. Rolling the
         // subtransaction back releases every resource the failed render
         // acquired.

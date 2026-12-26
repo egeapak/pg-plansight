@@ -771,7 +771,8 @@ fn plansight_reset() {
 /// render + ring push / sync persist, *excluding* per-node execution
 /// instrumentation). `overhead_calls` is how many captures ran; the µs columns
 /// show how cheap (or not) capture is. `dropped_total` rising means the ring
-/// overflows between worker drains. The overhead counters reset with
+/// overflows between worker drains. `foreign_total` counts captures from
+/// databases other than `plansight.database`, which are discarded. The overhead counters reset with
 /// `plansight_reset_stats()`.
 /// Raise a clean PostgreSQL error when the shared-memory ring is unavailable
 /// (library not in shared_preload_libraries). Without this, touching the ring
@@ -805,6 +806,7 @@ fn plansight_capture_stats() -> TableIterator<
         name!(overhead_min_us, f64),
         name!(overhead_max_us, f64),
         name!(overhead_stddev_us, f64),
+        name!(foreign_total, i64),
     ),
 > {
     require_preloaded();
@@ -843,6 +845,7 @@ fn plansight_capture_stats() -> TableIterator<
         min_us,
         max_us,
         stddev_us,
+        ring::foreign_total() as i64,
     ))
 }
 
@@ -854,6 +857,14 @@ fn plansight_capture_stats() -> TableIterator<
 fn plansight_reset_stats() {
     require_preloaded();
     ring::reset_overhead();
+}
+
+/// First column of the first row, `None` on NULL, no row or an `spi::Error`.
+/// Unlike `Spi::get_one` this runs read-only, so it also works on a standby.
+fn read_one<T: FromDatum + IntoDatum>(sql: &str) -> Option<T> {
+    Spi::connect(|client| client.select(sql, Some(1), &[])?.first().get::<T>(1))
+        .ok()
+        .flatten()
 }
 
 /// Configuration doctor: report inconsistencies between the `plansight.*`
@@ -886,9 +897,7 @@ fn plansight_check() -> TableIterator<
     }
     // Read a (possibly foreign / possibly unset) GUC; None if it doesn't exist.
     let get = |name: &str| -> Option<String> {
-        Spi::get_one::<String>(&format!("SELECT current_setting('{name}', true)"))
-            .ok()
-            .flatten()
+        read_one::<String>(&format!("SELECT current_setting('{name}', true)"))
             .filter(|s| !s.is_empty())
     };
     let our_guc = |g: &StringGuc| -> String {
@@ -932,10 +941,7 @@ fn plansight_check() -> TableIterator<
     let want_db = our_guc(&GUC_DATABASE);
     // current_database() is of SQL type `name`; cast to text so get_one::<String>
     // doesn't silently fail (which would falsely look like a DB mismatch).
-    let cur_db = Spi::get_one::<String>("SELECT current_database()::text")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let cur_db = read_one::<String>("SELECT current_database()::text").unwrap_or_default();
     if !want_db.is_empty() && want_db != cur_db {
         // An error, not a warning, whenever capture is actually enabled: the
         // worker filters drained records to its own database and *discards* the
@@ -965,6 +971,13 @@ fn plansight_check() -> TableIterator<
         );
     }
 
+    // A parameter set in postgresql.conf exists even when the library that owns
+    // it is not loaded. pg_settings lists only parameters that a library defined.
+    let auto_explain_loaded = read_one::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'auto_explain.log_min_duration')",
+    )
+    .unwrap_or(false);
+
     match mode {
         CaptureMode::Log => {
             if our_guc(&GUC_LOG_PATH).trim().is_empty() {
@@ -975,7 +988,7 @@ fn plansight_check() -> TableIterator<
                     "capture_mode=log but plansight.log_path is empty — nothing is tailed."
                 );
             }
-            if get("auto_explain.log_min_duration").is_none() {
+            if !auto_explain_loaded {
                 add!(
                     "error",
                     "log.auto_explain_missing",
@@ -1019,15 +1032,36 @@ fn plansight_check() -> TableIterator<
                     "sample_rate=0 — hook mode captures nothing."
                 );
             }
+            if GUC_SAMPLE_RATE.get() > 0.0 && GUC_SAMPLE_RATE.get() < 1.0 {
+                add!(
+                    "info",
+                    "hook.sampled",
+                    "hook",
+                    format!(
+                        "sample_rate={}: calls, total times and histograms count only the \
+                         sampled executions and are not scaled up. Set sample_rate = 1 for \
+                         full counts.",
+                        GUC_SAMPLE_RATE.get()
+                    )
+                );
+            }
+            if unsafe { pg_sys::RecoveryInProgress() } {
+                add!(
+                    "warning",
+                    "hook.standby",
+                    "hook",
+                    "this server is a standby: hook mode captures nothing here until it \
+                     is promoted."
+                );
+            }
             // Co-loading auto_explain ahead of pg_plansight silently disables
             // hook capture: auto_explain's ExecutorStart allocates
             // queryDesc->totaltime first, so we never take ownership of the
             // instrumentation and never record a sample. There is no error and
             // no warning at runtime — capture just returns nothing — so surface
             // it here. Preload order is what matters, not mere co-existence.
-            if get("auto_explain.log_min_duration")
-                .map(|v| v.trim() != "-1")
-                .unwrap_or(false)
+            if auto_explain_loaded
+                && get("auto_explain.log_min_duration").is_some_and(|v| v.trim() != "-1")
             {
                 let position_of = |needle: &str| {
                     preload_list
@@ -1134,6 +1168,25 @@ fn plansight_check() -> TableIterator<
                 "the capture ring has overflowed {dropped} times (lifetime) — lower \
                  sample_rate, raise min_duration_ms, or shorten flush_interval so the \
                  worker drains more often."
+            )
+        );
+    }
+
+    let foreign = if ring::is_available() {
+        ring::foreign_total()
+    } else {
+        0
+    };
+    if foreign > 0 {
+        add!(
+            "warning",
+            "ring.foreign_captures",
+            "ring",
+            format!(
+                "{foreign} capture(s) from other databases were discarded since the server \
+                 started: hook mode stores only '{want_db}' (plansight.database). Set \
+                 plansight.database to the database whose queries you want, and create the \
+                 extension there."
             )
         );
     }
@@ -1449,6 +1502,45 @@ mod tests {
             formatted.contains("SELECT") && formatted.contains("FROM"),
             "expected pretty-printed SQL, got: {formatted}"
         );
+    }
+
+    #[pg_test]
+    fn check_ignores_auto_explain_settings_without_the_library() {
+        Spi::run("SET LOCAL plansight.capture_mode = 'hook'").unwrap();
+        Spi::run("SET LOCAL plansight.sample_rate = 0.5").unwrap();
+        // A placeholder, as left by a line in postgresql.conf.
+        Spi::run("SET LOCAL auto_explain.log_min_duration = 0").unwrap();
+        let codes = Spi::get_one::<String>(
+            "SELECT string_agg(code, ',') FROM plansight_check() WHERE category = 'hook'",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!codes.contains("auto_explain"), "not loaded, got {codes}");
+        assert!(codes.contains("hook.sampled"), "got {codes}");
+    }
+
+    /// A cancel during capture must reach the user's statement.
+    #[pg_test(error = "canceling statement due to user request")]
+    fn cancel_during_capture_is_not_swallowed() {
+        for setting in [
+            "capture_mode = 'hook'",
+            "sample_rate = 1.0",
+            "min_duration_ms = 0",
+            "synchronous = off",
+            "track_nested = on",
+        ] {
+            Spi::run(&format!("SET LOCAL plansight.{setting}")).unwrap();
+        }
+        // Set the flags that the signal handler sets, right before the CLOSE
+        // that runs ExecutorEnd and with it the capture.
+        Spi::run("DECLARE cancel_probe CURSOR FOR SELECT count(*) FROM pg_class").unwrap();
+        Spi::run("FETCH ALL FROM cancel_probe").unwrap();
+        unsafe {
+            pg_sys::QueryCancelPending = 1;
+            pg_sys::InterruptPending = 1;
+        }
+        Spi::run("CLOSE cancel_probe").unwrap();
+        Spi::run("SELECT 1").unwrap();
     }
 
     #[pg_test]
@@ -1916,6 +2008,17 @@ mod tests {
             captures[0].query_id, 101,
             "and it must be the current-database record, not the foreign one"
         );
+        assert!(
+            Spi::get_one::<i64>("SELECT foreign_total FROM plansight_capture_stats()")
+                .unwrap()
+                .unwrap()
+                >= 1
+        );
+        let reported = Spi::get_one::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM plansight_check() WHERE code = 'ring.foreign_captures')",
+        )
+        .unwrap();
+        assert_eq!(reported, Some(true));
         assert_eq!(
             foreign, 1,
             "the other-database record must be counted as foreign and dropped"
