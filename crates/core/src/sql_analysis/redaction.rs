@@ -9,10 +9,14 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 /// guaranteed.
 ///
 /// The input is normalized text, so most literals are `$n` placeholders already.
-/// Some are not: the normalizer stops at a parameter limit, keeps typed literals
-/// (`DATE '...'`), and returns raw SQL when the statement does not parse. This
-/// function therefore does not trust the text. It looks at every token, replaces
-/// each remaining string with `'?'` and each number with `0`, and drops comments.
+/// Some are not: the normalizer stops at a parameter limit, keeps function bodies
+/// and column numbers (`ORDER BY 2`), and returns raw SQL when the statement does
+/// not parse. This function therefore does not trust the text. It looks at every
+/// token, replaces each remaining string with `'?'` and each number with `0`, and
+/// drops comments.
+///
+/// Column numbers become `0` too, so two query groups can have the same redacted
+/// text. Their fingerprints still differ.
 ///
 /// SQL that does not parse returns `None`. Its token boundaries are not reliable:
 /// with `standard_conforming_strings = off`, `'it\'s secret'` tokenizes as a

@@ -7,14 +7,18 @@ use super::guarded_parse::parse_statements;
 use crate::analysis::consolidated_config::NormalizationConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{Expr, InTarget, Statement, Value, visit_expressions_mut};
+use sqlparser::ast::{
+    CastKind, CreateFunctionBody, DataType, Distinct, Expr, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, Ident, InTarget, OrderBy, OrderByKind, Select, Statement,
+    TypedString, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut, visit_expressions_mut,
+};
 use std::ops::ControlFlow;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// Information about a literal value that was normalized
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiteralInfo {
-    /// Position in the parameter list (1-based)
+    /// Number of the placeholder that replaced the literal: 2 for `$2`
     pub position: usize,
     /// Type of the literal that was replaced
     pub literal_type: LiteralType,
@@ -58,6 +62,9 @@ pub struct NormalizationResult {
 /// Main query normalizer that uses AST parsing
 pub struct QueryNormalizer {
     parameter_counter: usize,
+    /// Highest `$n` that the statement itself uses. New placeholders start after
+    /// it, so that a literal never shares a number with a bind parameter.
+    first_free_offset: usize,
     config: NormalizationConfig,
     literals: Vec<LiteralInfo>,
     truncated: bool,
@@ -68,6 +75,7 @@ impl QueryNormalizer {
     pub fn new(config: NormalizationConfig) -> Self {
         Self {
             parameter_counter: 0,
+            first_free_offset: 0,
             config,
             literals: Vec::new(),
             truncated: false,
@@ -78,11 +86,18 @@ impl QueryNormalizer {
     pub fn normalize(&mut self, sql: &str) -> Result<NormalizationResult> {
         // Reset state for new query
         self.parameter_counter = 0;
+        self.first_free_offset = 0;
         self.literals.clear();
         self.truncated = false;
 
         let mut statements =
             parse_statements(sql).with_context(|| format!("Failed to parse SQL: {}", sql))?;
+
+        if self.config.normalize_literals {
+            let mut prepare = Prepare::default();
+            let _ = statements.visit(&mut prepare);
+            self.first_free_offset = prepare.highest_placeholder;
+        }
 
         // Apply normalization to each statement
         for statement in &mut statements {
@@ -149,11 +164,10 @@ impl QueryNormalizer {
                 return ControlFlow::<()>::Continue(());
             }
 
-            if let Expr::Value(value_with_span) = expr
-                && self.should_normalize_value(&value_with_span.value)
-                && let Some(placeholder) = self.add_parameter(&value_with_span.value, "expression")
+            if self.is_literal(expr)
+                && let Some(placeholder) = self.replace_literal(expr, "expression")
             {
-                value_with_span.value = Value::Placeholder(placeholder);
+                *expr = placeholder;
             }
             ControlFlow::Continue(())
         });
@@ -176,23 +190,49 @@ impl QueryNormalizer {
                 ..
             } = expr
                 && list.len() > 1
-                && list.iter().all(
-                    |item| matches!(item, Expr::Value(v) if self.should_normalize_value(&v.value)),
-                )
-            {
-                let span = match &list[0] {
-                    Expr::Value(v) => v.span,
-                    _ => return ControlFlow::Continue(()),
-                };
+                && list.iter().all(|item| self.is_literal(item))
+                // `(DATE '...', TIMESTAMP '...')` has no single type to keep.
+                && list
+                    .iter()
+                    .all(|item| literal_type_name(item) == literal_type_name(&list[0]))
                 // One parameter stands for the whole list, whatever its length.
-                if let Some(placeholder) =
-                    self.add_parameter(&Value::Number("0".to_string(), false), "in_list")
-                {
-                    *list = vec![Expr::Value(Value::Placeholder(placeholder).with_span(span))];
-                }
+                && let Some(placeholder) = self.replace_literal(&list[0], "in_list")
+            {
+                *list = vec![placeholder];
             }
             ControlFlow::Continue(())
         });
+    }
+
+    fn is_literal(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Value(v) => self.should_normalize_value(&v.value),
+            Expr::TypedString(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The expression that stands for the literal `expr`. A typed literal keeps
+    /// its type: `DATE '2024-01-01'` becomes `$1::DATE`, which is still valid SQL.
+    fn replace_literal(&mut self, expr: &Expr, context: &str) -> Option<Expr> {
+        let (value, data_type) = match expr {
+            Expr::Value(value) => (value, None),
+            Expr::TypedString(TypedString {
+                value, data_type, ..
+            }) => (value, Some(data_type)),
+            _ => return None,
+        };
+        let name = self.add_parameter(&value.value, data_type, context)?;
+        let placeholder = Expr::Value(Value::Placeholder(name).with_span(value.span));
+        Some(match data_type {
+            None => placeholder,
+            Some(data_type) => Expr::Cast {
+                kind: CastKind::DoubleColon,
+                expr: Box::new(placeholder),
+                data_type: data_type.clone(),
+                format: None,
+            },
+        })
     }
 
     /// Check if a value should be normalized
@@ -202,6 +242,12 @@ impl QueryNormalizer {
             Value::SingleQuotedString(_)
                 | Value::DoubleQuotedString(_)
                 | Value::EscapedStringLiteral(_)
+                | Value::UnicodeStringLiteral(_)
+                | Value::NationalStringLiteral(_)
+                | Value::DollarQuotedString(_)
+                | Value::HexStringLiteral(_)
+                // PostgreSQL bit strings: `B'101'`.
+                | Value::SingleQuotedByteStringLiteral(_)
                 | Value::Number(_, _)
                 | Value::Boolean(_)
                 | Value::Null
@@ -216,7 +262,12 @@ impl QueryNormalizer {
 
     /// Add a new parameter and return its placeholder
     /// Returns None if parameter limit is exceeded, causing normalization to be truncated
-    fn add_parameter(&mut self, value: &Value, context: &str) -> Option<String> {
+    fn add_parameter(
+        &mut self,
+        value: &Value,
+        data_type: Option<&DataType>,
+        context: &str,
+    ) -> Option<String> {
         if self.parameter_counter >= self.config.max_parameters {
             // Mark as truncated and stop normalization
             self.truncated = true;
@@ -225,25 +276,163 @@ impl QueryNormalizer {
 
         self.parameter_counter += 1;
 
-        let literal_type = match value {
-            Value::SingleQuotedString(_)
-            | Value::DoubleQuotedString(_)
-            | Value::EscapedStringLiteral(_) => LiteralType::String,
-            Value::Number(_, _) => LiteralType::Number,
-            Value::Boolean(_) => LiteralType::Boolean,
-            Value::Null => LiteralType::Null,
-            _ => LiteralType::String, // fallback
+        let position = self.first_free_offset + self.parameter_counter;
+
+        let literal_type = match (data_type, value) {
+            (Some(DataType::Date), _) => LiteralType::Date,
+            (Some(DataType::Timestamp(..)), _) => LiteralType::Timestamp,
+            (_, Value::Number(_, _)) => LiteralType::Number,
+            (_, Value::Boolean(_)) => LiteralType::Boolean,
+            (_, Value::Null) => LiteralType::Null,
+            _ => LiteralType::String,
         };
 
         let literal_info = LiteralInfo {
-            position: self.parameter_counter,
+            position,
             literal_type,
             original_value: format!("{}", value),
             context: context.to_string(),
         };
 
         self.literals.push(literal_info);
-        Some(format!("${}", self.parameter_counter))
+        Some(format!("${position}"))
+    }
+}
+
+/// The type of a typed literal such as `DATE '2024-01-01'`.
+fn literal_type_name(expr: &Expr) -> Option<&DataType> {
+    match expr {
+        Expr::TypedString(typed) => Some(&typed.data_type),
+        _ => None,
+    }
+}
+
+/// Rewrites a statement so that the literal replacement treats equal shapes
+/// equally, and finds the highest placeholder that is already in use.
+#[derive(Default)]
+struct Prepare {
+    highest_placeholder: usize,
+}
+
+impl Prepare {
+    /// Protect a literal from the replacement: it becomes a name, which the
+    /// replacement does not touch and which prints the same.
+    fn keep(expr: &mut Expr) {
+        if let Expr::Value(value) = expr {
+            *expr = Expr::Identifier(Ident::with_span(value.span, value.value.to_string()));
+        }
+    }
+
+    /// `ORDER BY 2` names an output column. It is part of the query shape, not a
+    /// value. PostgreSQL ignores parentheses here: `ORDER BY (2)` is the same.
+    fn keep_ordinal(expr: &mut Expr) {
+        match expr {
+            Expr::Value(ValueWithSpan {
+                value: Value::Number(number, _),
+                ..
+            }) if number.bytes().all(|b| b.is_ascii_digit()) => Self::keep(expr),
+            Expr::Nested(inner) => Self::keep_ordinal(inner),
+            _ => {}
+        }
+    }
+
+    /// Like [`Self::keep_ordinal`], for the forms that only `GROUP BY` has.
+    fn keep_group_ordinals(expr: &mut Expr) {
+        match expr {
+            Expr::GroupingSets(sets) | Expr::Cube(sets) | Expr::Rollup(sets) => {
+                sets.iter_mut()
+                    .flatten()
+                    .for_each(Self::keep_group_ordinals);
+            }
+            Expr::Tuple(items) => items.iter_mut().for_each(Self::keep_group_ordinals),
+            // sqlparser reads a `ROLLUP` inside `GROUPING SETS` as a function call.
+            Expr::Function(function) => {
+                let name = function.name.to_string();
+                if let FunctionArguments::List(list) = &mut function.args
+                    && ["rollup", "cube"]
+                        .iter()
+                        .any(|n| name.eq_ignore_ascii_case(n))
+                {
+                    for arg in &mut list.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+                            Self::keep_group_ordinals(expr);
+                        }
+                    }
+                }
+            }
+            expr => Self::keep_ordinal(expr),
+        }
+    }
+}
+
+impl VisitorMut for Prepare {
+    type Break = ();
+
+    /// The body of a function is code. Two functions with different bodies are
+    /// two statements, and `CREATE FUNCTION ... AS $1` does not parse.
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
+        if let Statement::CreateFunction(function) = statement
+            && let Some(CreateFunctionBody::AsBeforeOptions { body, link_symbol }) =
+                &mut function.function_body
+        {
+            Self::keep(body);
+            link_symbol.iter_mut().for_each(Self::keep);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_order_by(&mut self, order_by: &mut OrderBy) -> ControlFlow<()> {
+        if let OrderByKind::Expressions(items) = &mut order_by.kind {
+            items
+                .iter_mut()
+                .for_each(|item| Self::keep_ordinal(&mut item.expr));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_group_by(&mut self, group_by: &mut GroupByExpr) -> ControlFlow<()> {
+        if let GroupByExpr::Expressions(items, _) = group_by {
+            items.iter_mut().for_each(Self::keep_group_ordinals);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        if let Some(Distinct::On(items)) = &mut select.distinct {
+            items.iter_mut().for_each(Self::keep_ordinal);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<()> {
+        if let Value::Placeholder(name) = &value.value
+            && let Some(number) = name.strip_prefix('$').and_then(|n| n.parse::<u16>().ok())
+        {
+            // PostgreSQL allows at most 65535 parameters.
+            self.highest_placeholder = self.highest_placeholder.max(number.into());
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// `-5` is one literal, as in PostgreSQL. Without this, `x > -5` and `x > 5`
+    /// are two shapes. `- -5` is `5`; `--5` would print as a comment.
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: operand,
+        } = expr
+            && let Expr::Value(ValueWithSpan {
+                value: Value::Number(number, long),
+                span,
+            }) = operand.as_ref()
+        {
+            let negated = match number.strip_prefix('-') {
+                Some(positive) => positive.to_string(),
+                None => format!("-{number}"),
+            };
+            *expr = Expr::Value(Value::Number(negated, *long).with_span(*span));
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -322,6 +511,130 @@ mod tests {
             "a non-literal element must survive normalisation: {}",
             result.normalized_sql
         );
+    }
+
+    fn normalized(sql: &str) -> String {
+        let result = normalize_query_enhanced(sql).unwrap();
+        assert!(result.successful, "{sql}: {:?}", result.error_message);
+        result.normalized_sql
+    }
+
+    #[test]
+    fn every_literal_form_becomes_a_placeholder() {
+        for (sql, expected) in [
+            ("SELECT DATE '2024-01-01'", "SELECT $1::DATE"),
+            (
+                "SELECT TIMESTAMP '2024-01-01 10:00'",
+                "SELECT $1::TIMESTAMP",
+            ),
+            ("SELECT $$text$$", "SELECT $1"),
+            ("SELECT $tag$text$tag$", "SELECT $1"),
+            ("SELECT B'101'", "SELECT $1"),
+            ("SELECT X'1F'", "SELECT $1"),
+            ("SELECT N'text'", "SELECT $1"),
+            ("SELECT U&'text'", "SELECT $1"),
+        ] {
+            assert_eq!(normalized(sql), expected, "{sql}");
+        }
+        assert_eq!(
+            normalized("SELECT * FROM t WHERE d IN (DATE '2024-01-01', DATE '2024-01-02')"),
+            normalized("SELECT * FROM t WHERE d IN (DATE '2024-01-01')"),
+        );
+        for (typed, cast) in [
+            ("inet '10.0.0.1'", "'10.0.0.1'::inet"),
+            ("uuid 'a'", "'a'::uuid"),
+            ("json '{}'", "'{}'::json"),
+        ] {
+            assert_eq!(
+                normalized(&format!("SELECT {typed}")),
+                normalized(&format!("SELECT {cast}")),
+            );
+        }
+    }
+
+    #[test]
+    fn column_ordinals_are_part_of_the_shape() {
+        for sql in [
+            "SELECT a, b FROM t ORDER BY 1",
+            "SELECT a, b FROM t ORDER BY 2 DESC",
+            "SELECT a, b FROM t GROUP BY 1, 2",
+            "SELECT a, b FROM t GROUP BY ROLLUP (1, 2)",
+            "SELECT DISTINCT ON (1) a, b FROM t",
+        ] {
+            assert_eq!(normalized(sql), sql);
+        }
+        // Not ordinals: values inside an expression.
+        assert_eq!(
+            normalized("SELECT a FROM t ORDER BY a + 1 LIMIT 3"),
+            "SELECT a FROM t ORDER BY a + $1 LIMIT $2"
+        );
+    }
+
+    #[test]
+    fn new_placeholders_do_not_reuse_a_bind_parameter() {
+        assert_eq!(
+            normalized("SELECT $1::text FROM t WHERE u = 'lit' AND v = $2"),
+            "SELECT $1::TEXT FROM t WHERE u = $3 AND v = $2"
+        );
+        assert_ne!(
+            normalized("SELECT * FROM t WHERE a = $1 AND b = 5"),
+            normalized("SELECT * FROM t WHERE a = $1 AND b = $1"),
+        );
+    }
+
+    #[test]
+    fn the_sign_belongs_to_the_number() {
+        assert_eq!(
+            normalized("SELECT * FROM t WHERE x > -5 AND y IN (1, -2)"),
+            normalized("SELECT * FROM t WHERE x > 5 AND y IN (1, 2, 3)"),
+        );
+        assert_eq!(normalized("SELECT a - 5, -a"), "SELECT a - $1, -a");
+        assert_eq!(normalized("SELECT - -5"), "SELECT $1");
+    }
+
+    #[test]
+    fn ordinals_in_parentheses_and_nested_sets_are_kept() {
+        for sql in [
+            "SELECT a, b FROM t ORDER BY (2)",
+            "SELECT a, b FROM t GROUP BY (1, 2)",
+            "SELECT a, b, c FROM t GROUP BY GROUPING SETS (ROLLUP (1, 2), (3))",
+        ] {
+            let text = normalized(sql);
+            assert!(!text.contains('$'), "{sql}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_function_body_is_kept() {
+        for body in ["$$ SELECT 1 $$", "'SELECT 1'", "$f$ SELECT 'it''s' $f$"] {
+            let sql = format!("CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS {body}");
+            let text = normalized(&sql);
+            assert!(text.contains(body), "{text}");
+            assert_eq!(normalized(&text), text);
+            // The text parses again, so redaction can remove the body.
+            let redacted = crate::sql_analysis::redact_sql(&text).expect("parses");
+            assert!(!redacted.contains("SELECT"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_different_types_is_not_collapsed() {
+        assert_eq!(
+            normalized("SELECT * FROM t WHERE d IN (DATE '2024-01-01', TIMESTAMP '2024-01-02')"),
+            "SELECT * FROM t WHERE d IN ($1::DATE, $2::TIMESTAMP)"
+        );
+    }
+
+    /// Exports, bundles and redaction parse the normalized text again.
+    #[test]
+    fn normalized_text_is_a_fixed_point() {
+        for sql in [
+            "SELECT DATE '2024-01-01', -5, $1 FROM t GROUP BY 1, 2 ORDER BY 2",
+            "SELECT * FROM t WHERE d IN (DATE '2024-01-01', DATE '2024-01-02') AND a = -1",
+        ] {
+            let once = normalized(sql);
+            assert_eq!(normalized(&once), once);
+        }
     }
 
     /// A single-element IN is equivalent to `=` and keeps the ordinary
