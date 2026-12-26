@@ -1,0 +1,265 @@
+//! The only place in this crate that may call `sqlparser`.
+//!
+//! Query text is untrusted: it comes from server logs, from the executor hook,
+//! and from SQL functions that any database role can call. `sqlparser` limits
+//! its own recursion, but two shapes get past that limit and overflow the stack,
+//! which aborts the process (and, inside a backend, restarts the whole server):
+//!
+//! - Operator and set-operation chains (`1+1+...`, `a OR b OR ...`,
+//!   `SELECT .. UNION SELECT ..`). The parser builds them in a loop, so parsing
+//!   succeeds, but the tree is as deep as the chain is long. Walking, printing
+//!   or dropping the tree then recurses once per level.
+//! - Joins with no condition (`t JOIN t JOIN t ...`). The parser reads each one
+//!   as nested inside the previous one and does not count that recursion.
+//!
+//! [`parse_statements`] checks the token stream for both before it parses.
+//! Refused input takes the same path as any SQL that does not parse.
+
+use sqlparser::ast::Statement;
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+
+/// Longest accepted SQL text. The syntax tree needs about 500 times the memory
+/// of the text for a list of small literals, so this keeps the peak near 130 MB.
+pub(crate) const MAX_SQL_BYTES: usize = 256 * 1024;
+
+/// Upper bound on the depth of any tree the parser can build in a loop.
+///
+/// The most expensive walker in this crate needs about 350 bytes of stack per
+/// level in a release build and 1 KB in a debug build, so this fits in the 2 MiB
+/// stack of a Rust thread.
+pub(crate) const MAX_CHAIN_TOKENS: usize = 1500;
+
+/// Joins that may wait for their `ON`/`USING` at the same time. Real queries
+/// nest a handful at most (`a JOIN b JOIN c ON .. ON ..`).
+pub(crate) const MAX_OPEN_JOINS: usize = 16;
+
+/// Total joins in one query level and the levels around it. This holds even if
+/// [`MAX_OPEN_JOINS`] miscounts: each nested join costs about 7 KB of stack.
+pub(crate) const MAX_JOINS: usize = 200;
+
+/// Parse `sql` with the PostgreSQL dialect, refusing input whose syntax tree
+/// could overflow the stack.
+pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    if sql.len() > MAX_SQL_BYTES {
+        return Err(refused(format!(
+            "query text is {} bytes, limit is {MAX_SQL_BYTES}",
+            sql.len()
+        )));
+    }
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location()?;
+    check_depth(&tokens)?;
+    Parser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+}
+
+fn refused(reason: String) -> ParserError {
+    ParserError::ParserError(format!("SQL too complex to parse safely: {reason}"))
+}
+
+/// Counts for one bracket level.
+#[derive(Default, Clone, Copy)]
+struct Level {
+    /// Tokens since the last comma that could each add a level to an expression.
+    chain: usize,
+    /// Set operators. A comma does not end a set-operation chain
+    /// (`SELECT a, b UNION SELECT a, b`), so these are counted apart.
+    set_ops: usize,
+    joins: usize,
+    open_joins: usize,
+}
+
+impl Level {
+    fn plus(self, other: Level) -> Level {
+        Level {
+            chain: self.chain + other.chain,
+            set_ops: self.set_ops + other.set_ops,
+            joins: self.joins + other.joins,
+            open_joins: self.open_joins + other.open_joins,
+        }
+    }
+}
+
+/// Reject token streams that could produce a tree or a parser recursion that is
+/// too deep. Every chained node consumes at least one operator, keyword or
+/// opening bracket, so counting those gives an upper bound that does not depend
+/// on the details of the grammar.
+fn check_depth(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
+    // `outer` is the sum of all enclosing levels, which are saved in `stack`.
+    let mut stack: Vec<(Level, Level)> = Vec::new();
+    let mut outer = Level::default();
+    let mut level = Level::default();
+    let mut previous: Option<&Token> = None;
+
+    for token in tokens.iter().map(|t| &t.token) {
+        match token {
+            Token::Whitespace(_) => continue,
+            Token::SemiColon => level = Level::default(),
+            Token::Comma => level.chain = 0,
+            Token::LParen | Token::LBracket | Token::LBrace => {
+                level.chain += 1;
+                stack.push((outer, level));
+                outer = outer.plus(level);
+                level = Level::default();
+            }
+            Token::RParen | Token::RBracket | Token::RBrace => {
+                if let Some((saved_outer, saved_level)) = stack.pop() {
+                    outer = saved_outer;
+                    level = saved_level;
+                }
+            }
+            Token::Word(word) => match word.keyword {
+                Keyword::NoKeyword => {}
+                Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT | Keyword::MINUS => {
+                    level.set_ops += 1;
+                }
+                Keyword::JOIN => {
+                    level.joins += 1;
+                    if !matches!(keyword(previous), Some(Keyword::CROSS | Keyword::NATURAL)) {
+                        level.open_joins += 1;
+                    }
+                }
+                Keyword::ON | Keyword::USING if ends_table(previous) => {
+                    level.open_joins = level.open_joins.saturating_sub(1);
+                }
+                _ => level.chain += 1,
+            },
+            Token::Period
+            | Token::Number(..)
+            | Token::Placeholder(_)
+            | Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::EscapedStringLiteral(_) => {}
+            _ => level.chain += 1,
+        }
+        previous = Some(token);
+
+        let total = outer.plus(level);
+        if total.chain + total.set_ops > MAX_CHAIN_TOKENS {
+            return Err(refused(format!(
+                "more than {MAX_CHAIN_TOKENS} chained operators"
+            )));
+        }
+        if total.open_joins > MAX_OPEN_JOINS {
+            return Err(refused(format!(
+                "more than {MAX_OPEN_JOINS} joins without a condition"
+            )));
+        }
+        if total.joins > MAX_JOINS {
+            return Err(refused(format!("more than {MAX_JOINS} joins")));
+        }
+    }
+    Ok(())
+}
+
+fn keyword(token: Option<&Token>) -> Option<Keyword> {
+    match token {
+        Some(Token::Word(word)) => Some(word.keyword),
+        _ => None,
+    }
+}
+
+/// Whether an `ON`/`USING` after `previous` is a join condition. The parser
+/// also accepts both words as a table name or alias (`JOIN on`, `JOIN t AS on`),
+/// and those must not close a join.
+fn ends_table(previous: Option<&Token>) -> bool {
+    match previous {
+        Some(Token::RParen) => true,
+        Some(Token::Word(word)) => !matches!(
+            word.keyword,
+            Keyword::AS | Keyword::JOIN | Keyword::ONLY | Keyword::LATERAL | Keyword::OF
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepted(sql: &str) -> bool {
+        match parse_statements(sql) {
+            Ok(_) => true,
+            Err(e) => {
+                assert!(
+                    e.to_string().contains("too complex"),
+                    "should be refused by the guard, not by the grammar: {e}"
+                );
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn chains_are_accepted_up_to_the_limit() {
+        let chain = |n: usize| format!("SELECT {}1", "1+".repeat(n));
+        // SELECT itself is one counted keyword.
+        assert!(accepted(&chain(MAX_CHAIN_TOKENS - 1)));
+        assert!(!accepted(&chain(MAX_CHAIN_TOKENS)));
+    }
+
+    #[test]
+    fn a_comma_does_not_hide_a_union_chain() {
+        assert!(!accepted(&format!(
+            "SELECT a, b{}",
+            " UNION SELECT a, b".repeat(MAX_CHAIN_TOKENS + 1)
+        )));
+    }
+
+    #[test]
+    fn nested_brackets_add_to_the_enclosing_chain() {
+        let half = "1+".repeat(MAX_CHAIN_TOKENS / 2);
+        assert!(accepted(&format!("SELECT {half}1")));
+        assert!(!accepted(&format!("SELECT {half}({half}1)")));
+    }
+
+    #[test]
+    fn wide_statements_are_not_chains() {
+        let rows = "(1, -2, 'x', now() - interval '1 day'), ".repeat(5000);
+        assert!(accepted(&format!(
+            "INSERT INTO t VALUES {rows}(1, 2, 'x', now())"
+        )));
+        let ids = "1, ".repeat(50_000);
+        assert!(accepted(&format!("SELECT * FROM t WHERE id IN ({ids}1)")));
+    }
+
+    #[test]
+    fn joins_with_conditions_are_accepted() {
+        let on = " LEFT JOIN u ON u.id = t.id".repeat(MAX_JOINS);
+        assert!(accepted(&format!("SELECT * FROM t{on}")));
+        let using = " JOIN user USING (id)".repeat(MAX_JOINS);
+        assert!(accepted(&format!("SELECT * FROM t{using}")));
+        let cross = " CROSS JOIN u".repeat(MAX_JOINS);
+        assert!(accepted(&format!("SELECT * FROM t{cross}")));
+        assert!(accepted(
+            "SELECT * FROM a JOIN b JOIN c ON b.id = c.id ON a.id = b.id"
+        ));
+    }
+
+    #[test]
+    fn unconditioned_joins_are_refused() {
+        for join in [
+            " JOIN t",
+            " LEFT JOIN t",
+            " JOIN on",
+            " JOIN t AS on",
+            " JOIN t.on",
+            " JOIN ONLY on",
+        ] {
+            let sql = format!("SELECT * FROM t{}", join.repeat(MAX_OPEN_JOINS + 1));
+            assert!(!accepted(&sql), "must be refused: {join}");
+        }
+    }
+
+    #[test]
+    fn text_over_the_byte_limit_is_refused() {
+        assert!(!accepted(&format!(
+            "SELECT '{}'",
+            "x".repeat(MAX_SQL_BYTES)
+        )));
+    }
+}
