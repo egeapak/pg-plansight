@@ -109,6 +109,9 @@ static mut PREV_EXECUTOR_START: pg_sys::ExecutorStart_hook_type = None;
 static mut PREV_EXECUTOR_END: pg_sys::ExecutorEnd_hook_type = None;
 
 thread_local! {
+    /// Set in the background worker, whose own statements must not be captured:
+    /// each flush would create the captures for the next one.
+    static IN_WORKER: Cell<bool> = const { Cell::new(false) };
     /// Set while persisting a capture so the UPSERT we run (which re-enters
     /// these hooks) is not captured recursively.
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
@@ -134,6 +137,11 @@ thread_local! {
 /// and cleared at transaction end; this bounds pathological accumulation from
 /// portals that error before ExecutorEnd within one long transaction.
 const SAMPLE_MAP_CAP: usize = 1024;
+
+/// Turn capture off for this process. Called by the background worker.
+pub(crate) fn disable_in_this_process() {
+    IN_WORKER.with(|c| c.set(true));
+}
 
 /// Reset nesting/sample bookkeeping at transaction end, so a query that errored
 /// (ExecutorEnd never ran) can't leak a level or a map entry into the next
@@ -168,6 +176,10 @@ struct SampleEntry {
     /// `capture_plan` as read at ExecutorStart — when false we requested no
     /// per-node instrumentation, so we must skip the render too (stats-only).
     capture_plan: bool,
+    /// The ring was full at ExecutorStart, so the plan was not instrumented. The
+    /// execution is only timed, to count it as dropped if it passes the
+    /// `min_duration_ms` gate.
+    ring_was_full: bool,
 }
 
 /// Reset the re-entrancy flag on drop, even if the persist path unwinds.
@@ -421,6 +433,7 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
     // memory the leader did not allocate, which fails the user's query.
     let top_level = nesting_level() == 0;
     let eligible = capture_mode() == CaptureMode::Hook
+        && !IN_WORKER.with(Cell::get)
         && pg_sys::ParallelWorkerNumber < 0
         && !query_desc.is_null()
         && !CAPTURING.with(Cell::get)
@@ -440,7 +453,10 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
     let track_timing = GUC_TRACK_TIMING.get();
     let capture_plan = GUC_CAPTURE_PLAN.get();
     let want = eligible && want_capture(GUC_SAMPLE_RATE.get(), query_id);
-    if want && capture_plan {
+    // With a full ring the capture would most likely be thrown away, so do not
+    // make the query pay for it.
+    let ring_was_full = want && capture_plan && !GUC_SYNCHRONOUS.get() && ring::is_full();
+    if want && capture_plan && !ring_was_full {
         // Per-node instrumentation: row counts always; timer/buffers opt-in. With
         // track_timing off we skip the per-node gettimeofday loop (the dominant
         // ANALYZE overhead) but still get actual rows. In stats-only mode
@@ -499,6 +515,7 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
                     track_io,
                     track_timing,
                     capture_plan,
+                    ring_was_full,
                 },
             ));
         }
@@ -514,12 +531,7 @@ unsafe extern "C-unwind" fn executor_end(query_desc: *mut pg_sys::QueryDesc) {
             .map(|idx| map.swap_remove(idx).1)
     });
     if let Some(entry) = entry {
-        maybe_capture(
-            query_desc,
-            entry.track_io,
-            entry.track_timing,
-            entry.capture_plan,
-        );
+        maybe_capture(query_desc, entry);
     }
     match PREV_EXECUTOR_END {
         Some(prev) => prev(query_desc),
@@ -531,9 +543,12 @@ unsafe extern "C-unwind" fn executor_end(query_desc: *mut pg_sys::QueryDesc) {
 /// (sampled + we allocated `totaltime`).
 unsafe fn maybe_capture(
     query_desc: *mut pg_sys::QueryDesc,
-    track_io: bool,
-    track_timing: bool,
-    capture_plan: bool,
+    SampleEntry {
+        track_io,
+        track_timing,
+        capture_plan,
+        ring_was_full,
+    }: SampleEntry,
 ) {
     if query_desc.is_null() || CAPTURING.with(Cell::get) {
         return;
@@ -562,6 +577,12 @@ unsafe fn maybe_capture(
     };
     prof_add(&PROF_GATE_NS, t_gate);
     if duration_ms < GUC_MIN_DURATION_MS.get() {
+        return;
+    }
+    // Check before the render, which is the expensive part. `push` makes the
+    // final decision under the lock.
+    if ring_was_full || (!GUC_SYNCHRONOUS.get() && ring::is_full()) {
+        ring::count_dropped();
         return;
     }
     // `sourceText` is a live NUL-terminated C string; borrow its bytes with no

@@ -14,7 +14,10 @@
 //! an entry that brings the server down again is skipped (see [`resume`]).
 
 use crate::aggregate::aggregate_captures;
-use crate::{capture_mode, ring, CaptureMode, GUC_DATABASE, GUC_FLUSH_INTERVAL, GUC_LOG_PATH};
+use crate::{
+    capture_mode, ring, CaptureMode, GUC_DATABASE, GUC_FLUSH_INTERVAL,
+    GUC_HISTOGRAM_RETENTION_DAYS, GUC_LOG_PATH, GUC_MAX_STATEMENTS,
+};
 use pg_plansight_core::ml::{
     DriftConfig, DriftModel, FeatureVector, SERIALIZED_LEN as DRIFT_MODEL_SERIALIZED_LEN,
 };
@@ -40,6 +43,9 @@ const SINGLE_ENTRY_READ_BYTES: u64 = 256 * 1024;
 /// the capture ring.
 const MAX_TAIL_TIME: Duration = Duration::from_secs(10);
 
+/// How often the worker applies the retention settings.
+const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Maximum number of per-query [`DriftModel`]s cached in worker-local memory
 /// (~5.5 MB max at 1,344 bytes/model). Evicted models reload cleanly from
 /// `plansight.query_drift.model_blob` on next observation.
@@ -59,6 +65,7 @@ pub(crate) fn register() {
 #[pg_guard]
 #[no_mangle]
 pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
+    crate::hook::disable_in_this_process();
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
 
     let db = GUC_DATABASE
@@ -80,6 +87,8 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
         waiting_for_extension: false,
     };
     let mut tail = TailState::default();
+    let mut last_retention: Option<Instant> = None;
+    ring::set_early_wake(true);
 
     while BackgroundWorker::wait_latch(Some(Duration::from_secs(
         GUC_FLUSH_INTERVAL.get().max(1) as u64
@@ -97,24 +106,36 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
             .and_then(|c| c.to_str().ok().map(str::to_owned))
             .filter(|path| !path.is_empty());
 
+        // Not tied to what this worker stored: sessions also write on their own
+        // (plansight.synchronous, plansight_ingest()).
+        let retention_due = (GUC_MAX_STATEMENTS.get() > 0
+            || GUC_HISTOGRAM_RETENTION_DAYS.get() > 0)
+            && last_retention.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL);
+
         // Without the tables there is nowhere to persist to. Leave the captures
         // in the ring: they are stored once the extension is created.
         let mut has_attempt_columns = false;
-        if log_path.is_some() || ring::stats().0 > 0 {
+        let has_input = log_path.is_some() || ring::stats().0 > 0;
+        if has_input || retention_due {
+            if has_input {
+                // Off until the tables are known to be there.
+                ring::set_early_wake(false);
+            }
             let Ok(schema) = guarded_transaction("schema check", installed_schema) else {
                 continue;
             };
             if !schema.has_tables {
-                if !drain.waiting_for_extension {
+                if has_input && !drain.waiting_for_extension {
                     warning!(
                         "pg_plansight: the extension is not installed in database {db}; \
                          nothing is stored until CREATE EXTENSION pg_plansight runs there"
                     );
                 }
-                drain.waiting_for_extension = true;
+                drain.waiting_for_extension |= has_input;
                 continue;
             }
             drain.waiting_for_extension = false;
+            ring::set_early_wake(true);
             has_attempt_columns = schema.has_attempt_columns;
         }
 
@@ -130,12 +151,48 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
                 break;
             }
         }
+
+        if retention_due {
+            last_retention = Some(Instant::now());
+            apply_retention();
+        }
     }
 
     log!("pg_plansight background worker exiting");
     // The postmaster never restarts a worker that exits with 0, so capture would
     // stop until the next server start after a pg_terminate_backend().
     unsafe { pg_sys::proc_exit(1) };
+}
+
+fn apply_retention() {
+    let max_statements = GUC_MAX_STATEMENTS.get();
+    let days = GUC_HISTOGRAM_RETENTION_DAYS.get();
+    let (mut statements, mut buckets) = (0, 0);
+    // A first run can have a lot to remove, so commit after each batch.
+    while !BackgroundWorker::sigterm_received() {
+        let Ok((batch, old)) = guarded_transaction("removing old statistics", |client| {
+            crate::enforce_retention(client, max_statements, days)
+        }) else {
+            break;
+        };
+        statements += batch;
+        buckets += old;
+        if batch < crate::RETENTION_BATCH {
+            break;
+        }
+    }
+    if statements > 0 {
+        log!(
+            "pg_plansight: removed {statements} least recently seen statement(s) \
+             (plansight.max_statements = {max_statements})"
+        );
+    }
+    if buckets > 0 {
+        log!(
+            "pg_plansight: removed {buckets} histogram row(s) older than {days} day(s) \
+             (plansight.histogram_retention_days)"
+        );
+    }
 }
 
 /// What the ring drain remembers between ticks.
@@ -250,7 +307,7 @@ fn drain_hook_ring(state: &mut DrainState) {
     if new_drops > 0 {
         warning!(
             "pg_plansight: capture ring full, dropped {new_drops} execution(s) \
-             (raise plansight.flush_interval frequency or lower sample_rate)"
+             (lower plansight.flush_interval or sample_rate, or raise min_duration_ms)"
         );
     }
     if foreign > 0 {
@@ -281,7 +338,16 @@ fn drain_hook_ring(state: &mut DrainState) {
         // One bad row must not cost the others: store each on its own.
         Err(Failure::BadInput) if rows.len() > 1 => rows
             .chunks(1)
-            .filter_map(|row| store_captures(row).ok())
+            .filter_map(|row| {
+                store_captures(row)
+                    .inspect_err(|_| {
+                        warning!(
+                            "pg_plansight: dropped the captured statistics of query {}",
+                            row[0].fingerprint
+                        );
+                    })
+                    .ok()
+            })
             .sum(),
         result => result.unwrap_or(0),
     };
@@ -324,12 +390,12 @@ struct TailState {
 
 /// The stored position of one log file (`plansight.ingest_offset`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct StoredOffset {
-    byte_offset: u64,
+pub(crate) struct StoredOffset {
+    pub(crate) byte_offset: u64,
     /// Set while a parse is running: the end of the chunk being worked through.
-    attempt_end: Option<u64>,
+    pub(crate) attempt_end: Option<u64>,
     /// Set as well when that parse covers a single entry: the end of the entry.
-    attempt_entry_end: Option<u64>,
+    pub(crate) attempt_entry_end: Option<u64>,
 }
 
 /// Where to continue after a worker start.
@@ -529,12 +595,29 @@ fn tail_step(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Op
             .ok()?;
             Some(0)
         }
-        // Keep the position and try again at the next tick.
-        Err(_) => None,
+        // Keep the position and try again at the next tick. The parse itself
+        // succeeded, so take the marker back: a restart before the next try
+        // would read it as a crash and skip a valid entry.
+        Err(_) => {
+            if has_attempt_columns {
+                let _ = guarded_transaction("clearing the log position marker", |client| {
+                    mark_attempt(client, path, unmarked(window.start))
+                });
+            }
+            None
+        }
     }
 }
 
-fn load_offset(
+/// A stored position without a crash marker.
+pub(crate) fn unmarked(byte_offset: u64) -> StoredOffset {
+    StoredOffset {
+        byte_offset,
+        ..StoredOffset::default()
+    }
+}
+
+pub(crate) fn load_offset(
     client: &mut spi::SpiClient<'_>,
     path: &str,
     has_attempt_columns: bool,
@@ -586,7 +669,7 @@ fn store_offset(
 /// Record that a parse is about to start. The marker must survive a crash that
 /// follows at once, so its commit waits for the local disk even when the server
 /// runs with `synchronous_commit = off`.
-fn mark_attempt(
+pub(crate) fn mark_attempt(
     client: &mut spi::SpiClient<'_>,
     path: &str,
     attempt: StoredOffset,
