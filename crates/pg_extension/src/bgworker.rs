@@ -312,9 +312,9 @@ fn drain_hook_ring(state: &mut DrainState) {
     }
     if foreign > 0 {
         warning!(
-            "pg_plansight: dropped {foreign} hook capture(s) from other databases \
-             (the worker persists only into plansight.database); install the \
-             extension there and run a worker for it, or capture in this database"
+            "pg_plansight: dropped {foreign} hook capture(s) from other databases: \
+             hook mode stores one database per server; set plansight.database to \
+             the database you want to capture, and create the extension there"
         );
     }
     if captures.is_empty() {
