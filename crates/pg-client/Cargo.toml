@@ -11,6 +11,7 @@ rust-version = "1.96"
 
 [dependencies]
 anyhow = { workspace = true }
+percent-encoding = "2.3"
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 tokio = { workspace = true }
