@@ -22,8 +22,28 @@ comparison link at the bottom of this file when you promote a section.
   `UNION` chain, or many joins without a condition overflowed the stack. In the
   extension, any role could restart the whole server this way, and one such query
   in the log crashed the CLI, the exporter and the log-mode worker. Statements over
-  256 KiB, 1,500 chained operators, 200 joins, or 16 joins without a condition are
+  256 KiB, 1,500 chained operators, 100 joins, or 16 joins without a condition are
   now treated as SQL that does not parse: they are grouped by their exact text.
+- **`--redact` no longer leaves literal values in the output.** It kept values from
+  statements that do not parse, from statements with more literals than the
+  parameter limit, and from forms such as `DATE '...'`. Parquet bundles also kept
+  the constants of join conditions in the query metadata. Check redacted files that
+  you shared before. Redaction now checks every token: a remaining string becomes
+  `'?'`, a remaining number becomes `0`, and text that does not parse is dropped.
+- **Bundles from other people are checked.** A `manifest.json` can no longer name a
+  file outside the bundle, or abort the CLI with a wrong row count.
+
+### Fixed
+
+- Importing a redacted file keeps the original query fingerprints. Before, every
+  query without text got the same one.
+- Exports store when the slowest execution ran (`plan_timestamp`). Before, an
+  imported plan showed the time of the last execution.
+
+### Changed
+
+- Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
+  `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each.
 
 ## [0.3.0] - 2026-12-20
 

@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
-use pg_plansight_core::{LATENCY_BUCKET_BOUNDS_SECONDS, LATENCY_BUCKET_COUNT, looks_parameterised};
+use pg_plansight_core::{LATENCY_BUCKET_BOUNDS_SECONDS, LATENCY_BUCKET_COUNT};
 use pg_plansight_pg_client::tokio_postgres::{self, Client};
 use pg_plansight_storage::{
     BundleManifest, BundleReader, BundleWriteOptions, BundleWriter, HistogramRecord,
@@ -511,14 +511,7 @@ fn pg_row_to_statement(row: &tokio_postgres::Row, redact: bool) -> StatementReco
         0
     };
 
-    let (original_query, normalized_query, plan, plan_format, plan_analysis_json) = if redact {
-        let safe_norm = if looks_parameterised(&normalized_query_raw) {
-            Some(normalized_query_raw)
-        } else {
-            None
-        };
-        (None, safe_norm, None, None, None)
-    } else {
+    let (original_query, normalized_query, plan, plan_format, plan_analysis_json) = {
         let plan_opt = if representative_plan_raw.trim().is_empty() {
             None
         } else {
@@ -537,7 +530,7 @@ fn pg_row_to_statement(row: &tokio_postgres::Row, redact: bool) -> StatementReco
         )
     };
 
-    StatementRecord {
+    let mut record = StatementRecord {
         fingerprint,
         database: if database.is_empty() {
             None
@@ -583,7 +576,12 @@ fn pg_row_to_statement(row: &tokio_postgres::Row, redact: bool) -> StatementReco
         metadata_json,
         plan_analysis_json,
         regression_analysis_json: None,
+        plan_timestamp: None,
+    };
+    if redact {
+        record.redact();
     }
+    record
 }
 
 fn pg_row_to_histogram(row: &tokio_postgres::Row) -> HistogramRecord {
