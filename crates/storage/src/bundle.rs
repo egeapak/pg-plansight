@@ -16,8 +16,12 @@ use arrow_array::types::{Int32Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use chrono::{DateTime, TimeZone, Timelike, Utc};
 use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use pg_plansight_core::analysis::engine::EngineResult;
@@ -47,6 +51,10 @@ pub const STATEMENTS_ROW_GROUP_ROWS: usize = 512;
 pub const HISTOGRAMS_ROW_GROUP_ROWS: usize = 65_536;
 pub const EXECUTIONS_ROW_GROUP_ROWS: usize = 524_288;
 pub const PLAN_NODES_ROW_GROUP_ROWS: usize = 65_536;
+
+/// Column positions in [`executions_schema`].
+const EXECUTIONS_FINGERPRINT_COL: usize = 0;
+const EXECUTIONS_EXECUTED_AT_COL: usize = 2;
 
 /// Options controlling how a `.plansight` Parquet bundle is written.
 #[derive(Debug, Clone)]
@@ -1038,17 +1046,15 @@ impl BundleReader {
         let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
             .with_row_groups(vec![row_group])
+            .with_offset(row_offset)
+            .with_limit(1)
             .build()?;
 
-        let mut seen = 0usize;
         for batch in reader {
             let batch = batch?;
-            let len = batch.num_rows();
-            if row_offset < seen + len {
-                let local_idx = row_offset - seen;
-                return decode_statement_row(&batch, local_idx);
+            if batch.num_rows() > 0 {
+                return decode_statement_row(&batch, 0);
             }
-            seen += len;
         }
         bail!(
             "statement locator (rg={row_group}, offset={row_offset}) out of bounds in {}",
@@ -1072,8 +1078,9 @@ impl BundleReader {
     }
 
     /// Read raw execution records for a specific `(fingerprint, database)`,
-    /// optionally filtered to `time_window`, using Parquet row-group statistics
-    /// pruning on `executed_at`.
+    /// optionally filtered to `time_window`. Reads only the Parquet pages whose
+    /// min/max values can contain a match; `executions.parquet` is sorted by
+    /// database and fingerprint, so those are the pages of this one query.
     pub fn read_executions_for(
         &self,
         fingerprint: &str,
@@ -1087,33 +1094,20 @@ impl BundleReader {
         for rel in &exec_manifest.files {
             let path = self.dir.join(rel);
             let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-
-            // Row-group pruning using min/max statistics on `executed_at` (col 2).
-            let mut matching_rgs = Vec::new();
-            let meta = builder.metadata();
-            for rg_idx in 0..meta.num_row_groups() {
-                if let Some((win_start, win_end)) = time_window {
-                    let rg_meta = meta.row_group(rg_idx);
-                    if let Some(stats) = rg_meta.column(2).statistics()
-                        && let parquet::file::statistics::Statistics::Int64(s) = stats
-                    {
-                        let min_us = *s.min_opt().unwrap_or(&i64::MIN);
-                        let max_us = *s.max_opt().unwrap_or(&i64::MAX);
-                        if max_us < win_start.timestamp_micros()
-                            || min_us > win_end.timestamp_micros()
-                        {
-                            continue;
-                        }
-                    }
-                }
-                matching_rgs.push(rg_idx);
-            }
-            if matching_rgs.is_empty() {
+            let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                file,
+                ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional),
+            )?;
+            let (row_groups, selection) =
+                select_execution_pages(builder.metadata(), fingerprint, time_window);
+            if row_groups.is_empty() {
                 continue;
             }
 
-            let reader = builder.with_row_groups(matching_rgs).build()?;
+            let reader = builder
+                .with_row_groups(row_groups)
+                .with_row_selection(selection)
+                .build()?;
             for batch in reader {
                 let batch = batch?;
                 let fp_col = batch.column(0).as_string::<i32>();
@@ -1234,6 +1228,100 @@ impl BundleReader {
         }
         Ok(export)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Parquet page pruning
+// ---------------------------------------------------------------------------
+
+/// Row groups of `executions.parquet` that can hold rows of `fingerprint` inside
+/// `time_window`, and the rows to read in them. A row group without a usable page
+/// index is read whole.
+fn select_execution_pages(
+    meta: &ParquetMetaData,
+    fingerprint: &str,
+    time_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> (Vec<usize>, RowSelection) {
+    let fingerprint = fingerprint.as_bytes();
+    let window = time_window.map(|(start, end)| (start.timestamp_micros(), end.timestamp_micros()));
+
+    let mut row_groups = Vec::new();
+    let mut selectors = Vec::new();
+    for rg in 0..meta.num_row_groups() {
+        let rows = meta.row_group(rg).num_rows().max(0) as usize;
+        let mut selection = RowSelection::from(vec![RowSelector::select(rows)]);
+
+        if let Some(pages) = select_pages(meta, rg, EXECUTIONS_FINGERPRINT_COL, |index, page| {
+            let ColumnIndexMetaData::BYTE_ARRAY(index) = index else {
+                return true;
+            };
+            index.min_value(page).is_none_or(|min| min <= fingerprint)
+                && index.max_value(page).is_none_or(|max| max >= fingerprint)
+        }) {
+            selection = selection.intersection(&pages);
+        }
+        if let Some((start, end)) = window
+            && let Some(pages) =
+                select_pages(meta, rg, EXECUTIONS_EXECUTED_AT_COL, |index, page| {
+                    let ColumnIndexMetaData::INT64(index) = index else {
+                        return true;
+                    };
+                    index.min_value(page).is_none_or(|min| *min <= end)
+                        && index.max_value(page).is_none_or(|max| *max >= start)
+                })
+        {
+            selection = selection.intersection(&pages);
+        }
+
+        if selection.selects_any() {
+            row_groups.push(rg);
+            selectors.extend(Vec::<RowSelector>::from(selection));
+        }
+    }
+    (row_groups, selectors.into())
+}
+
+/// Rows of the pages of one column chunk for which `keep` is true. `None` when
+/// the file has no page index for the column, or one that does not describe it:
+/// bundles are shared between people, so the index is untrusted.
+fn select_pages(
+    meta: &ParquetMetaData,
+    row_group: usize,
+    column: usize,
+    keep: impl Fn(&ColumnIndexMetaData, usize) -> bool,
+) -> Option<RowSelection> {
+    let rows = usize::try_from(meta.row_group(row_group).num_rows()).ok()?;
+    let index = meta.page_index_for_row_group(row_group);
+    let column_index = index.column_index(column)?;
+    let starts: Vec<usize> = index
+        .offset_index(column)?
+        .page_locations()
+        .iter()
+        .map(|page| usize::try_from(page.first_row_index).ok())
+        .collect::<Option<_>>()?;
+    let is_consistent = column_index.num_pages() == starts.len() as u64
+        && starts.first() == Some(&0)
+        && starts.is_sorted()
+        && starts.last().is_some_and(|&last| last <= rows);
+    if !is_consistent {
+        return None;
+    }
+
+    let ends = starts.iter().skip(1).copied().chain([rows]);
+    Some(
+        starts
+            .iter()
+            .zip(ends)
+            .enumerate()
+            .map(|(page, (&start, end))| {
+                if keep(column_index, page) {
+                    RowSelector::select(end - start)
+                } else {
+                    RowSelector::skip(end - start)
+                }
+            })
+            .collect(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1856,5 +1944,221 @@ pub fn infer_plan_format(plan: &str) -> ExportedPlanFormat {
         ExportedPlanFormat::Json
     } else {
         ExportedPlanFormat::Text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DATABASES: [Option<&str>; 3] = [None, Some("billing"), Some("shop")];
+
+    fn fingerprint(group: usize) -> String {
+        format!(
+            "{:016x}",
+            (group as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        )
+    }
+
+    fn at(second: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(1_780_000_000 + second, 0).unwrap()
+    }
+
+    /// 20 fingerprints, each in three databases, one execution per second.
+    fn write_bundle(dir: &Path, rows_per_group: usize) -> BundleReader {
+        let mut rows = Vec::new();
+        for group in 0..20 {
+            for (offset, database) in DATABASES.iter().enumerate() {
+                for i in 0..rows_per_group {
+                    rows.push(ExecutionRow {
+                        fingerprint: fingerprint(group),
+                        database: database.map(str::to_string),
+                        executed_at: at(i as i64),
+                        duration_ms: (group * 1000 + offset * 100 + i % 100) as f64,
+                    });
+                }
+            }
+        }
+        let path = dir.join("pages.plansight");
+        BundleWriter::write_records(
+            &path,
+            Vec::new(),
+            Vec::new(),
+            rows,
+            Vec::new(),
+            &BundleWriteOptions::default(),
+        )
+        .unwrap();
+        BundleReader::open(&path).unwrap()
+    }
+
+    fn execution_metadata(bundle: &BundleReader) -> Arc<ParquetMetaData> {
+        let file = File::open(bundle.dir().join("executions.parquet")).unwrap();
+        ParquetRecordBatchReaderBuilder::try_new_with_options(
+            file,
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap()
+        .metadata()
+        .clone()
+    }
+
+    fn assert_reads_every_execution(bundle: &BundleReader, rows_per_group: usize) {
+        for group in [0, 7, 19] {
+            for (offset, database) in DATABASES.iter().enumerate() {
+                let base = (group * 1000 + offset * 100) as f64;
+                let expected = |i: usize| (at(i as i64), base + (i % 100) as f64);
+                let read = |window| -> Vec<_> {
+                    bundle
+                        .read_executions_for(&fingerprint(group), *database, window)
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| (e.timestamp, e.duration_ms))
+                        .collect()
+                };
+                assert_eq!(
+                    read(None),
+                    (0..rows_per_group).map(expected).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    read(Some((at(100), at(200)))),
+                    (100..=200).map(expected).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn executions_are_complete_across_page_and_row_group_borders() {
+        let dir = tempfile::tempdir().unwrap();
+        // 600,000 rows: two row groups, and groups that do not start on a page border.
+        let bundle = write_bundle(dir.path(), 10_000);
+        assert_eq!(execution_metadata(&bundle).num_row_groups(), 2);
+        assert_reads_every_execution(&bundle, 10_000);
+    }
+
+    #[test]
+    fn only_pages_that_can_match_are_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = write_bundle(dir.path(), 10_000);
+        let meta = execution_metadata(&bundle);
+
+        // 30,000 matching rows of 600,000, plus the rest of the pages they share.
+        let (_, selection) = select_execution_pages(&meta, &fingerprint(7), None);
+        assert!(selection.row_count() >= 30_000);
+        assert!(selection.row_count() < 200_000, "{}", selection.row_count());
+
+        let (row_groups, _) = select_execution_pages(&meta, "zzzz", None);
+        assert!(row_groups.is_empty());
+        let (row_groups, _) =
+            select_execution_pages(&meta, &fingerprint(7), Some((at(-20), at(-10))));
+        assert!(row_groups.is_empty());
+    }
+
+    #[test]
+    fn executions_are_read_from_a_file_without_a_page_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = write_bundle(dir.path(), 1_000);
+        let path = bundle.dir().join("executions.parquet");
+
+        let batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap())
+                .unwrap()
+                .build()
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_offset_index_disabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            File::create(&path).unwrap(),
+            executions_schema(),
+            Some(props),
+        )
+        .unwrap();
+        for batch in &batches {
+            writer.write(batch).unwrap();
+        }
+        writer.close().unwrap();
+
+        assert_reads_every_execution(&bundle, 1_000);
+    }
+
+    #[test]
+    fn a_statement_is_read_by_its_locator() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statements.plansight");
+        let template = StatementRecord {
+            fingerprint: String::new(),
+            database: None,
+            query_id: None,
+            plan_shape_hash: 0,
+            original_query: None,
+            normalized_query: None,
+            formatted_query: None,
+            plan: None,
+            plan_format: None,
+            planning_time_ms: None,
+            execution_time_ms: None,
+            count: 1,
+            total_duration_ms: 1.0,
+            sum_sq_duration_ms: None,
+            min_duration_ms: 1.0,
+            max_duration_ms: 1.0,
+            mean_duration_ms: 1.0,
+            std_dev_ms: 0.0,
+            min_timestamp: at(0),
+            max_timestamp: at(0),
+            p25_ms: None,
+            p50_ms: None,
+            p90_ms: None,
+            p95_ms: None,
+            p99_ms: None,
+            percentiles_estimated: false,
+            slo_breaches: None,
+            latency_buckets: None,
+            complexity_score: None,
+            complexity_class: None,
+            operation: None,
+            workload_type: None,
+            regression_status: None,
+            plan_assessment: None,
+            total_findings: None,
+            critical_findings: None,
+            high_findings: None,
+            complexity_json: None,
+            metadata_json: None,
+            plan_analysis_json: None,
+            regression_analysis_json: None,
+            plan_timestamp: None,
+        };
+        let statements = (0..STATEMENTS_ROW_GROUP_ROWS + 10)
+            .map(|i| StatementRecord {
+                fingerprint: fingerprint(i),
+                original_query: Some(format!("SELECT {i}")),
+                ..template.clone()
+            })
+            .collect();
+        BundleWriter::write_records(
+            &path,
+            statements,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &BundleWriteOptions::default(),
+        )
+        .unwrap();
+
+        let bundle = BundleReader::open(&path).unwrap();
+        let all = bundle.read_statements_with_locators().unwrap();
+        assert_eq!(all.len(), STATEMENTS_ROW_GROUP_ROWS + 10);
+        for (record, row_group, offset) in [&all[0], &all[511], &all[512], &all[521]] {
+            let read = bundle.read_statement_at(*row_group, *offset).unwrap();
+            assert_eq!(read.fingerprint, record.fingerprint);
+            assert_eq!(read.original_query, record.original_query);
+        }
+        assert!(bundle.read_statement_at(1, 10).is_err());
     }
 }
