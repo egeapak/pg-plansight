@@ -34,10 +34,10 @@ ENV CARGO_HTTP_CAINFO=/etc/ssl/certs/ca-certificates.crt
 # fails the build when these drift apart, which they had: this sat at 0.18.1
 # while the crate moved to 0.19.1.
 RUN cargo install cargo-pgrx --locked --version "=0.19.1"
-# PGDG repo (key fetched tolerantly in case of a TLS-inspecting proxy) + the
-# per-version server headers.
+# PGDG repo + the per-version server headers. Behind a TLS-inspecting proxy, pass
+# EXTRA_CA (above) so that the key download still verifies.
 RUN install -d /usr/share/postgresql-common/pgdg \
- && curl -fsSLk -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+ && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
         https://www.postgresql.org/media/keys/ACCC4CF8.asc \
  && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
         > /etc/apt/sources.list.d/pgdg.list \

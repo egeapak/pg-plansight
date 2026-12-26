@@ -472,7 +472,8 @@ Each release includes:
 - DEB packages for all supported architectures
 - RPM packages for all supported architectures
 - Source code archives
-- Checksums (`SHA256SUMS`; releases are not signed — see Supply chain below)
+- Checksums (`SHA256SUMS`)
+- Signed build provenance for every package (see Supply chain below)
 - Release notes
 
 ## Resources
@@ -503,27 +504,32 @@ cargo deny --manifest-path crates/pg_extension/Cargo.toml check advisories sourc
 ```
 
 Release artifacts carry a `SHA256SUMS` file, generated and self-verified in the
-`create-release` job.
+`create-release` job. The same job signs a build provenance statement for each
+package with `actions/attest`. It proves that `packages.yml` in this repository
+built the file, which the checksum file alone cannot. Releases up to 0.2.0 have
+checksums only. To verify a package:
 
-### Known gap: GitHub Actions are not SHA-pinned
-
-Every `uses:` in `.github/workflows/` refers to a mutable tag, and two of them
-(`dtolnay/rust-toolchain@stable` and `@master`) are *branch* refs — the tip of a
-third-party branch executes in jobs that, for `packages.yml`, hold
-`contents: write`. Tags are mutable too, so a compromised or retagged action
-runs with the same privileges.
-
-Pin each to a full commit SHA with the version in a trailing comment, e.g.:
-
-```yaml
-- uses: actions/checkout@<40-char-sha>  # v7
+```bash
+gh attestation verify pg-plansight_<version>-1_amd64.deb --repo egeapak/pg-plansight
 ```
 
-Resolve a SHA with:
+Packages from the Woodpecker pipeline have checksums but no provenance.
+
+### Pinned actions and downloads
+
+Every `uses:` in `.github/workflows/` names a full commit SHA, with the version in
+a comment, because a tag can be moved to other code. Dependabot updates both. When
+you add an action, resolve the SHA with:
 
 ```bash
 gh api repos/actions/checkout/commits/v7 --jq .sha
 ```
 
-Dependabot is already configured for the `github-actions` ecosystem and will
-keep pinned SHAs updated, so this costs nothing ongoing.
+`dtolnay/rust-toolchain` is pinned to its `v1` tag, so name the toolchain in
+`with: toolchain:`.
+
+The release builds also check a SHA-256 for what they download: rustup, zig and
+the PostgreSQL source in `crates/pg_extension/docker/Dockerfile.bionic`, and
+cargo-binstall in `.woodpecker/packages.yaml`. Dependabot does not update these.
+When you change such a version, change the checksum next to it. For PostgreSQL, use
+the `.sha256` file that postgresql.org publishes next to the source archive.

@@ -47,7 +47,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 
 # TUI dependencies
-arboard = "3.7"
+# Only text is copied. The default `image-data` feature pulls in the `image` crate.
+arboard = { version = "3.7", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
 ratatui = "0.30"
@@ -55,7 +56,14 @@ ratatui = "0.30"
 # converted to ratatui Spans by a small inline helper in the TUI (crates/tui),
 # rather than the syntect-tui crate, which is pinned to ratatui 0.29 and would
 # otherwise pull in a second, incompatible ratatui version.
-syntect = "5.3"
+# `regex-fancy` is the pure-Rust regex engine; the default is onig, a C library.
+# The remaining defaults (HTML output, loading user .tmTheme/.sublime-syntax
+# files) are not used.
+syntect = { version = "5.3", default-features = false, features = [
+    "default-syntaxes",
+    "default-themes",
+    "regex-fancy",
+] }
 
 # Statistical analysis dependencies
 statrs = "0.19"

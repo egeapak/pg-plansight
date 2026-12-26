@@ -131,6 +131,7 @@ assets = [
     # maintainer script needs at runtime has to live outside the doc tree.
     ["config/example.toml", "usr/share/pg-plansight-exporter/example.toml", "644"],
     ["../../LICENSE", "usr/share/doc/pg-plansight-exporter/", "644"],
+    ["README.md", "usr/share/doc/pg-plansight-exporter/", "644"],
 ]
 # No `conf-files`. It used to name /etc/pg-plansight-exporter/config.toml,
 # which the package does not ship -- postinst creates it. dpkg-deb refuses
@@ -169,6 +170,7 @@ assets = [
     # `rpm --excludedocs` and minimised images strip /usr/share/doc.
     { source = "config/example.toml", dest = "/usr/share/pg-plansight-exporter/example.toml", mode = "644" },
     { source = "../../LICENSE", dest = "/usr/share/doc/pg-plansight-exporter/LICENSE", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/pg-plansight-exporter/README.md", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]
