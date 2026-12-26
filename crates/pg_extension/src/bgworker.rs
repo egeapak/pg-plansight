@@ -101,7 +101,7 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
         // in the ring: they are stored once the extension is created.
         let mut has_attempt_columns = false;
         if log_path.is_some() || ring::stats().0 > 0 {
-            let Some(schema) = guarded_transaction("schema check", installed_schema) else {
+            let Ok(schema) = guarded_transaction("schema check", installed_schema) else {
                 continue;
             };
             if !schema.has_tables {
@@ -133,6 +133,9 @@ pub extern "C-unwind" fn plansight_bgworker_main(_arg: pg_sys::Datum) {
     }
 
     log!("pg_plansight background worker exiting");
+    // The postmaster never restarts a worker that exits with 0, so capture would
+    // stop until the next server start after a pg_terminate_backend().
+    unsafe { pg_sys::proc_exit(1) };
 }
 
 /// What the ring drain remembers between ticks.
@@ -168,26 +171,48 @@ fn installed_schema(client: &mut spi::SpiClient<'_>) -> Result<InstalledSchema, 
     })
 }
 
-fn caught_message(error: &CaughtError) -> String {
-    match error {
-        CaughtError::PostgresError(report)
-        | CaughtError::ErrorReport(report)
-        | CaughtError::RustPanic {
-            ereport: report, ..
-        } => report.message().to_string(),
+/// Why a transaction failed, as far as the worker acts on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    /// The values being stored are the cause. The same input fails every time.
+    BadInput,
+    /// The installed SQL objects do not match this module.
+    Schema,
+    /// Anything else, for example a full disk or a lock timeout. The same input
+    /// can work later.
+    Other,
+}
+
+impl Failure {
+    /// Classify by SQLSTATE class, which PostgreSQL packs into the low 12 bits.
+    fn from_sqlstate(code: PgSqlErrorCode) -> Self {
+        const CLASS_MASK: i32 = 0xFFF;
+        let class = code as i32 & CLASS_MASK;
+        let class_of = |code: PgSqlErrorCode| code as i32 & CLASS_MASK;
+        if class == class_of(PgSqlErrorCode::ERRCODE_DATA_EXCEPTION)
+            || class == class_of(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED)
+        {
+            Failure::BadInput
+        } else if class == class_of(PgSqlErrorCode::ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)
+            || class == class_of(PgSqlErrorCode::ERRCODE_INVALID_SCHEMA_NAME)
+        {
+            Failure::Schema
+        } else {
+            Failure::Other
+        }
     }
 }
 
 /// Run `body` in its own transaction. Any failure (a PostgreSQL ERROR, a panic,
-/// or an `spi::Error`) rolls the transaction back, logs a warning and returns
-/// `None`. Without this an ERROR ends the worker process, and the postmaster
+/// or an `spi::Error`) rolls the transaction back, logs a warning and returns the
+/// kind of failure. Without this an ERROR ends the worker process, and the postmaster
 /// starts a new one that runs into the same error.
 fn guarded_transaction<R>(
     what: &str,
     body: impl FnOnce(&mut spi::SpiClient<'_>) -> Result<R, spi::Error>,
-) -> Option<R> {
+) -> Result<R, Failure> {
     PgTryBuilder::new(AssertUnwindSafe(|| {
-        Some(BackgroundWorker::transaction(AssertUnwindSafe(|| {
+        Ok(BackgroundWorker::transaction(AssertUnwindSafe(|| {
             // Raise, so that a soft error rolls back like any other.
             Spi::connect_mut(body).unwrap_or_else(|e| error!("{e}"))
         })))
@@ -199,12 +224,19 @@ fn guarded_transaction<R>(
             pg_sys::AbortCurrentTransaction();
             pg_sys::MemoryContextSwitchTo(pg_sys::TopMemoryContext);
         }
-        warning!(
-            "pg_plansight: {what} failed: {} (if the module was upgraded, run \
-             ALTER EXTENSION pg_plansight UPDATE)",
-            caught_message(&error)
-        );
-        None
+        let (CaughtError::PostgresError(report)
+        | CaughtError::ErrorReport(report)
+        | CaughtError::RustPanic {
+            ereport: report, ..
+        }) = &error;
+        let failure = Failure::from_sqlstate(report.sql_error_code());
+        let hint = if failure == Failure::Schema {
+            " (if the module was upgraded, run ALTER EXTENSION pg_plansight UPDATE)"
+        } else {
+            ""
+        };
+        warning!("pg_plansight: {what} failed: {}{hint}", report.message());
+        Err(failure)
     })
     .execute()
 }
@@ -245,17 +277,28 @@ fn drain_hook_ring(state: &mut DrainState) {
     if rows.is_empty() {
         return;
     }
-    let start_gen = ring::drift_reset_gen();
-    if let Some((n, staged)) = guarded_transaction("storing captured statistics", |client| {
-        let mut staged = Vec::new();
-        let n = crate::persist_rows_with_drift_cache(client, &rows, true, &mut staged)?;
-        Ok((n, staged))
-    }) {
-        commit_staged_drift(staged, start_gen);
-        if n > 0 {
-            log!("pg_plansight: captured {n} query group(s) via hook");
-        }
+    let stored = match store_captures(&rows) {
+        // One bad row must not cost the others: store each on its own.
+        Err(Failure::BadInput) if rows.len() > 1 => rows
+            .chunks(1)
+            .filter_map(|row| store_captures(row).ok())
+            .sum(),
+        result => result.unwrap_or(0),
+    };
+    if stored > 0 {
+        log!("pg_plansight: captured {stored} query group(s) via hook");
     }
+}
+
+fn store_captures(rows: &[crate::aggregate::StatRow]) -> Result<i64, Failure> {
+    let start_gen = ring::drift_reset_gen();
+    let (n, staged) = guarded_transaction("storing captured statistics", |client| {
+        let mut staged = Vec::new();
+        let n = crate::persist_rows_with_drift_cache(client, rows, true, &mut staged)?;
+        Ok((n, staged))
+    })?;
+    commit_staged_drift(staged, start_gen);
+    Ok(n)
 }
 
 // ---- Log tailing -----------------------------------------------------------
@@ -351,7 +394,8 @@ fn tail_log(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Tai
 fn tail_step(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Option<i64> {
     let stored = guarded_transaction("reading the log position", |client| {
         load_offset(client, path, has_attempt_columns)
-    })?;
+    })
+    .ok()?;
     let mut offset = stored.byte_offset;
     if state.path.as_deref() != Some(path) {
         let size = match std::fs::metadata(path) {
@@ -370,7 +414,8 @@ fn tail_step(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Op
             );
             guarded_transaction("storing the log position", |client| {
                 store_offset(client, path, resumed.offset, has_attempt_columns)
-            })?;
+            })
+            .ok()?;
         } else if resumed.careful_until > 0 {
             warning!(
                 "pg_plansight: the worker stopped while it was parsing {path}; reading \
@@ -412,7 +457,8 @@ fn tail_step(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Op
         }
         guarded_transaction("storing the log position", |client| {
             store_offset(client, path, next, has_attempt_columns)
-        })?;
+        })
+        .ok()?;
         return Some(0);
     }
 
@@ -424,7 +470,8 @@ fn tail_step(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Op
         };
         guarded_transaction("marking the log position", |client| {
             mark_attempt(client, path, attempt)
-        })?;
+        })
+        .ok()?;
     }
 
     // Outside any transaction: this is pure computation, and it can be slow.
@@ -454,14 +501,37 @@ fn tail_step(path: &str, state: &mut TailState, has_attempt_columns: bool) -> Op
     };
 
     let start_gen = ring::drift_reset_gen();
-    let (n, staged) = guarded_transaction("storing log statistics", |client| {
+    let result = guarded_transaction("storing log statistics", |client| {
         let mut staged = Vec::new();
         let n = crate::persist_rows_with_drift_cache(client, &rows, true, &mut staged)?;
         store_offset(client, path, next, has_attempt_columns)?;
         Ok((n, staged))
-    })?;
-    commit_staged_drift(staged, start_gen);
-    Some(n)
+    });
+    match result {
+        Ok((n, staged)) => {
+            commit_staged_drift(staged, start_gen);
+            Some(n)
+        }
+        // Trying again cannot help. Find the entry, then pass over it.
+        Err(Failure::BadInput) if !single => {
+            state.careful_until = next;
+            Some(0)
+        }
+        Err(Failure::BadInput) => {
+            warning!(
+                "pg_plansight: skipping the log entry at bytes {}..{next} of {path}: \
+                 its statistics cannot be stored",
+                window.start
+            );
+            guarded_transaction("storing the log position", |client| {
+                store_offset(client, path, next, has_attempt_columns)
+            })
+            .ok()?;
+            Some(0)
+        }
+        // Keep the position and try again at the next tick.
+        Err(_) => None,
+    }
 }
 
 fn load_offset(
@@ -973,6 +1043,32 @@ mod tests {
             next_chunk(text.as_bytes(), false, false),
             chunk(BODY.len()..to, to)
         );
+    }
+
+    #[test]
+    fn only_errors_caused_by_the_input_are_skipped() {
+        use PgSqlErrorCode::*;
+        // "unsupported Unicode escape sequence", and U+FFFD in a LATIN1 database.
+        for code in [
+            ERRCODE_UNTRANSLATABLE_CHARACTER,
+            ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
+            ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+        ] {
+            assert_eq!(Failure::from_sqlstate(code), Failure::BadInput);
+        }
+        for code in [ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE] {
+            assert_eq!(Failure::from_sqlstate(code), Failure::Schema);
+        }
+        // These must be retried, or good entries would be lost.
+        for code in [
+            ERRCODE_DISK_FULL,
+            ERRCODE_LOCK_NOT_AVAILABLE,
+            ERRCODE_T_R_DEADLOCK_DETECTED,
+            ERRCODE_READ_ONLY_SQL_TRANSACTION,
+            ERRCODE_INTERNAL_ERROR,
+        ] {
+            assert_eq!(Failure::from_sqlstate(code), Failure::Other);
+        }
     }
 
     #[test]
