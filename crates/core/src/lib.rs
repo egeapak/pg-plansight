@@ -19,9 +19,6 @@ pub mod plan_properties;
 pub mod simd_scan;
 pub mod sql_analysis;
 
-#[cfg(test)]
-mod parsing_debug;
-
 pub use analysis::*;
 pub use capture::*;
 pub use export::*;
@@ -38,7 +35,7 @@ pub use parser_utils::*;
 pub use plan_parser::*;
 pub use plan_properties::*;
 // Re-export specific items from parsing to avoid conflicts
-pub use parsing::{PlanEntry, PlanFactory, detect_plan_format};
+pub use parsing::PlanEntry;
 // Re-export new SQL analysis functionality
 pub use sql_analysis::{
     AntiPattern, AntiPatternAnalyzer, AntiPatternKind, AntiPatternSeverity, LiteralInfo,

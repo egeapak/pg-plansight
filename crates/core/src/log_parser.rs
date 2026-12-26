@@ -41,7 +41,6 @@ use crate::parser_utils::{
     RegexPatterns, TimezoneResolver, parse_duration_from_line, parse_timestamp_with_tz,
     split_log_line,
 };
-use crate::plan_parser::PlanParser;
 
 #[cfg(feature = "file-io")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,7 +284,6 @@ fn next_entry_start(file: &mut File, from: u64, until: u64) -> std::io::Result<O
 #[derive(Debug)]
 pub struct PostgreSQLLogParser {
     pub regex_patterns: RegexPatterns,
-    pub plan_parser: PlanParser,
     byte_buffer: Vec<u8>,
     /// How timezone abbreviations in log timestamps resolve to UTC offsets.
     /// Defaults to the built-in Default-tznames table; override it for servers
@@ -304,7 +302,6 @@ impl PostgreSQLLogParser {
     pub fn new() -> Self {
         Self {
             regex_patterns: RegexPatterns::default(),
-            plan_parser: PlanParser::new().expect("Failed to create PlanParser"),
             byte_buffer: Vec::with_capacity(8192),
             timezone: TimezoneResolver::default(),
             max_line_bytes: MAX_LINE_BYTES,
@@ -1317,12 +1314,6 @@ mod tests {
                         println!("    Node Type: {}", parsed_json.plan.node_type);
                         println!("    Relation: {:?}", parsed_json.plan.relation_name);
                         println!("    Startup Cost: {}", parsed_json.plan.startup_cost);
-
-                        // Test plan parser integration
-                        if let Ok(parsed_plan) = parser.plan_parser.parse_query_plan(plan) {
-                            println!("    Parsed to PlanNode successfully!");
-                            println!("    Root node: {}", parsed_plan.root.description());
-                        }
                     }
 
                     assert!(plan.is_json_plan(), "Should be JSON plan");

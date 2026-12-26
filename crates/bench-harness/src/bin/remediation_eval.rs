@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 use clap::Parser;
 use pg_plansight_core::analysis::engine::AnalysisEngineBuilder;
 use pg_plansight_core::analysis::ranker::features::severity_ordinal;
@@ -34,7 +33,6 @@ use pg_plansight_core::analysis::ranker::{
     eval_simd, heuristic_score, FeatureExtractor, ObliviousGbdtModel, RankerFeature, NUM_FEATURES,
 };
 use pg_plansight_core::analysis::{AnalysisContext, Finding, WorkloadImpactContext};
-use pg_plansight_core::parsing::{JsonPlanParser, ParseMetadata, PlanParserCore, TextPlanParser};
 use pg_plansight_core::{ParsedPlan, PlanNode};
 use postgres::{Client, NoTls};
 use serde::{Deserialize, Serialize};
@@ -223,7 +221,6 @@ impl XorShift64 {
 }
 
 fn run_synthetic_mode(out_path: &Path, plans_per_family: usize) -> Result<()> {
-    let parser = TextPlanParser::new().context("failed to initialize TextPlanParser")?;
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()
         .build();
@@ -246,14 +243,11 @@ fn run_synthetic_mode(out_path: &Path, plans_per_family: usize) -> Result<()> {
         let mut rng = XorShift64::new(family.seed);
         for idx in 0..plans_per_family {
             let archetype = idx % 6;
-            let (plan_text, sql_text, total_ms, work_mem_kb, workload) =
+            let (plan_text, total_ms, work_mem_kb, workload) =
                 build_synthetic_plan(family, archetype, &mut rng);
 
-            let meta = ParseMetadata::new(Utc::now(), total_ms, sql_text);
-            let parsed = parser
-                .parse(&plan_text, meta)
-                .with_context(|| format!("failed to parse synthetic plan {}/{idx}", family.name))?
-                .parsed_plan;
+            let parsed = ParsedPlan::from_text_plan(&plan_text)
+                .with_context(|| format!("failed to parse synthetic plan {}/{idx}", family.name))?;
 
             let mut ctx = AnalysisContext::new()
                 .with_work_mem_kb(work_mem_kb)
@@ -535,7 +529,7 @@ fn build_synthetic_plan(
     f: &SchemaFamilySpec,
     archetype: usize,
     rng: &mut XorShift64,
-) -> (String, String, f64, usize, Option<WorkloadImpactContext>) {
+) -> (String, f64, usize, Option<WorkloadImpactContext>) {
     let work_mem_kb = if rng.next_f64() < 0.5 { 4096 } else { 8192 };
     let workload = if rng.next_f64() < 0.65 {
         let execs = rng.range_u64(50, 80_000);
@@ -596,11 +590,7 @@ Execution Time: {total_ms:.3} ms",
                 dim = f.dim_table,
                 filter_col = f.filter_col,
             );
-            let sql = format!(
-                "SELECT f.*, d.* FROM {} f JOIN {} d ON f.{} = d.{} WHERE f.{} = 42 ORDER BY f.{} DESC",
-                f.fact_table, f.dim_table, f.join_col, f.join_col, f.filter_col, f.sort_col
-            );
-            (plan, sql, total_ms, work_mem_kb, workload)
+            (plan, total_ms, work_mem_kb, workload)
         }
 
         // Archetype 1: Nested Loop with inner SeqScan amplification + decoy outer misestimation
@@ -642,11 +632,7 @@ Execution Time: {total_ms:.3} ms",
                 fact = f.fact_table,
                 filter_col = f.filter_col,
             );
-            let sql = format!(
-                "SELECT count(*) FROM {} d JOIN {} f ON d.{} = f.{} WHERE d.status = 'open' AND f.{} > 100",
-                f.dim_table, f.fact_table, f.join_col, f.join_col, f.filter_col
-            );
-            (plan, sql, total_ms, work_mem_kb, workload)
+            (plan, total_ms, work_mem_kb, workload)
         }
 
         // Archetype 2: Massive external disk Sort spill + minor SeqScan
@@ -678,11 +664,7 @@ Execution Time: {total_ms:.3} ms",
                 fact = f.fact_table,
                 filter_col = f.filter_col,
             );
-            let sql = format!(
-                "SELECT * FROM {} WHERE {} IS NOT NULL ORDER BY {} DESC, {}",
-                f.fact_table, f.filter_col, f.sort_col, f.join_col
-            );
-            (plan, sql, total_ms, work_mem_kb, workload)
+            (plan, total_ms, work_mem_kb, workload)
         }
 
         // Archetype 3: Multi-batch Hash Join disk spill + decoy low-time Index Scan / Seq Scan
@@ -720,11 +702,7 @@ Execution Time: {total_ms:.3} ms",
                 filter_col = f.filter_col,
                 aux = f.aux_table,
             );
-            let sql = format!(
-                "SELECT f.*, a.* FROM {} f JOIN {} a ON f.{} = a.{} WHERE f.{} >= 1",
-                f.fact_table, f.aux_table, f.join_col, f.join_col, f.filter_col
-            );
-            (plan, sql, total_ms, work_mem_kb, workload)
+            (plan, total_ms, work_mem_kb, workload)
         }
 
         // Archetype 4: Severe cardinality misestimation driving a 3-way join + decoy tiny SeqScan
@@ -766,11 +744,7 @@ Execution Time: {total_ms:.3} ms",
                 dim = f.dim_table,
                 aux = f.aux_table,
             );
-            let sql = format!(
-                "SELECT f.*, d.*, a.* FROM {} f JOIN {} d ON f.{} = d.{} JOIN {} a ON f.{} = a.{} WHERE f.{} = 7 AND f.region = 'eu'",
-                f.fact_table, f.dim_table, f.join_col, f.join_col, f.aux_table, f.join_col, f.join_col, f.filter_col
-            );
-            (plan, sql, total_ms, work_mem_kb, workload)
+            (plan, total_ms, work_mem_kb, workload)
         }
 
         // Archetype 5: Heavy HashAggregate + Selective SeqScan + External Sort combo
@@ -811,11 +785,7 @@ Execution Time: {total_ms:.3} ms",
                 fact = f.fact_table,
                 filter_col = f.filter_col,
             );
-            let sql = format!(
-                "SELECT {}, count(*) FROM {} WHERE {} >= 2025 GROUP BY {} ORDER BY count(*) DESC",
-                f.join_col, f.fact_table, f.filter_col, f.join_col
-            );
-            (plan, sql, total_ms, work_mem_kb, workload)
+            (plan, total_ms, work_mem_kb, workload)
         }
     }
 }
@@ -959,7 +929,6 @@ fn run_postgres_mode(out_path: &Path, image_ref: &str) -> Result<()> {
     eprintln!("[remediation_eval] loading skewed benchmark tables …");
     setup_pg_eval_schema(&mut client)?;
 
-    let json_parser = JsonPlanParser::new();
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()
         .build();
@@ -981,11 +950,8 @@ fn run_postgres_mode(out_path: &Path, image_ref: &str) -> Result<()> {
             scenario.id
         );
 
-        let meta = ParseMetadata::new(Utc::now(), base_ms, scenario.query.to_string());
-        let parsed = json_parser
-            .parse(&base_json, meta)
-            .with_context(|| format!("failed to parse JSON plan for {}", scenario.id))?
-            .parsed_plan;
+        let parsed = ParsedPlan::from_json_plan(&base_json)
+            .with_context(|| format!("failed to parse JSON plan for {}", scenario.id))?;
 
         let ctx = AnalysisContext::new()
             .with_work_mem_kb(4096)

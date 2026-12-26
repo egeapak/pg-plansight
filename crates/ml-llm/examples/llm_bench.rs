@@ -3,13 +3,12 @@
 //! plus a live `serialize_plan_prompt` + `summarize_template` +
 //! `GroundingVerifier` demonstration.
 
-use chrono::Utc;
+use pg_plansight_core::ParsedPlan;
 use pg_plansight_core::analysis::engine::AnalysisEngineBuilder;
 use pg_plansight_core::analysis::{
     AnalysisContext, AnalysisReport, CombinedAnalysisResult, Finding, FindingType, NodePath,
     Severity,
 };
-use pg_plansight_core::parsing::{ParseMetadata, PlanParserCore, TextPlanParser};
 use pg_plansight_ml_llm::{
     BlockQ4_0, BlockQ8_0, GroundingVerifier, ModelConfig, QK4_0, QK8_0, active_kernels,
     matvec_q4_0, portable_kernels, quantize_row_q4_0, quantize_row_q8_0, serialize_plan_prompt,
@@ -144,16 +143,7 @@ fn main() {
 Planning Time: 0.480 ms
 Execution Time: 2112.500 ms"#;
 
-    let parser = TextPlanParser::new().expect("parser");
-    let meta = ParseMetadata::new(
-        Utc::now(),
-        2112.5,
-        "SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.status = 'pending' ORDER BY o.created_at DESC".to_string(),
-    );
-    let parsed = parser
-        .parse(plan_text, meta)
-        .expect("parse plan")
-        .parsed_plan;
+    let parsed = ParsedPlan::from_text_plan(plan_text).expect("parse plan");
 
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()

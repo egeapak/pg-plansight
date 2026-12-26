@@ -68,6 +68,10 @@ comparison link at the bottom of this file when you promote a section.
   `FingerprintCache`, `PlanSource::Text::plan_lines`, `QueryPlan::plan_text`, `plan_lines` and
   `as_text_plan`, and the fingerprint cache of `PostgreSQLLogParser` are removed. Use
   `QueryPlan::raw_plan` for the plan text.
+- Library: `ParsedPlan::from_text_plan` and `from_json_plan` parse a plan, and
+  `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. They replace
+  `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`, which are
+  removed.
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and

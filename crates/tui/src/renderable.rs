@@ -327,10 +327,6 @@ pub trait PlanNodeRenderer {
     fn extract_table_name(&self) -> String;
     /// Extract a clean index name for display
     fn extract_index_name(&self) -> String;
-    /// Extract table name from node description
-    fn extract_table_from_description(&self) -> Option<String>;
-    /// Extract index name from node description
-    fn extract_index_from_description(&self) -> Option<String>;
 }
 
 impl PlanNodeRenderer for PlanNode {
@@ -340,46 +336,9 @@ impl PlanNodeRenderer for PlanNode {
         PlanNode::extract_table_name(self)
     }
 
-    /// Extract table name from node description
-    fn extract_table_from_description(&self) -> Option<String> {
-        // Common patterns in PostgreSQL plan descriptions
-        let desc = &self.description();
-
-        // Pattern: "Seq Scan on table_name"
-        if let Some(captures) =
-            regex::Regex::new(r"(?:Seq Scan|Index Scan|Index Only Scan|Bitmap Heap Scan) on (\w+)")
-                .ok()?
-                .captures(desc)
-        {
-            return Some(captures.get(1)?.as_str().to_string());
-        }
-
-        // Pattern: "using index_name on table_name"
-        if let Some(captures) = regex::Regex::new(r"using \w+ on (\w+)")
-            .ok()?
-            .captures(desc)
-        {
-            return Some(captures.get(1)?.as_str().to_string());
-        }
-
-        None
-    }
-
     fn extract_index_name(&self) -> String {
         // Delegate to the core library's implementation
         PlanNode::extract_index_name(self)
-    }
-
-    /// Extract index name from node description
-    fn extract_index_from_description(&self) -> Option<String> {
-        let desc = &self.description();
-
-        // Pattern: "using index_name"
-        if let Some(captures) = regex::Regex::new(r"using (\w+)").ok()?.captures(desc) {
-            return Some(captures.get(1)?.as_str().to_string());
-        }
-
-        None
     }
 }
 
@@ -387,8 +346,7 @@ impl PlanNodeRenderer for PlanNode {
 mod tests {
     use super::*;
     use pg_plansight_core::{
-        AggregateType, IndexReference, JoinType, NodeType, PlanCost, PlanNode, ScanType,
-        TableReference, UtilityType,
+        AggregateType, IndexReference, JoinType, NodeType, ScanType, TableReference, UtilityType,
         analysis::{Finding, FindingType, PerformanceAssessment, Severity},
     };
 
@@ -679,121 +637,5 @@ mod tests {
         let title = finding.extract_clean_title();
         assert!(title.contains("products"));
         assert!(title.contains("idx_products_sku"));
-    }
-
-    // ─── PlanNodeRenderer ─────────────────────────────────────────────────────
-
-    fn make_node_with_description(desc: &str) -> PlanNode {
-        PlanNode::new(
-            NodeType::Unknown(desc.to_string()),
-            PlanCost {
-                startup_cost: 0.0,
-                min_total_cost: 0.0,
-                max_total_cost: 1.0,
-                estimated_rows: 1,
-                estimated_width: 4,
-            },
-            desc.to_string(),
-        )
-    }
-
-    /// The `description()` method for SeqScan outputs "Sequential Scan on <table>",
-    /// but the regex in `extract_table_from_description` looks for the short form
-    /// "Seq Scan on <table>". Consequently, SeqScan nodes return None for the
-    /// description-based extractor (they can still be extracted via node_type).
-    #[test]
-    fn test_extract_table_from_description_seq_scan_returns_none() {
-        let node = PlanNode::new(
-            NodeType::Scan(ScanType::SeqScan {
-                table: TableReference {
-                    schema: None,
-                    name: "orders".to_string(),
-                    alias: None,
-                },
-            }),
-            PlanCost {
-                startup_cost: 0.0,
-                min_total_cost: 0.0,
-                max_total_cost: 1.0,
-                estimated_rows: 1,
-                estimated_width: 4,
-            },
-            "Sequential Scan on orders".to_string(),
-        );
-        // description() returns "Sequential Scan on orders" which doesn't match
-        // the "Seq Scan" regex pattern, so the result is None from the regex path.
-        // The "using X on Y" pattern also doesn't apply here.
-        let result = node.extract_table_from_description();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_extract_table_from_description_index_scan() {
-        let node = PlanNode::new(
-            NodeType::Scan(ScanType::IndexScan {
-                table: TableReference {
-                    schema: None,
-                    name: "products".to_string(),
-                    alias: None,
-                },
-                index: Some(IndexReference {
-                    name: "idx_products_id".to_string(),
-                }),
-                backward: false,
-                only: false,
-            }),
-            PlanCost {
-                startup_cost: 0.0,
-                min_total_cost: 0.0,
-                max_total_cost: 1.0,
-                estimated_rows: 1,
-                estimated_width: 4,
-            },
-            "Index Scan using idx_products_id on products".to_string(),
-        );
-        let result = node.extract_table_from_description();
-        assert_eq!(result, Some("products".to_string()));
-    }
-
-    #[test]
-    fn test_extract_table_from_description_no_match_returns_none() {
-        let node = make_node_with_description("Aggregate");
-        let result = node.extract_table_from_description();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_extract_index_from_description_using_pattern() {
-        let node = PlanNode::new(
-            NodeType::Scan(ScanType::IndexScan {
-                table: TableReference {
-                    schema: None,
-                    name: "t".to_string(),
-                    alias: None,
-                },
-                index: Some(IndexReference {
-                    name: "my_index".to_string(),
-                }),
-                backward: false,
-                only: false,
-            }),
-            PlanCost {
-                startup_cost: 0.0,
-                min_total_cost: 0.0,
-                max_total_cost: 1.0,
-                estimated_rows: 1,
-                estimated_width: 4,
-            },
-            "Index Scan using my_index on t".to_string(),
-        );
-        let result = node.extract_index_from_description();
-        assert_eq!(result, Some("my_index".to_string()));
-    }
-
-    #[test]
-    fn test_extract_index_from_description_no_using_returns_none() {
-        let node = make_node_with_description("Nested Loop");
-        let result = node.extract_index_from_description();
-        assert!(result.is_none());
     }
 }
