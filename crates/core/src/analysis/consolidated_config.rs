@@ -438,6 +438,78 @@ impl ConfigurationBuilder {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_configuration() {
+        let config = AnalysisConfiguration::default();
+        assert_eq!(config.global.min_severity, Severity::Low);
+        assert_eq!(config.workload.workload_type, WorkloadType::Mixed);
+        assert_eq!(config.workload.database_size, DatabaseSize::Medium);
+        assert!(!config.analyzers.row_estimation.enabled_findings.is_empty());
+    }
+
+    #[test]
+    fn test_workload_specific_thresholds() {
+        let oltp_workload = WorkloadContext {
+            workload_type: WorkloadType::OLTP,
+            database_size: DatabaseSize::Small,
+            performance_target: PerformanceTarget::Latency,
+            postgres_version: "15.0".to_string(),
+        };
+
+        let olap_workload = WorkloadContext {
+            workload_type: WorkloadType::OLAP,
+            database_size: DatabaseSize::Large,
+            performance_target: PerformanceTarget::Throughput,
+            postgres_version: "15.0".to_string(),
+        };
+
+        let oltp_thresholds = SmartThresholds::for_workload(&oltp_workload);
+        let olap_thresholds = SmartThresholds::for_workload(&olap_workload);
+
+        // OLTP should have stricter (lower) thresholds than OLAP
+        assert!(oltp_thresholds.row_counts.high < olap_thresholds.row_counts.high);
+        assert!(oltp_thresholds.durations.high < olap_thresholds.durations.high);
+    }
+
+    #[test]
+    fn test_threshold_classification() {
+        let workload = WorkloadContext::default();
+        let thresholds = SmartThresholds::for_workload(&workload);
+
+        assert_eq!(
+            thresholds.row_counts.classify(&thresholds.row_counts.low),
+            Severity::Low
+        );
+        assert_eq!(
+            thresholds
+                .row_counts
+                .classify(&thresholds.row_counts.critical),
+            Severity::Critical
+        );
+    }
+
+    #[test]
+    fn test_configuration_builders() {
+        let oltp_config = ConfigurationBuilder::high_performance_oltp();
+        let analytics_config = ConfigurationBuilder::analytics_warehouse();
+        let dev_config = ConfigurationBuilder::development_environment();
+
+        // OLTP should be more sensitive (lower min severity)
+        assert_eq!(oltp_config.global.min_severity, Severity::Low);
+        assert_eq!(analytics_config.global.min_severity, Severity::Medium);
+        assert_eq!(dev_config.global.min_severity, Severity::Low);
+
+        // Different workload types
+        assert_eq!(oltp_config.workload.workload_type, WorkloadType::OLTP);
+        assert_eq!(analytics_config.workload.workload_type, WorkloadType::OLAP);
+        assert_eq!(dev_config.workload.workload_type, WorkloadType::Mixed);
+    }
+}
+
 /// SQL Analysis configurations
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SqlAnalysisConfigurations {
@@ -665,77 +737,5 @@ impl RegressionDetectionConfig {
             enable_change_point_detection: true,
             change_point_window_size: min_data_points / 3, // Adaptive window size
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_configuration() {
-        let config = AnalysisConfiguration::default();
-        assert_eq!(config.global.min_severity, Severity::Low);
-        assert_eq!(config.workload.workload_type, WorkloadType::Mixed);
-        assert_eq!(config.workload.database_size, DatabaseSize::Medium);
-        assert!(!config.analyzers.row_estimation.enabled_findings.is_empty());
-    }
-
-    #[test]
-    fn test_workload_specific_thresholds() {
-        let oltp_workload = WorkloadContext {
-            workload_type: WorkloadType::OLTP,
-            database_size: DatabaseSize::Small,
-            performance_target: PerformanceTarget::Latency,
-            postgres_version: "15.0".to_string(),
-        };
-
-        let olap_workload = WorkloadContext {
-            workload_type: WorkloadType::OLAP,
-            database_size: DatabaseSize::Large,
-            performance_target: PerformanceTarget::Throughput,
-            postgres_version: "15.0".to_string(),
-        };
-
-        let oltp_thresholds = SmartThresholds::for_workload(&oltp_workload);
-        let olap_thresholds = SmartThresholds::for_workload(&olap_workload);
-
-        // OLTP should have stricter (lower) thresholds than OLAP
-        assert!(oltp_thresholds.row_counts.high < olap_thresholds.row_counts.high);
-        assert!(oltp_thresholds.durations.high < olap_thresholds.durations.high);
-    }
-
-    #[test]
-    fn test_threshold_classification() {
-        let workload = WorkloadContext::default();
-        let thresholds = SmartThresholds::for_workload(&workload);
-
-        assert_eq!(
-            thresholds.row_counts.classify(&thresholds.row_counts.low),
-            Severity::Low
-        );
-        assert_eq!(
-            thresholds
-                .row_counts
-                .classify(&thresholds.row_counts.critical),
-            Severity::Critical
-        );
-    }
-
-    #[test]
-    fn test_configuration_builders() {
-        let oltp_config = ConfigurationBuilder::high_performance_oltp();
-        let analytics_config = ConfigurationBuilder::analytics_warehouse();
-        let dev_config = ConfigurationBuilder::development_environment();
-
-        // OLTP should be more sensitive (lower min severity)
-        assert_eq!(oltp_config.global.min_severity, Severity::Low);
-        assert_eq!(analytics_config.global.min_severity, Severity::Medium);
-        assert_eq!(dev_config.global.min_severity, Severity::Low);
-
-        // Different workload types
-        assert_eq!(oltp_config.workload.workload_type, WorkloadType::OLTP);
-        assert_eq!(analytics_config.workload.workload_type, WorkloadType::OLAP);
-        assert_eq!(dev_config.workload.workload_type, WorkloadType::Mixed);
     }
 }
