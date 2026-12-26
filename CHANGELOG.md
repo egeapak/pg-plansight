@@ -46,6 +46,11 @@ comparison link at the bottom of this file when you promote a section.
 - Exporter `process` and `process-rest` fail and leave the logs unread when the
   OpenTelemetry collector does not accept the metrics. A run that is killed after it sent a
   part of the metrics sends that part again the next time. (#93)
+- Exporter `process` and `process-rest` leave the state database unchanged when they fail, and
+  need much less memory for logs with many distinct queries. The README describes when log
+  entries can be counted twice or lost. (#105)
+- Library: the exporter's `MetricsBackend` trait takes one typed call per query group.
+  `StateManager::commit_run` is replaced by `staged` and `commit_staged`. (#105)
 - Exporter `check-config` rejects a backend that the build does not include, and an
   `opentelemetry` backend without its section. `daemon` without `--config` logs the
   defaults in use. (#84)
