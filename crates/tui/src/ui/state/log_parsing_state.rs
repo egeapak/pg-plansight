@@ -679,7 +679,10 @@ impl LogParsingState {
                 .map(|p| textwrap::wrap(p, width).len())
                 .sum();
             // Two borders, the status message and the key hint.
-            (lines as u16 + 4).min(area.height.saturating_sub(15).max(9))
+            u16::try_from(lines)
+                .unwrap_or(u16::MAX)
+                .saturating_add(4)
+                .min(area.height.saturating_sub(15).max(9))
         };
         let title_height = if area.height < 18 + status_height {
             0

@@ -6,6 +6,7 @@
 use crate::QueryPlan;
 use crate::parsing::errors::{ParseError, ParseResult};
 use crate::parsing::parser_trait::{ParseMetadata, PlanParserCore};
+use crate::parsing::sql_scanner::SqlScanner;
 use chrono::{DateTime, Utc};
 
 /// Intermediate builder before format is determined
@@ -14,6 +15,7 @@ pub struct UntypedPlanBuilder {
     pub timestamp: DateTime<Utc>,
     pub duration_ms: f64,
     pub query_text: String,
+    scanner: SqlScanner,
 }
 
 impl UntypedPlanBuilder {
@@ -22,6 +24,7 @@ impl UntypedPlanBuilder {
             timestamp,
             duration_ms,
             query_text: String::with_capacity(1024), // Pre-allocate 1KB for typical queries
+            scanner: SqlScanner::default(),
         }
     }
 
@@ -39,6 +42,7 @@ impl UntypedPlanBuilder {
             timestamp: self.timestamp,
             duration_ms: self.duration_ms,
             query_text: self.query_text,
+            scanner: self.scanner,
             json_content: String::with_capacity(2048), // Pre-allocate 2KB for JSON plans
             depth: 0,
             in_string: false,
@@ -121,6 +125,8 @@ pub struct JsonPlanBuilder {
     pub timestamp: DateTime<Utc>,
     pub duration_ms: f64,
     pub query_text: String,
+    /// Kept for the way back to an [`UntypedPlanBuilder`].
+    scanner: SqlScanner,
     json_content: String,
     /// Net bracket/brace nesting depth seen so far (outside string literals).
     depth: i32,
@@ -265,6 +271,7 @@ impl JsonPlanBuilder {
     pub fn into_query_builder(self) -> UntypedPlanBuilder {
         let mut builder = UntypedPlanBuilder::new(self.timestamp, self.duration_ms);
         builder.query_text = self.query_text;
+        builder.scanner = self.scanner;
         for line in self.json_content.lines() {
             if !builder.query_text.is_empty() {
                 builder.query_text.push('\n');
@@ -330,6 +337,15 @@ impl QueryPlanBuilder {
             Self::Untyped(builder) => &builder.query_text,
             Self::Text(builder) => &builder.query_text,
             Self::Json(builder) => &builder.query_text,
+        }
+    }
+
+    /// Whether the query text so far ends inside a literal or a comment, so
+    /// that the next line must still belong to the query.
+    pub(super) fn query_is_open(&mut self) -> bool {
+        match self {
+            Self::Untyped(builder) => builder.scanner.is_open(&builder.query_text),
+            Self::Text(_) | Self::Json(_) => false,
         }
     }
 
