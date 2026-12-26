@@ -351,7 +351,7 @@ latency bucket holding the percentile. Backed by `plansight.metrics_window`
 ### `plansight.metrics_capture`
 
 `plansight_capture_stats()` as a view: capture mode, ring counters
-(`captured_total`, `dropped_total`, `ring_pending`) and the extension's own
+(`captured_total`, `dropped_total`, `ring_pending`, `foreign_total`) and the extension's own
 per-query overhead.
 
 ---
@@ -385,6 +385,9 @@ Every check it performs:
 | `hook` | **error** | `hook` mode and `auto_explain` is preloaded *before* `pg_plansight` with `auto_explain.log_min_duration >= 0` (`hook.auto_explain_first`) | `auto_explain` claims `queryDesc->totaltime` first, silently disabling hook capture; list `pg_plansight` before `auto_explain` and restart, or set `auto_explain.log_min_duration = -1` |
 | `hook` | info | `hook` mode and `auto_explain` is also active after `pg_plansight` (`hook.auto_explain_also`) | both are instrumenting every matching execution; consider disabling one to halve the overhead |
 | `hook` | warning | `synchronous = on` | inline hot-path UPSERT (tests/debug only) |
+| `hook` | info | `sample_rate` between 0 and 1 (`hook.sampled`) | calls, total times and histograms count only the sampled executions and are not scaled up |
+| `hook` | warning | the server is a standby (`hook.standby`) | hook mode captures nothing until the server is promoted |
+| `ring` | warning | captures from other databases were discarded (`ring.foreign_captures`) | hook mode stores only `plansight.database`; set it to the database you want and create the extension there |
 | `hook` | info | `sample_by=query_id` but no core queryId (PG12/PG13, or `compute_query_id=off`) | sampling falls back to `random` |
 | `hook` | info | `capture_plan=off` and any of `track_io`/`track_settings`/`track_verbose` is on | those render toggles have no effect (no plan is rendered) |
 | `capture` | info | `capture_mode = off` | no automatic capture; only manual ingest |
@@ -421,7 +424,9 @@ Every check it performs:
 
 One row of live observability. Beyond the config (`capture_mode`, `sample_rate`,
 `min_duration_ms`, `synchronous`) and ring counters (`ring_capacity`,
-`ring_pending`, `captured_total`, `dropped_total`, `last_drain_epoch`), it
+`ring_pending`, `captured_total`, `dropped_total`, `last_drain_epoch`, and
+`foreign_total`, the captures from databases other than `plansight.database`,
+which are discarded), it
 reports the extension's **own per-query overhead** — the time it adds in the
 `ExecutorEnd` capture body (EXPLAIN render + ring push / sync persist), **not**
 the per-node execution instrumentation (that's the `track_timing` cost):
