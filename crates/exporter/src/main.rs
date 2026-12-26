@@ -505,6 +505,23 @@ async fn run_state_command(action: StateAction, state_manager: StateManager) -> 
     Ok(())
 }
 
+/// Send the metrics of a one-shot run, then mark the logs as read.
+///
+/// This order matters: the metrics exist only in this process, so if it fails
+/// or is killed before the collector has them, the logs must stay unread.
+fn finish_one_shot(
+    collector: &mut LogCollector,
+    metrics: &dyn pg_plansight_exporter::metrics::MetricsBackend,
+) -> Result<()> {
+    metrics.shutdown().context(
+        "The metrics were not delivered. The logs are not marked as read, \
+         so you can run the same command again",
+    )?;
+    collector
+        .commit_deferred_state()
+        .context("The metrics were delivered, but the logs could not be marked as read")
+}
+
 async fn run_process_command(
     config: Config,
     state_manager: StateManager,
@@ -523,12 +540,10 @@ async fn run_process_command(
     let mut process_config = config;
     process_config.log_parsing.log_paths = log_patterns;
 
-    let mut collector = LogCollector::new(process_config, state_manager, metrics)?;
+    let mut collector =
+        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state();
     let result = collector.collect_metrics().await;
-
-    if let Err(e) = metrics_for_shutdown.shutdown() {
-        error!("Failed to shut down metrics backends cleanly: {}", e);
-    }
+    finish_one_shot(&mut collector, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing completed successfully");
@@ -556,14 +571,12 @@ async fn run_process_rest_command(
         process_config.log_parsing.log_paths = patterns;
     }
 
-    let mut collector = LogCollector::new(process_config, state_manager, metrics)?;
+    let mut collector =
+        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state();
 
     // Process only the remaining content (from last checkpoint to end)
     let result = collector.collect_remaining_metrics().await;
-
-    if let Err(e) = metrics_for_shutdown.shutdown() {
-        error!("Failed to shut down metrics backends cleanly: {}", e);
-    }
+    finish_one_shot(&mut collector, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing remaining content completed successfully");
