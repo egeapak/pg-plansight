@@ -156,6 +156,9 @@ async fn main() -> Result<()> {
             );
             #[cfg(feature = "postgres-source")]
             if let Some(postgres) = &config.postgres {
+                findings.extend(
+                    pg_plansight_exporter::postgres_source::check_connection_security(postgres),
+                );
                 if check_db {
                     println!("  postgres:      {}", postgres.poll_interval);
                     findings.extend(pg_plansight_exporter::postgres_source::check(postgres).await);

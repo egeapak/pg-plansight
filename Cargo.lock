@@ -3115,6 +3115,7 @@ name = "pg-plansight-pg-client"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "percent-encoding",
  "rustls",
  "rustls-native-certs",
  "tokio",

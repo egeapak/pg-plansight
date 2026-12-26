@@ -70,7 +70,8 @@ pub struct PostgresConfig {
     /// libpq-style connection string, e.g. `host=/var/run/postgresql user=monitor
     /// dbname=app` or `postgres://monitor@db.example/app?sslmode=require`. The
     /// role needs `pg_read_all_stats`. `sslmode=require` verifies the server
-    /// certificate against the system roots.
+    /// certificate against the system roots, or against the `sslrootcert` file.
+    /// Without a password here, `PGPASSWORD` is used.
     pub dsn: String,
     #[serde(default = "default_postgres_poll_interval")]
     pub poll_interval: String,
@@ -288,9 +289,7 @@ impl Config {
         if let Some(postgres) = &self.postgres {
             parse_duration(&postgres.poll_interval).context("invalid postgres.poll_interval")?;
             #[cfg(feature = "postgres-source")]
-            postgres
-                .dsn
-                .parse::<tokio_postgres::Config>()
+            pg_plansight_pg_client::connection_config(&postgres.dsn)
                 .context("invalid postgres.dsn")?;
             #[cfg(not(feature = "postgres-source"))]
             anyhow::bail!("[postgres] needs an exporter built with the postgres-source feature");

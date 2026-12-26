@@ -103,9 +103,34 @@ or plans). Metrics are named `<namespace>_ext_*`: `query_executions_total` and
 from the extension's short recent window, `capture_*` counters, and `up`. Values
 are absolute and read from the database, so a restart does not reset them.
 `normalized_query_hash` is the same id as `plansight_fingerprint(sql)` and the CLI
-export's `query_hash`. `sslmode=require` verifies the server certificate against the
-system roots. `check-config --check-db` connects and reports `plansight_check()` as warnings.
+export's `query_hash`. `check-config --check-db` connects and reports `plansight_check()` as warnings.
 Not supported with the OpenTelemetry-only backend.
+
+#### Connect to a remote server
+
+```toml
+[postgres]
+dsn = "host=db.example user=monitor dbname=app sslmode=require sslrootcert=/etc/pg-plansight-exporter/ca.pem"
+```
+
+- Set `sslmode=require`. It encrypts the connection and verifies the certificate and
+  the host name of the server. `verify-ca` and `verify-full` do the same here.
+- Without `sslmode`, the default is `prefer`. If the server, or an attacker on the
+  network path, refuses TLS, then the connection continues without encryption. The
+  exporter and `check-config` warn about this for every host that is not local.
+- `sslrootcert` is a PEM file with one or more CA certificates. The client then trusts
+  only these certificates. Without `sslrootcert`, the client trusts the system
+  certificates. Use it for a private CA and for Amazon RDS. The user that runs the
+  exporter must be able to read the file.
+
+To keep the password out of the config file, leave it out of the DSN and set
+`PGPASSWORD`. With systemd, put `PGPASSWORD=...` in a file that only root can read, and
+add the file with `systemctl edit pg-plansight-exporter`:
+
+```ini
+[Service]
+EnvironmentFile=/etc/pg-plansight-exporter/password.env
+```
 
 ## Usage
 

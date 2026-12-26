@@ -59,6 +59,10 @@ database_path = "/var/lib/pg-plansight-exporter/state.db"
 # to) parsing logs. Needs extension 0.2.0 in the target database and a role with
 # pg_read_all_stats; metrics appear as <namespace>_ext_*. Prometheus backend only.
 # With the extension as the only source, set log_paths = [] above.
+#
+# For a server on another host, use sslmode=require. It encrypts the connection and
+# verifies the server certificate. If the server uses a private CA, add
+# sslrootcert=/path/to/ca.pem. Without a password in the DSN, PGPASSWORD is used.
 # [postgres]
 # dsn = "host=/var/run/postgresql user=monitor dbname=app"
 # poll_interval = "30s"
