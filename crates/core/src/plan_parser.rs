@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::PlanLine;
+use crate::node_header::NodeHeader;
 
 /// Represents the cost information for a query plan node
 /// PostgreSQL costs are always ranges representing minimum to maximum expected cost
@@ -151,86 +152,16 @@ pub enum ScanType {
 }
 
 impl ScanType {
-    /// Analyzes a plan line and creates a ScanType with extracted information.
+    /// Classifies a plan line, such as one taken from `EXPLAIN` text output.
     ///
-    /// Lowercases `line` to drive the case-insensitive matching below.
-    /// Callers within this crate that already hold a lowercased copy use
-    /// the `analyze_with_lower` variant instead: the node-parsing path
-    /// lowercases each plan line once before dispatching here, and this
-    /// wrapper would otherwise lowercase the same string a second time.
+    /// Details that PostgreSQL prints on property lines are filled in by
+    /// [`Self::update_from_properties`].
     pub fn analyze(line: &str) -> Result<Self, ParseError> {
-        Self::analyze_with_lower(line, &line.to_lowercase())
-    }
-
-    /// As [`Self::analyze`], but takes the lowercased form of `line` from the
-    /// caller so it can be computed once and shared.
-    ///
-    /// `line_lower` must be `line.to_lowercase()`. Passing an unrelated pair
-    /// would not error — it would silently misclassify the node — so the
-    /// contract is asserted in debug builds.
-    pub(crate) fn analyze_with_lower(line: &str, line_lower: &str) -> Result<Self, ParseError> {
-        debug_assert_eq!(
-            line_lower,
-            line.to_lowercase(),
-            "analyze_with_lower requires the lowercased form of its own input"
-        );
-        // Check for Bitmap Index Scan first (doesn't need table reference)
-        if line_lower.contains("bitmap index scan") {
-            let index = if let Some(bitmap_capture) = BITMAP_INDEX_REGEX.captures(line) {
-                bitmap_capture.name("index").map(|i| IndexReference {
-                    name: strip_quotes(i.as_str()),
-                })
-            } else {
-                None
-            };
-            Ok(ScanType::BitmapIndexScan { index })
-        } else {
-            // Extract table reference for other scan types
-            let table = extract_table_reference_from_line(line).ok_or_else(|| {
-                ParseError::InvalidNodeStructure(format!(
-                    "No table reference found in scan line: {}",
-                    line
-                ))
-            })?;
-
-            if let Some(index_capture) = INDEX_REGEX.captures(line) {
-                let index = index_capture.name("index").map(|i| IndexReference {
-                    name: strip_quotes(i.as_str()),
-                });
-
-                if index_capture.name("type").is_some() {
-                    // This should not happen anymore since we handle Bitmap Index Scan above
-                    Ok(ScanType::BitmapIndexScan { index })
-                } else {
-                    // Regular Index Scan
-                    let backward = index_capture.name("backward").is_some();
-                    let only = index_capture.name("only").is_some();
-                    Ok(ScanType::IndexScan {
-                        table,
-                        index,
-                        backward,
-                        only,
-                    })
-                }
-            } else if line_lower.contains("parallel bitmap heap scan") {
-                let workers_planned = extract_workers_planned(line);
-                Ok(ScanType::ParallelBitmapHeapScan {
-                    table,
-                    workers_planned,
-                })
-            } else if line_lower.contains("bitmap heap scan") {
-                Ok(ScanType::BitmapHeapScan {
-                    table,
-                    recheck_condition: None, // Will be filled from properties later
-                })
-            } else if line_lower.contains("seq scan") {
-                Ok(ScanType::SeqScan { table })
-            } else {
-                Err(ParseError::InvalidNodeStructure(format!(
-                    "Unknown scan type in line: {}",
-                    line
-                )))
-            }
+        match NodeHeader::from_text(line).classify() {
+            NodeType::Scan(found) => Ok(found),
+            _ => Err(ParseError::InvalidNodeStructure(format!(
+                "Unknown scan type in line: {line}"
+            ))),
         }
     }
 
@@ -318,50 +249,16 @@ pub enum JoinType {
 }
 
 impl JoinType {
-    /// Analyzes a plan line and creates a JoinType with extracted information.
+    /// Classifies a plan line, such as one taken from `EXPLAIN` text output.
     ///
-    /// Lowercases `line` to drive the case-insensitive matching below.
-    /// Callers within this crate that already hold a lowercased copy use
-    /// the `analyze_with_lower` variant instead: the node-parsing path
-    /// lowercases each plan line once before dispatching here, and this
-    /// wrapper would otherwise lowercase the same string a second time.
+    /// Details that PostgreSQL prints on property lines are filled in by
+    /// [`Self::update_from_properties`].
     pub fn analyze(line: &str) -> Result<Self, ParseError> {
-        Self::analyze_with_lower(line, &line.to_lowercase())
-    }
-
-    /// As [`Self::analyze`], but takes the lowercased form of `line` from the
-    /// caller so it can be computed once and shared.
-    ///
-    /// `line_lower` must be `line.to_lowercase()`. Passing an unrelated pair
-    /// would not error — it would silently misclassify the node — so the
-    /// contract is asserted in debug builds.
-    pub(crate) fn analyze_with_lower(line: &str, line_lower: &str) -> Result<Self, ParseError> {
-        debug_assert_eq!(
-            line_lower,
-            line.to_lowercase(),
-            "analyze_with_lower requires the lowercased form of its own input"
-        );
-        if line_lower.contains("nested loop left join") {
-            let inner_unique = extract_inner_unique(line).unwrap_or(false);
-            Ok(JoinType::NestedLoopLeftJoin { inner_unique })
-        } else if line_lower.contains("nested loop") {
-            let inner_unique = extract_inner_unique(line).unwrap_or(false);
-            Ok(JoinType::NestedLoop { inner_unique })
-        } else if line_lower.contains("hash join") {
-            let hash_buckets = extract_hash_buckets(line);
-            Ok(JoinType::HashJoin {
-                hash_condition: None, // Will be filled from properties later
-                hash_buckets,
-            })
-        } else if line_lower.contains("merge join") {
-            Ok(JoinType::MergeJoin {
-                merge_condition: None, // Will be filled from properties later
-            })
-        } else {
-            Err(ParseError::InvalidNodeStructure(format!(
-                "Unknown join type in line: {}",
-                line
-            )))
+        match NodeHeader::from_text(line).classify() {
+            NodeType::Join(found) => Ok(found),
+            _ => Err(ParseError::InvalidNodeStructure(format!(
+                "Unknown join type in line: {line}"
+            ))),
         }
     }
 
@@ -407,50 +304,16 @@ pub enum AggregateType {
 }
 
 impl AggregateType {
-    /// Analyzes a plan line and creates an AggregateType with extracted information.
+    /// Classifies a plan line, such as one taken from `EXPLAIN` text output.
     ///
-    /// Lowercases `line` to drive the case-insensitive matching below.
-    /// Callers within this crate that already hold a lowercased copy use
-    /// the `analyze_with_lower` variant instead: the node-parsing path
-    /// lowercases each plan line once before dispatching here, and this
-    /// wrapper would otherwise lowercase the same string a second time.
+    /// Details that PostgreSQL prints on property lines are filled in by
+    /// [`Self::update_from_properties`].
     pub fn analyze(line: &str) -> Result<Self, ParseError> {
-        Self::analyze_with_lower(line, &line.to_lowercase())
-    }
-
-    /// As [`Self::analyze`], but takes the lowercased form of `line` from the
-    /// caller so it can be computed once and shared.
-    ///
-    /// `line_lower` must be `line.to_lowercase()`. Passing an unrelated pair
-    /// would not error — it would silently misclassify the node — so the
-    /// contract is asserted in debug builds.
-    pub(crate) fn analyze_with_lower(line: &str, line_lower: &str) -> Result<Self, ParseError> {
-        debug_assert_eq!(
-            line_lower,
-            line.to_lowercase(),
-            "analyze_with_lower requires the lowercased form of its own input"
-        );
-        if line_lower.contains("group aggregate") {
-            Ok(AggregateType::GroupAggregate {
-                group_keys: Vec::new(), // Will be filled from properties later
-                functions: Vec::new(),  // Will be filled from properties later
-            })
-        } else if line_lower.contains("hash aggregate") {
-            let hash_batches = extract_hash_buckets(line);
-            Ok(AggregateType::HashAggregate {
-                group_keys: Vec::new(), // Will be filled from properties later
-                functions: Vec::new(),  // Will be filled from properties later
-                hash_batches,
-            })
-        } else if line_lower.contains("aggregate") {
-            Ok(AggregateType::Aggregate {
-                functions: Vec::new(), // Will be filled from properties later
-            })
-        } else {
-            Err(ParseError::InvalidNodeStructure(format!(
-                "Unknown aggregate type in line: {}",
-                line
-            )))
+        match NodeHeader::from_text(line).classify() {
+            NodeType::Aggregate(found) => Ok(found),
+            _ => Err(ParseError::InvalidNodeStructure(format!(
+                "Unknown aggregate type in line: {line}"
+            ))),
         }
     }
 
@@ -472,8 +335,11 @@ impl AggregateType {
             AggregateType::HashAggregate {
                 group_keys,
                 functions,
-                ..
+                hash_batches,
             } => {
+                if let Some(batches) = properties.get("Batches") {
+                    *hash_batches = batches.parse().ok();
+                }
                 if let Some(group_key_str) = properties.get("Group Key") {
                     *group_keys = parse_group_keys(group_key_str);
                 }
@@ -503,6 +369,11 @@ pub enum UtilityType {
         limit_count: Option<u64>,
         offset_count: Option<u64>,
     },
+    /// Gather for parallel operations
+    Gather {
+        workers_planned: Option<u32>,
+        workers_launched: Option<u32>,
+    },
     /// Gather merge for parallel operations
     GatherMerge {
         workers_planned: Option<u32>,
@@ -524,69 +395,16 @@ pub enum UtilityType {
 }
 
 impl UtilityType {
-    /// Analyzes a plan line and creates a UtilityType with extracted information.
+    /// Classifies a plan line, such as one taken from `EXPLAIN` text output.
     ///
-    /// Lowercases `line` to drive the case-insensitive matching below.
-    /// Callers within this crate that already hold a lowercased copy use
-    /// the `analyze_with_lower` variant instead: the node-parsing path
-    /// lowercases each plan line once before dispatching here, and this
-    /// wrapper would otherwise lowercase the same string a second time.
+    /// Details that PostgreSQL prints on property lines are filled in by
+    /// [`Self::update_from_properties`].
     pub fn analyze(line: &str) -> Result<Self, ParseError> {
-        Self::analyze_with_lower(line, &line.to_lowercase())
-    }
-
-    /// As [`Self::analyze`], but takes the lowercased form of `line` from the
-    /// caller so it can be computed once and shared.
-    ///
-    /// `line_lower` must be `line.to_lowercase()`. Passing an unrelated pair
-    /// would not error — it would silently misclassify the node — so the
-    /// contract is asserted in debug builds.
-    pub(crate) fn analyze_with_lower(line: &str, line_lower: &str) -> Result<Self, ParseError> {
-        debug_assert_eq!(
-            line_lower,
-            line.to_lowercase(),
-            "analyze_with_lower requires the lowercased form of its own input"
-        );
-        if line_lower.contains("sort") {
-            Ok(UtilityType::Sort {
-                sort_keys: Vec::new(), // Will be filled from properties later
-                sort_method: None,     // Will be filled from properties later
-            })
-        } else if line_lower.contains("limit") {
-            let (limit_count, offset_count) = extract_limit_info(line);
-            Ok(UtilityType::Limit {
-                limit_count,
-                offset_count,
-            })
-        } else if line_lower.contains("gather merge") {
-            let workers_planned = extract_workers_planned(line);
-            Ok(UtilityType::GatherMerge {
-                workers_planned,
-                workers_launched: None, // Will be filled from properties later
-            })
-        } else if line_lower.contains("materialize") {
-            Ok(UtilityType::Materialize)
-        } else if line_lower.contains("memoize") {
-            let cache_mode = extract_cache_mode(line);
-            Ok(UtilityType::Memoize {
-                cache_key: None, // Will be filled from properties later
-                cache_mode,
-            })
-        } else if line_lower.contains("subplan") {
-            let subplan = extract_subplan_info(line).unwrap_or_else(|| SubPlanReference {
-                name: "Unknown".to_string(),
-                subplan_type: None,
-            });
-            Ok(UtilityType::SubPlan { subplan })
-        } else if line_lower.contains("bitmapand") {
-            Ok(UtilityType::BitmapAnd)
-        } else if line_lower.contains("bitmapor") {
-            Ok(UtilityType::BitmapOr)
-        } else {
-            Err(ParseError::InvalidNodeStructure(format!(
-                "Unknown utility type in line: {}",
-                line
-            )))
+        match NodeHeader::from_text(line).classify() {
+            NodeType::Utility(found) => Ok(found),
+            _ => Err(ParseError::InvalidNodeStructure(format!(
+                "Unknown utility type in line: {line}"
+            ))),
         }
     }
 
@@ -604,7 +422,11 @@ impl UtilityType {
                     *sort_method = Some(method_str.clone());
                 }
             }
-            UtilityType::GatherMerge {
+            UtilityType::Gather {
+                workers_planned,
+                workers_launched,
+            }
+            | UtilityType::GatherMerge {
                 workers_planned,
                 workers_launched,
             } => {
@@ -879,6 +701,13 @@ impl PlanNode {
 
     /// Returns a human-readable description of this node
     pub fn description(&self) -> String {
+        // `Join Type` holds the kind: Left, Semi, Anti, …
+        let join_kind = || {
+            self.properties
+                .get("Join Type")
+                .filter(|kind| kind != "Inner")
+                .map_or(String::new(), |kind| format!("{kind} "))
+        };
         match &self.node_type {
             NodeType::Scan(scan_type) => match scan_type {
                 ScanType::SeqScan { table } => {
@@ -950,12 +779,12 @@ impl PlanNode {
                 }
                 JoinType::HashJoin { hash_buckets, .. } => {
                     if let Some(buckets) = hash_buckets {
-                        format!("Hash Join ({} buckets)", buckets)
+                        format!("Hash {}Join ({} buckets)", join_kind(), buckets)
                     } else {
-                        "Hash Join".to_string()
+                        format!("Hash {}Join", join_kind())
                     }
                 }
-                JoinType::MergeJoin { .. } => "Merge Join".to_string(),
+                JoinType::MergeJoin { .. } => format!("Merge {}Join", join_kind()),
             },
             NodeType::Aggregate(agg_type) => match agg_type {
                 AggregateType::Aggregate { functions } => {
@@ -1031,6 +860,16 @@ impl PlanNode {
                     (Some(limit), None) => format!("Limit {}", limit),
                     (None, Some(offset)) => format!("Limit offset {}", offset),
                     (None, None) => "Limit".to_string(),
+                },
+                UtilityType::Gather {
+                    workers_planned,
+                    workers_launched,
+                } => match (workers_planned, workers_launched) {
+                    (Some(planned), Some(launched)) => {
+                        format!("Gather ({}/{} workers)", launched, planned)
+                    }
+                    (Some(planned), None) => format!("Gather ({} workers)", planned),
+                    _ => "Gather".to_string(),
                 },
                 UtilityType::GatherMerge {
                     workers_planned,
@@ -1203,7 +1042,9 @@ impl ParsedPlan {
     pub fn uses_parallel_execution(&self) -> bool {
         fn check_parallel(node: &PlanNode) -> bool {
             match &node.node_type {
-                NodeType::Utility(UtilityType::GatherMerge { .. }) => true,
+                NodeType::Utility(UtilityType::Gather { .. } | UtilityType::GatherMerge { .. }) => {
+                    true
+                }
                 NodeType::Scan(ScanType::ParallelBitmapHeapScan { .. }) => true,
                 _ => node.children.iter().any(check_parallel),
             }
@@ -1338,41 +1179,6 @@ static ACTUAL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static TABLE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"on\s+(?:(?<schema>"[^"]+"|[^\s.]+)\.)?(?<table>"[^"]+"|[^\s.]+)\s*(?<alias>\w+)?"#,
-    )
-    .unwrap()
-});
-
-static INDEX_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?<type>Bitmap)?\s*Index\s*(?<only>Only)?\s+Scan(?:\s+(?<backward>Backward))?(?:\s+using\s+(?<index>\S+))?"#).unwrap()
-});
-
-static BITMAP_INDEX_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"Bitmap\s+Index\s+Scan(?:\s+(?:using|on)\s+(?<index>[^\s]+))?"#).unwrap()
-});
-// Additional regex patterns for detailed parsing
-static WORKERS_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"Workers?\s+Planned:\s*(\d+)").unwrap());
-
-static LIMIT_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"Limit\s+(\d+)(?:\s+offset\s+(\d+))?").unwrap());
-
-// Removed unused SORT_KEY_REGEX and GROUP_KEY_REGEX
-
-static HASH_BUCKETS_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\d+)\s+buckets").unwrap());
-
-static INNER_UNIQUE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"Inner\s+Unique:\s*(true|false)").unwrap());
-
-static CACHE_MODE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"Cache\s+Mode:\s*(\w+)").unwrap());
-
-static SUBPLAN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"SubPlan\s+(\w+)\s*(?:\(([^)]+)\))?").unwrap());
-
 /// Represents a line in the execution plan with its indentation level
 #[derive(Debug, Clone)]
 struct InternalPlanLine<'a> {
@@ -1438,70 +1244,12 @@ impl PlanParser {
     // Note: Text and JSON plan parsing methods removed since parsing
     // is now done during QueryPlan construction
 
-    /// Parse NodeType from JSON node using JSON-specific fields
-    fn parse_json_node_type(&self, json_node: &crate::JsonPlanNode) -> NodeType {
-        let node_type_lower = json_node.node_type.to_lowercase();
-
-        // Handle scan types using JSON fields
-        if node_type_lower.contains("scan") {
-            // Extract table reference from JSON fields
-            if let Some(ref relation_name) = json_node.relation_name {
-                let table = TableReference {
-                    schema: json_node.schema.clone(),
-                    name: relation_name.clone(),
-                    alias: json_node.alias.clone(),
-                };
-
-                // Check for index scans
-                if node_type_lower.contains("index") && !node_type_lower.contains("bitmap") {
-                    let index = json_node
-                        .properties
-                        .get("Index Name")
-                        .and_then(|v| v.as_str())
-                        .map(|name| IndexReference {
-                            name: name.to_string(),
-                        });
-
-                    let backward = node_type_lower.contains("backward");
-                    let only = node_type_lower.contains("only");
-
-                    return NodeType::Scan(ScanType::IndexScan {
-                        table,
-                        index,
-                        backward,
-                        only,
-                    });
-                } else if node_type_lower.contains("bitmap index scan") {
-                    let index = json_node
-                        .properties
-                        .get("Index Name")
-                        .and_then(|v| v.as_str())
-                        .map(|name| IndexReference {
-                            name: name.to_string(),
-                        });
-                    return NodeType::Scan(ScanType::BitmapIndexScan { index });
-                } else if node_type_lower.contains("bitmap heap scan") {
-                    return NodeType::Scan(ScanType::BitmapHeapScan {
-                        table,
-                        recheck_condition: None,
-                    });
-                } else if node_type_lower.contains("seq scan") {
-                    return NodeType::Scan(ScanType::SeqScan { table });
-                }
-            }
-        }
-
-        // Fall back to string-based parsing for other node types
-        self.parse_node_type_from_string(&json_node.node_type)
-    }
-
     /// Convert JSON node to internal PlanNode structure
     pub fn convert_json_node_to_plan_node(
         &self,
         json_node: &crate::JsonPlanNode,
     ) -> Result<PlanNode, ParseError> {
-        // For JSON nodes, we need to build the NodeType using JSON-specific fields
-        let node_type = self.parse_json_node_type(json_node);
+        let header = NodeHeader::from_json(json_node);
         let cost = PlanCost {
             startup_cost: json_node.startup_cost,
             min_total_cost: json_node.startup_cost, // JSON min cost is startup cost
@@ -1510,7 +1258,7 @@ impl PlanParser {
             estimated_width: json_node.plan_width,
         };
 
-        let mut plan_node = PlanNode::new(node_type, cost, json_node.node_type.clone());
+        let mut plan_node = PlanNode::new(header.classify(), cost, header.label());
 
         // Note: Table reference is now stored directly in the NodeType enum variants
         // No need to set a separate table_ref field
@@ -1529,6 +1277,9 @@ impl PlanParser {
 
         // Add all JSON properties as node properties
         for (key, value) in &json_node.properties {
+            if is_io_counter(key) {
+                continue; // Folded into `Buffers` and `WAL` below.
+            }
             let property_value = match value {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Number(n) => n.to_string(),
@@ -1544,6 +1295,13 @@ impl PlanParser {
             };
             plan_node.set_property(key.clone(), property_value);
         }
+        if let Some(buffers) = buffers_line(&json_node.properties) {
+            plan_node.set_property("Buffers".to_string(), buffers);
+        }
+        if let Some(wal) = wal_line(&json_node.properties) {
+            plan_node.set_property("WAL".to_string(), wal);
+        }
+        plan_node.update_from_properties();
 
         // Recursively add child nodes
         if let Some(plans) = &json_node.plans {
@@ -1556,89 +1314,9 @@ impl PlanParser {
         Ok(plan_node)
     }
 
-    /// Extract the actual node type from a line by removing tree structure characters
-    ///
-    /// Every branch yields a slice of `line`, so this borrows rather than
-    /// allocating: it runs once per plan node, and the result was immediately
-    /// re-borrowed by every caller anyway.
-    fn extract_node_type_from_line<'a>(&self, line: &'a str) -> &'a str {
-        let trimmed = line.trim();
-
-        // Remove common PostgreSQL tree structure prefixes
-        if let Some(stripped) = trimmed.strip_prefix("->") {
-            stripped.trim()
-        } else if let Some(stripped) = trimmed.strip_prefix("├──") {
-            stripped.trim()
-        } else if let Some(stripped) = trimmed.strip_prefix("└──") {
-            stripped.trim()
-        } else {
-            // No tree prefix, return as is
-            trimmed
-        }
-    }
-
-    /// Parse node type from string using the new analyze pattern
+    /// Classify a node from its text form, such as `->  Hash Left Join`.
     pub fn parse_node_type_from_string(&self, node_type_str: &str) -> NodeType {
-        // First, extract just the node type part by skipping tree structure characters
-        let clean_node_str = self.extract_node_type_from_line(node_type_str);
-        // Lowercase once and hand the result down. The `analyze` this
-        // dispatches to used to lowercase the very same string again, so every
-        // node line was lowercased exactly twice — two heap allocations on the
-        // hottest per-node path there is, where one will do.
-        let line_lower = clean_node_str.to_lowercase();
-
-        // Determine the broad category first, then use specific analyze methods
-        if line_lower.contains("scan") {
-            // Try to parse as a scan type
-            match ScanType::analyze_with_lower(clean_node_str, &line_lower) {
-                Ok(scan_type) => NodeType::Scan(scan_type),
-                Err(_) => {
-                    // Fallback for unknown scan types
-                    let first_word = clean_node_str
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("Unknown");
-                    NodeType::Unknown(format!("UNKNOWN_SCAN: {}", first_word))
-                }
-            }
-        } else if line_lower.contains("join") || line_lower.contains("nested loop") {
-            // Try to parse as a join type (includes "Nested Loop" which may not have "join" in name)
-            match JoinType::analyze_with_lower(clean_node_str, &line_lower) {
-                Ok(join_type) => NodeType::Join(join_type),
-                Err(_) => {
-                    let first_word = clean_node_str
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("Unknown");
-                    NodeType::Unknown(format!("UNKNOWN_JOIN: {}", first_word))
-                }
-            }
-        } else if line_lower.contains("aggregate") {
-            // Try to parse as an aggregate type
-            match AggregateType::analyze_with_lower(clean_node_str, &line_lower) {
-                Ok(agg_type) => NodeType::Aggregate(agg_type),
-                Err(_) => {
-                    let first_word = clean_node_str
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("Unknown");
-                    NodeType::Unknown(format!("UNKNOWN_AGGREGATE: {}", first_word))
-                }
-            }
-        } else {
-            // Try utility operations and other types
-            match UtilityType::analyze_with_lower(clean_node_str, &line_lower) {
-                Ok(util_type) => NodeType::Utility(util_type),
-                Err(_) => {
-                    // Unknown node type
-                    let first_word = clean_node_str
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("Unknown");
-                    NodeType::Unknown(first_word.to_string())
-                }
-            }
-        }
+        NodeHeader::from_text(node_type_str).classify()
     }
 
     /// Parses the text into structured lines with indentation
@@ -1766,10 +1444,14 @@ impl PlanParser {
         let cost = self.extract_cost(line)?;
 
         // Determine node type from the beginning of the line
-        let node_type = self.parse_node_type_from_string(line);
+        let header = NodeHeader::from_text(line);
 
         // Create the node
-        let mut node = PlanNode::new(node_type, cost, line.to_string());
+        let mut node = PlanNode::new(header.classify(), cost, line.to_string());
+        if let Some(kind) = header.join_kind() {
+            // The key and the values are the ones JSON output uses.
+            node.set_property("Join Type".to_string(), kind.to_string());
+        }
 
         // ANALYZE output appends actual execution statistics per node.
         if let Some(captures) = ACTUAL_REGEX.captures(line) {
@@ -1875,8 +1557,8 @@ impl PlanParser {
             parse_sort_method_line(rest.trim(), node);
         } else if let Some(rest) = line.strip_prefix("Heap Blocks:") {
             parse_heap_blocks_line(rest.trim(), node);
-        } else if line.starts_with("Buckets:") {
-            parse_hash_line(line, node);
+        } else if is_stats_line(line) {
+            parse_stats_line(line, node);
         } else {
             // Handle any other property format (key: value)
             if let Some(colon_pos) = line.find(':') {
@@ -1935,93 +1617,101 @@ fn parse_heap_blocks_line(rest: &str, node: &mut PlanNode) {
     }
 }
 
-/// `Buckets: 1024  Batches: 4  Memory Usage: 44kB`
+/// Whether a property line packs several `Name: value` counters.
 ///
-/// Same problem: `Batches` (read by SortMemoryAnalyzer's hash-spill rule) was
-/// swallowed into the `Buckets` value.
-fn parse_hash_line(line: &str, node: &mut PlanNode) {
-    // Fields are `Name: value` separated by two spaces in PostgreSQL's output,
-    // but be lenient: scan for each known key.
-    for key in ["Buckets", "Batches", "Original Buckets", "Original Batches"] {
-        let needle = format!("{key}:");
-        if let Some(idx) = line.find(&needle) {
-            let tail = &line[idx + needle.len()..];
-            let value: String = tail
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if !value.is_empty() {
-                node.set_property(key.to_string(), value);
-            }
-        }
-    }
-    if let Some(idx) = line.find("Memory Usage:") {
-        let tail = line[idx + "Memory Usage:".len()..].trim();
-        node.set_property("Memory Usage".to_string(), tail.to_string());
-    }
+/// Only these lines may be split on double spaces. An expression line such as
+/// `Filter: (note = 'a  b: c')` can contain the same pattern inside a literal.
+fn is_stats_line(line: &str) -> bool {
+    ["Buckets:", "Batches:", "Planned Partitions:", "Hits:"]
+        .iter()
+        .any(|key| line.starts_with(key))
 }
 
-/// Helper function to extract table reference from a line (used by both parser and node types)
-fn extract_table_reference_from_line(line: &str) -> Option<TableReference> {
-    if let Some(captures) = TABLE_REGEX.captures(line) {
-        if let Some(table_name) = captures.name("table") {
-            // Format: on "schema"."table" alias or on schema.table alias (quotes optional)
-            let schema = captures.name("schema").map(|m| strip_quotes(m.as_str()));
-            let table = strip_quotes(table_name.as_str());
-            let alias = captures.name("alias").map(|m| strip_quotes(m.as_str()));
-
-            let mut table_ref = if let Some(schema) = schema {
-                TableReference::with_schema(schema, table)
-            } else {
-                TableReference::new(table)
-            };
-
-            if let Some(alias) = alias {
-                table_ref = table_ref.with_alias(alias);
-            }
-
-            Some(table_ref)
+/// Counters that PostgreSQL packs onto one line, two spaces apart:
+///
+/// - Hash: `Buckets: 1024 (originally 512)  Batches: 4 (originally 1)  Memory Usage: 44kB`
+/// - HashAggregate: `Planned Partitions: 4  Batches: 21  Memory Usage: 4145kB  Disk Usage: 7112kB`
+/// - Memoize: `Hits: 980  Misses: 20  Evictions: 0  Overflows: 0  Memory Usage: 3kB`
+///
+/// The generic first-colon split puts the whole tail into the first value, so
+/// the hash-spill rule never sees `Batches`.
+fn parse_stats_line(line: &str, node: &mut PlanNode) {
+    for field in line.split("  ") {
+        let Some((key, value)) = field.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if let Some((current, original)) = value.split_once(" (originally ") {
+            node.set_property(key.to_string(), current.to_string());
+            node.set_property(
+                format!("Original {key}"),
+                original.trim_end_matches(')').to_string(),
+            );
         } else {
-            None
+            node.set_property(key.to_string(), value.to_string());
         }
-    } else {
-        None
     }
 }
 
-/// Helper function to strip surrounding quotes from a string
-fn strip_quotes(s: &str) -> String {
-    let trimmed = s.trim();
-    // Require at least two chars so a lone quote (`"`) does not produce an
-    // inverted slice range `[1..0]`, which would panic.
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
+/// JSON block counters, as (group in the text `Buffers:` line, JSON key prefix,
+/// counter names). Text output has no `temp hit` or `temp dirtied`.
+const BUFFER_GROUPS: [(&str, &str, &[&str]); 3] = [
+    ("shared", "Shared", &["Hit", "Read", "Dirtied", "Written"]),
+    ("local", "Local", &["Hit", "Read", "Dirtied", "Written"]),
+    ("temp", "Temp", &["Read", "Written"]),
+];
+
+/// JSON WAL counters and their names on the text `WAL:` line.
+const WAL_COUNTERS: [(&str, &str); 3] = [
+    ("WAL Records", "records"),
+    ("WAL FPI", "fpi"),
+    ("WAL Bytes", "bytes"),
+];
+
+/// Whether [`buffers_line`] or [`wal_line`] consumes this JSON key.
+fn is_io_counter(key: &str) -> bool {
+    WAL_COUNTERS.iter().any(|(name, _)| *name == key)
+        || key.strip_suffix(" Blocks").is_some_and(|rest| {
+            BUFFER_GROUPS.iter().any(|(_, prefix, counters)| {
+                rest.strip_prefix(prefix)
+                    .is_some_and(|counter| counters.contains(&counter.trim_start()))
+            })
+        })
 }
 
-/// Helper function to extract workers planned from a line
-fn extract_workers_planned(line: &str) -> Option<u32> {
-    WORKERS_REGEX
-        .captures(line)
-        .and_then(|caps| caps.get(1))
-        .and_then(|m| m.as_str().parse().ok())
+/// Read a JSON counter. Zero counts as absent, because text output omits it.
+fn nonzero_counter(properties: &HashMap<String, serde_json::Value>, key: &str) -> Option<u64> {
+    properties.get(key)?.as_u64().filter(|n| *n > 0)
 }
 
-/// Helper function to extract limit and offset from a line
-fn extract_limit_info(line: &str) -> (Option<u64>, Option<u64>) {
-    if let Some(caps) = LIMIT_REGEX.captures(line) {
-        let limit = caps.get(1).and_then(|m| m.as_str().parse().ok());
-        let offset = caps.get(2).and_then(|m| m.as_str().parse().ok());
-        (limit, offset)
-    } else {
-        (None, None)
-    }
+/// Build the text `Buffers:` value from JSON block counters, so that every
+/// consumer reads one property whatever the log format is:
+/// `shared hit=3 read=350, temp read=483 written=525`.
+fn buffers_line(properties: &HashMap<String, serde_json::Value>) -> Option<String> {
+    let groups: Vec<String> = BUFFER_GROUPS
+        .iter()
+        .filter_map(|(group, prefix, counters)| {
+            let fields: Vec<String> = counters
+                .iter()
+                .filter_map(|counter| {
+                    let n = nonzero_counter(properties, &format!("{prefix} {counter} Blocks"))?;
+                    Some(format!("{}={n}", counter.to_ascii_lowercase()))
+                })
+                .collect();
+            (!fields.is_empty()).then(|| format!("{group} {}", fields.join(" ")))
+        })
+        .collect();
+    (!groups.is_empty()).then(|| groups.join(", "))
+}
+
+/// Build the text `WAL:` value from JSON counters:
+/// `records=525 fpi=3 bytes=98765`.
+fn wal_line(properties: &HashMap<String, serde_json::Value>) -> Option<String> {
+    let fields: Vec<String> = WAL_COUNTERS
+        .iter()
+        .filter_map(|(key, name)| Some(format!("{name}={}", nonzero_counter(properties, key)?)))
+        .collect();
+    (!fields.is_empty()).then(|| fields.join(" "))
 }
 
 /// Helper function to parse sort keys from a string
@@ -2057,42 +1747,6 @@ fn parse_group_keys(group_key_str: &str) -> Vec<String> {
         .split(',')
         .map(|key| key.trim().to_string())
         .collect()
-}
-
-/// Helper function to extract hash buckets from a line
-fn extract_hash_buckets(line: &str) -> Option<u32> {
-    HASH_BUCKETS_REGEX
-        .captures(line)
-        .and_then(|caps| caps.get(1))
-        .and_then(|m| m.as_str().parse().ok())
-}
-
-/// Helper function to check for inner unique from a line
-fn extract_inner_unique(line: &str) -> Option<bool> {
-    INNER_UNIQUE_REGEX
-        .captures(line)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str() == "true")
-}
-
-/// Helper function to extract cache mode from a line
-fn extract_cache_mode(line: &str) -> Option<String> {
-    CACHE_MODE_REGEX
-        .captures(line)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_string())
-}
-
-/// Helper function to extract subplan information from a line
-fn extract_subplan_info(line: &str) -> Option<SubPlanReference> {
-    SUBPLAN_REGEX.captures(line).map(|caps| {
-        let name = caps
-            .get(1)
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_else(|| "Unknown".to_string());
-        let subplan_type = caps.get(2).map(|m| m.as_str().to_string());
-        SubPlanReference { name, subplan_type }
-    })
 }
 
 /// Helper function to extract aggregate functions from output string

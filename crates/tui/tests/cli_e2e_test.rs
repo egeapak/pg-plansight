@@ -184,3 +184,173 @@ fn a_prefix_without_a_leading_timestamp_is_rejected() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("error:"));
 }
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn an_unreadable_input_fails_the_export_but_keeps_the_readable_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = fixture_log(dir.path());
+    // A truncated gzip stream opens and then fails while it is read. (A
+    // permission error cannot be tested as root.)
+    let broken = dir.path().join("broken.log.gz");
+    std::fs::write(&broken, [0x1f, 0x8b, 0x08, 0x00, 0x00]).unwrap();
+    let missing = dir.path().join("missing.log");
+    let out_path = dir.path().join("partial.json");
+
+    let output = binary()
+        .args([&log_path, &broken, &missing])
+        .arg("--export")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("broken.log.gz"), "{stderr}");
+    assert!(stderr.contains("missing.log"), "{stderr}");
+    assert!(
+        stderr.contains("2 log path(s) could not be read"),
+        "{stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Successfully"));
+    let exported: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(exported["execution_count"], 2);
+}
+
+#[test]
+fn nothing_is_exported_when_no_file_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = dir.path().join("broken.log.gz");
+    std::fs::write(&broken, [0x1f, 0x8b, 0x08, 0x00, 0x00]).unwrap();
+    let out_path = dir.path().join("none.json");
+    let output = binary()
+        .arg(&broken)
+        .arg("--export")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!out_path.exists());
+}
+
+#[test]
+fn a_file_that_is_not_a_postgres_log_fails_and_a_quiet_log_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let export = |content: &str| {
+        let log = dir.path().join("in.log");
+        std::fs::write(&log, content).unwrap();
+        binary()
+            .arg(&log)
+            .arg("--export")
+            .arg(dir.path().join("out.json"))
+            .output()
+            .unwrap()
+    };
+
+    let output = export("[1] LOG:  duration: 1.0 ms  plan:\n");
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("does not look like a PostgreSQL log"));
+
+    let output = export("2025-01-15 10:00:00.000 UTC [1] LOG:  ready\n");
+    assert!(output.status.success());
+    assert!(stderr_of(&output).contains("no auto_explain plans"));
+}
+
+#[test]
+fn an_unusable_export_target_is_reported_with_its_cause_before_parsing() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = fixture_log(dir.path());
+    let not_a_bundle = dir.path().join("backups");
+    std::fs::create_dir(&not_a_bundle).unwrap();
+    for (target, cause) in [
+        (dir.path().join("missing/a.json"), "No such file"),
+        (not_a_bundle, "not a .plansight bundle"),
+    ] {
+        let output = binary()
+            .arg(&log_path)
+            .arg("--export")
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = stderr_of(&output);
+        assert!(stderr.contains(cause), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Parsing"));
+    }
+}
+
+#[test]
+fn the_last_progress_line_counts_every_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = fixture_log(dir.path());
+    let output = binary()
+        .arg(&log_path)
+        .arg("--export")
+        .arg(dir.path().join("a.json"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("(2 queries total)"), "{stdout}");
+    assert!(stdout.contains("Parsed 2 query plans"), "{stdout}");
+}
+
+#[test]
+fn importing_a_log_file_points_to_the_right_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = fixture_log(dir.path());
+    let output = binary().arg("--import").arg(&log_path).output().unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("without --import"));
+}
+
+#[test]
+fn a_missing_log_file_is_an_error_without_export_too() {
+    let output = binary().arg("/nonexistent/pg.log").output().unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("cannot read /nonexistent/pg.log"));
+}
+
+#[test]
+fn a_connection_error_names_its_cause_and_the_dsn_can_come_from_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = binary()
+        .args(["pull", "--out"])
+        .arg(dir.path().join("x.plansight"))
+        // Port 1 is reserved, so nothing listens there.
+        .env(
+            "PG_PLANSIGHT_DSN",
+            "host=127.0.0.1 port=1 user=me sslmode=disable",
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("cannot connect to PostgreSQL: "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("refused"), "{stderr}");
+}
+
+#[test]
+fn every_query_and_diff_option_has_help_text() {
+    for subcommand in ["query", "diff"] {
+        let output = binary().args([subcommand, "-h"]).output().unwrap();
+        let help = String::from_utf8_lossy(&output.stdout).into_owned();
+        for line in help.lines().filter(|l| l.trim_start().starts_with("--")) {
+            // clap separates an option from its text with two or more spaces.
+            let text = line.trim_start().split_once("  ").map(|(_, t)| t.trim());
+            assert!(text.is_some_and(|t| t.len() > 5), "no help: {line}");
+        }
+    }
+}
+
+#[test]
+fn version_prints_the_name_of_the_binary() {
+    let output = binary().arg("--version").output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("pg-plansight "));
+}

@@ -55,26 +55,34 @@ log_line_prefix = "%m [%p] %q%u@%d "   # the server's setting; %d labels metrics
 [metrics]
 namespace = "pg_plansight"
 backends = ["prometheus"]  # Can use multiple: ["prometheus", "opentelemetry"]
-
-# Optional: OpenTelemetry configuration (required if using opentelemetry backend)
-# [metrics.opentelemetry]
-# endpoint = "http://localhost:4317"
-
 histogram_buckets = [0.001, 0.01, 0.1, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0]
 slow_query_thresholds = ["1s", "5s", "10s", "30s"]
 retain_days = 7
 max_query_cardinality = 10000           # LRU eviction cap for normalized_query_hash series (0 = unlimited)
 
+# Required if backends contains "opentelemetry"
+# [metrics.opentelemetry]
+# endpoint = "http://localhost:4317"
+
 [state]
 database_path = "/var/lib/pg-plansight-exporter/state.db"
 
-# Optional: Filtering
-[filters]
-include_databases = ["production", "analytics"]   # needs %d in log_line_prefix
-exclude_databases = ["template1"]                 # needs %d in log_line_prefix
-exclude_query_patterns = ["^EXPLAIN", "^SET"]
-min_duration_ms = 100.0
+# Optional filters. An enabled filter drops every query that does not match it.
+# [filters]
+# include_databases = ["production", "analytics"]   # needs %d in log_line_prefix
+# exclude_databases = ["template1"]                 # needs %d in log_line_prefix
+# exclude_query_patterns = ["^EXPLAIN", "^SET"]
+# min_duration_ms = 100.0
 ```
+
+[`config/example.toml`](config/example.toml) describes every key. The packages
+install that file as `/etc/pg-plansight-exporter/config.toml`.
+
+Port 9090 is also the default port of the Prometheus server. If both run on the
+same host, then set `bind_address` to a different port, for example `127.0.0.1:9187`.
+
+Without `--config`, the daemon uses the built-in defaults and logs a warning that
+lists them.
 
 ### Reading from the extension (`[postgres]`)
 
@@ -95,9 +103,34 @@ or plans). Metrics are named `<namespace>_ext_*`: `query_executions_total` and
 from the extension's short recent window, `capture_*` counters, and `up`. Values
 are absolute and read from the database, so a restart does not reset them.
 `normalized_query_hash` is the same id as `plansight_fingerprint(sql)` and the CLI
-export's `query_hash`. `sslmode=require` verifies the server certificate against the
-system roots. `check-config --check-db` connects and reports `plansight_check()` as warnings.
+export's `query_hash`. `check-config --check-db` connects and reports `plansight_check()` as warnings.
 Not supported with the OpenTelemetry-only backend.
+
+#### Connect to a remote server
+
+```toml
+[postgres]
+dsn = "host=db.example user=monitor dbname=app sslmode=require sslrootcert=/etc/pg-plansight-exporter/ca.pem"
+```
+
+- Set `sslmode=require`. It encrypts the connection and verifies the certificate and
+  the host name of the server. `verify-ca` and `verify-full` do the same here.
+- Without `sslmode`, the default is `prefer`. If the server, or an attacker on the
+  network path, refuses TLS, then the connection continues without encryption. The
+  exporter and `check-config` warn about this for every host that is not local.
+- `sslrootcert` is a PEM file with one or more CA certificates. The client then trusts
+  only these certificates. Without `sslrootcert`, the client trusts the system
+  certificates. Use it for a private CA and for Amazon RDS. The user that runs the
+  exporter must be able to read the file.
+
+To keep the password out of the config file, leave it out of the DSN and set
+`PGPASSWORD`. With systemd, put `PGPASSWORD=...` in a file that only root can read, and
+add the file with `systemctl edit pg-plansight-exporter`:
+
+```ini
+[Service]
+EnvironmentFile=/etc/pg-plansight-exporter/password.env
+```
 
 ## Usage
 
@@ -124,13 +157,26 @@ systemctl enable pg-plansight-exporter
 
 ### One-Time Processing
 
+`process` and `process-rest` read logs, push the metrics, and exit. They need the
+`opentelemetry` backend. With only the `prometheus` backend they stop with an error
+and read nothing, because Prometheus metrics exist only while the daemon runs.
+
 ```bash
 # Process specific log files once
-pg-plansight-exporter --config config.toml process --logs /var/log/postgresql/postgresql-*.log
+pg-plansight-exporter --config config.toml process --logs "/var/log/postgresql/postgresql-*.log"
 
 # Process remaining unread content
 pg-plansight-exporter --config config.toml process-rest
 ```
+
+To export old logs with the `prometheus` backend, add their paths to
+`log_parsing.log_paths` and start the daemon. The daemon reads each file from the
+start the first time it sees it. The old executions are part of the first scraped
+counter values. Prometheus stores them at the time of the scrape, not at the time
+in the log.
+
+If an earlier version of `process` marked your logs as read, stop the daemon, run
+`state reset`, and start the daemon again. It then reads all matching logs again.
 
 ### State Management
 
@@ -158,19 +204,23 @@ pg-plansight-exporter --config config.toml state reset
 - `pg_plansight_query_first_seen_seconds` - Unix timestamp when each query group was first seen
 - `pg_plansight_query_last_seen_seconds` - Unix timestamp when each query group was last seen
 
-### Query Complexity
-- `pg_plansight_query_plan_cost` - Query plan estimated cost histogram
-- `pg_plansight_query_rows_examined` - Rows examined histogram
-
-### Database Aggregates
-- `pg_plansight_database_avg_query_duration_seconds` - Average query duration per database
-- `pg_plansight_database_queries_per_second` - QPS per database
-- `pg_plansight_database_unique_queries_total` - Unique queries per database
+### Drift detection
+- `pg_plansight_query_drift_score` - How far the query moved from its own baseline, from 0.0 to 1.0
+- `pg_plansight_query_drift_feature_id` - The feature that moved most (see [Drift detection](#drift-detection-1))
 
 ### Plan Analysis
-- `pg_plansight_query_plan_node_types_total` - Plan node type counters
+- `pg_plansight_query_plan_cost` - Query plan estimated cost histogram
 - `pg_plansight_query_scan_types_total` - Scan type counters (seq scan, index scan, etc.)
 - `pg_plansight_query_join_types_total` - Join type counters (hash join, nested loop, etc.)
+
+These three metrics count executions: a query that ran 100 times with one sequential
+scan adds 100 to `seq_scan`. The exporter keeps one plan per query for each read of a
+log file (the plan of the slowest execution) and uses it for all executions in that read.
+
+The exporter also registers `query_rows_examined`, `database_avg_query_duration_seconds`,
+`database_queries_per_second`, `database_unique_queries_total`, and
+`query_plan_node_types_total`. It does not record values for them yet, so they do
+not appear in `/metrics`.
 
 ### Exporter Health
 - `pg_plansight_exporter_up` - Whether the exporter is running
@@ -179,6 +229,45 @@ pg-plansight-exporter --config config.toml state reset
 - `pg_plansight_export_duration_seconds` - Time spent exporting metrics
 - `pg_plansight_memory_usage_bytes` - Current memory usage
 - `pg_plansight_last_successful_parse_timestamp` - Last successful parse timestamp
+
+## Drift detection
+
+The exporter keeps a small online model for each query and database. The model
+learns the normal latency, row, buffer, and plan profile of the query, and scores
+how far new executions move from it. The models are stored in the state database,
+so a restart keeps them.
+
+```toml
+[drift]
+enabled = true          # default
+warmup_samples = 32     # updates per query before a score is emitted (minimum 8)
+learning_rate = 0.015   # greater than 0.0, at most 1.0
+```
+
+- The model is updated once per query each time the exporter reads new content from
+  a log file, not once per execution. With the defaults, the score stays `0.0`
+  until a query was seen in 32 such reads.
+- If a shift persists, the model accepts it as the new baseline and the score goes
+  down again.
+- `enabled = false` stops the scoring. Each cycle then also does less work.
+
+`query_drift_feature_id` is a number, so that it does not multiply the series:
+
+| Id | Feature | Id | Feature |
+|---|---|---|---|
+| 0 | mean latency | 6 | shared blocks read |
+| 1 | p95 latency | 7 | temporary blocks |
+| 2 | latency variation | 8 | heap fetches |
+| 3 | plan cost | 9 | rows removed by filters |
+| 4 | row estimate error | 10 | share of sequential scans |
+| 5 | shared buffer hit ratio | 11 | plan changed |
+
+The feature id has a meaning only while the score is high. To find queries that
+drift:
+
+```promql
+pg_plansight_query_drift_score > 0.75
+```
 
 ## Metrics Backends
 
@@ -258,8 +347,11 @@ auto_explain.log_min_duration = 1000  # Log queries taking > 1s
 auto_explain.log_analyze = true
 auto_explain.log_buffers = true
 auto_explain.log_timing = true
-auto_explain.log_format = 'json'  # Recommended for better parsing
+auto_explain.log_format = 'text'  # 'text' or 'json', both are supported
 ```
+
+The exporter and the `pg-plansight` command line tool read both formats. The `log`
+capture mode of the `pg_plansight` extension needs `text`.
 
 ## Architecture
 
@@ -306,8 +398,8 @@ just build-all
 
 ### Parse errors
 
-- Ensure `auto_explain.log_format = 'json'` in PostgreSQL
-- Check log format matches expected auto_explain output
+- Set `auto_explain.log_format` to `text` or `json`. The exporter does not read `xml` or `yaml`
+- Check that `log_parsing.log_line_prefix` is the same as `log_line_prefix` in PostgreSQL, and that it starts with `%m` or `%t`
 - Review parse errors metric for error types
 
 ## License
