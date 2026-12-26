@@ -7,6 +7,75 @@ use pg_plansight_core::{
     AggregateType, JoinType, NodeType, ParsedPlan, PlanNode, ScanType, UtilityType,
 };
 
+/// Name of a node as PostgreSQL prints it.
+fn node_label(node: &PlanNode) -> String {
+    // A text plan already has the full name, for example "Parallel Seq Scan on
+    // orders o" or "Nested Loop Semi Join".
+    if let Some((name, _)) = node.original_text.split_once("(cost=") {
+        let name = name.trim().trim_start_matches("->").trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    // JSON plans always have an alias, also when it repeats the table name.
+    let table = node.extract_table_name();
+    let description = node
+        .description()
+        .replacen("Sequential Scan", "Seq Scan", 1)
+        .replacen(&format!("on {table} {table}"), &format!("on {table}"), 1);
+    let parallel = node.properties().get("Parallel Aware").as_deref() == Some("true");
+    if parallel && !description.starts_with("Parallel") {
+        format!("Parallel {description}")
+    } else {
+        description
+    }
+}
+
+/// Measured time, rows and loops of a node, or `None` when the plan was logged
+/// without `auto_explain.log_analyze`. Time and rows are averages per loop.
+fn measured_text(node: &PlanNode) -> Option<String> {
+    let never_executed = "never executed";
+    if node.original_text.contains("(never executed)") {
+        return Some(never_executed.to_string());
+    }
+    let actuals = node.actuals.as_ref()?;
+    if actuals.actual_loops == Some(0) {
+        return Some(never_executed.to_string());
+    }
+    let mut parts = Vec::new();
+    if let Some(ms) = actuals.actual_time_ms {
+        parts.push(format!("{ms:.3} ms"));
+    }
+    if let Some(rows) = actuals.actual_rows {
+        parts.push(format!("rows={rows}"));
+    }
+    if let Some(loops) = actuals.actual_loops {
+        parts.push(format!("loops={loops}"));
+    }
+    (!parts.is_empty()).then(|| format!("actual {}", parts.join(" ")))
+}
+
+/// JSON plans list every field of a node. Hide those that say nothing: zero
+/// counters and `false` flags (PostgreSQL omits them from text plans), default
+/// modes, and fields that the node line already shows.
+fn is_noise(key: &str, value: &str) -> bool {
+    // Zero is a result here: no worker started, or no heap access was needed.
+    if matches!(key, "Workers Launched" | "Heap Fetches") {
+        return false;
+    }
+    let value = value.trim();
+    value.is_empty()
+        || value == "false"
+        || value.parse::<f64>() == Ok(0.0)
+        || matches!(
+            (key, value),
+            ("Parallel Aware", _)
+                | ("Parent Relationship", "Outer" | "Inner" | "Member")
+                | ("Strategy", "Plain")
+                | ("Partial Mode", "Simple")
+        )
+}
+
 /// Renders execution plans as ASCII tree graphs
 pub struct PlanRenderer {
     /// Show cost information in the tree
@@ -117,12 +186,21 @@ impl PlanRenderer {
         }
 
         // Add node type with color coding - description() already includes table/index names
-        let node_text = node.description();
+        let node_text = node_label(node);
         let (_, node_color) = self.get_node_display(&node.node_type);
         line_spans.push(Span::styled(
             node_text,
             Style::default().fg(node_color).add_modifier(Modifier::BOLD),
         ));
+
+        // What happened comes before the estimate: it is what the reader needs,
+        // and the end of the line is cut off on a narrow terminal.
+        if let Some(measured) = measured_text(node) {
+            line_spans.push(Span::styled(
+                format!(" ({measured})"),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
 
         // Add cost information if enabled - now showing the full range
         if self.show_costs {
@@ -228,6 +306,12 @@ impl PlanRenderer {
             self.add_property_line(prefix, "Index Cond", index_cond, lines);
         }
 
+        for key in ["Hash Cond", "Merge Cond"] {
+            if let Some(condition) = props.get(key) {
+                self.add_property_line(prefix, key, &condition, lines);
+            }
+        }
+
         // Filter conditions - important for selectivity
         if let Some(filter) = props.filter() {
             self.add_property_line(prefix, "Filter", filter, lines);
@@ -241,6 +325,12 @@ impl PlanRenderer {
         // Sort key - important for sort operations
         if let Some(sort_key) = props.sort_key() {
             self.add_property_line(prefix, "Sort Key", sort_key, lines);
+        }
+
+        for key in ["Sort Method", "Sort Space Used", "Function", "Subplan Name"] {
+            if let Some(value) = props.get(key) {
+                self.add_property_line(prefix, key, &value, lines);
+            }
         }
 
         // Group key - important for aggregation
@@ -362,12 +452,17 @@ impl PlanRenderer {
             self.add_property_line(prefix, "Sort Space Type", sort_space_type, lines);
         }
 
-        // Table and index names
-        if let Some(relation_name) = props.relation_name() {
+        // Table and index names, when the node line does not have them
+        let label = node_label(node);
+        if let Some(relation_name) = props.relation_name()
+            && !label.contains(relation_name)
+        {
             self.add_property_line(prefix, "Relation", relation_name, lines);
         }
 
-        if let Some(index_name) = props.index_name() {
+        if let Some(index_name) = props.index_name()
+            && !label.contains(index_name)
+        {
             self.add_property_line(prefix, "Index", index_name, lines);
         }
 
@@ -389,6 +484,9 @@ impl PlanRenderer {
         value: &str,
         lines: &mut Vec<Line<'static>>,
     ) {
+        if is_noise(key, value) {
+            return;
+        }
         let mut prop_spans = Vec::new();
         prop_spans.push(Span::styled(
             prefix.to_string(),
@@ -470,13 +568,20 @@ impl PlanRenderer {
             ));
         }
 
-        let node_text = node.description();
+        let node_text = node_label(node);
         let (_, node_color) = self.get_node_display(&node.node_type);
         line_spans.push(Span::styled(node_text, Style::default().fg(node_color)));
 
+        if let Some(measured) = measured_text(node) {
+            line_spans.push(Span::styled(
+                format!(" ({measured})"),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+
         // Show cost in compact format
         line_spans.push(Span::styled(
-            format!(" ({:.1})", node.cost.total_cost()),
+            format!(" (cost={:.1})", node.cost.total_cost()),
             Style::default().fg(Color::Yellow),
         ));
 
@@ -561,7 +666,7 @@ mod tests {
         let text_content = format!("{rendered:?}");
         assert!(text_content.contains("Nested Loop"));
         assert!(text_content.contains("Index Scan"));
-        assert!(text_content.contains("Sequential Scan")); // Updated to match description() output
+        assert!(text_content.contains("Seq Scan on test_table"));
     }
 
     #[test]
@@ -609,6 +714,78 @@ mod tests {
             max_total_cost: 5.0,
             estimated_rows: 10,
             estimated_width: 8,
+        }
+    }
+
+    fn plain(text: &Text) -> String {
+        text.lines
+            .iter()
+            .map(|line| line.to_string() + "\n")
+            .collect()
+    }
+
+    #[test]
+    fn text_plan_shows_postgres_names_and_measured_values() {
+        let plan = pg_plansight_core::PlanParser::new()
+            .unwrap()
+            .parse_plan(
+                "Gather  (cost=0.00..9.00 rows=9 width=4) (actual time=0.1..2.5 rows=10 loops=1)\n  \
+                 ->  Parallel Seq Scan on t  (cost=0.00..8.00 rows=5 width=4) (actual time=0.1..2.401 rows=5 loops=3)\n  \
+                 ->  Seq Scan on u  (cost=0.00..8.00 rows=5 width=4) (never executed)",
+            )
+            .unwrap();
+        let renderer = PlanRenderer::new();
+        for text in [
+            renderer.render_plan(&plan),
+            renderer.render_plan_compact(&plan),
+        ] {
+            let text = plain(&text);
+            assert!(
+                text.contains("Parallel Seq Scan on t (actual 2.401 ms rows=5 loops=3)"),
+                "{text}"
+            );
+            assert!(text.contains("Seq Scan on u (never executed)"), "{text}");
+        }
+    }
+
+    #[test]
+    fn zero_and_false_fields_are_hidden_but_meaningful_zeros_stay() {
+        let mut node = PlanNode::new(
+            NodeType::Scan(ScanType::SeqScan {
+                table: TableReference::new("orders".to_string()),
+            }),
+            simple_cost(),
+            "Seq Scan".to_string(),
+        );
+        for (key, value) in [
+            ("Local Written Blocks", "0"),
+            ("Async Capable", "false"),
+            ("Rows Removed by Filter", "0"),
+            ("Relation Name", "orders"),
+            ("Parallel Aware", "true"),
+            ("Shared Hit Blocks", "12"),
+            ("Workers Launched", "0"),
+            ("Hash Cond", "(a = b)"),
+        ] {
+            node.set_property(key.to_string(), value.to_string());
+        }
+        let text = plain(&PlanRenderer::new().render_plan(&ParsedPlan::new(node)));
+        for hidden in [
+            "Local Written",
+            "Async",
+            "Rows Removed",
+            "Relation",
+            "Aware",
+        ] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+        for shown in [
+            "Parallel Seq Scan on orders",
+            "Shared Hit Blocks: 12",
+            "Workers Launched: 0",
+            "Hash Cond: (a = b)",
+        ] {
+            assert!(text.contains(shown), "{shown}: {text}");
         }
     }
 

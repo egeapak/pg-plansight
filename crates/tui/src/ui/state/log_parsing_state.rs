@@ -938,6 +938,8 @@ impl LogParsingState {
                 }
                 _ => "✓ No date range".to_string(),
             }
+        } else if self.post_processing_complete {
+            "No plans".to_string()
         } else {
             "Processing date ranges...".to_string()
         };
