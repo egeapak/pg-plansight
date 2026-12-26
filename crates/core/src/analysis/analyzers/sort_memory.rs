@@ -138,10 +138,10 @@ impl SortMemoryVisitor {
                 "Sort spilled to disk".to_string(),
                 format!(
                     "Operation '{}' performed an external (disk-based) sort using {:.0} kB. \
-                     It exceeded work_mem ({} kB) and spilled to disk.",
+                     It exceeded work_mem ({}) and spilled to disk.",
                     node.description(),
                     space_used_kb,
-                    context.work_mem_kb
+                    context.work_mem_label()
                 ),
                 "Raise work_mem to fit the sort in memory, add an index providing the \
                  required sort order, or reduce the number of rows before sorting."
@@ -180,10 +180,10 @@ impl SortMemoryVisitor {
                 "Hash operation spilled into multiple batches".to_string(),
                 format!(
                     "Operation '{}' used {} hash batches (> 1), indicating the hash table \
-                     did not fit in work_mem ({} kB) and spilled to disk.",
+                     did not fit in work_mem ({}) and spilled to disk.",
                     node.description(),
                     n,
-                    context.work_mem_kb
+                    context.work_mem_label()
                 ),
                 if is_aggregate {
                     "Raise work_mem or hash_mem_multiplier so the hash table fits in memory, \
@@ -418,5 +418,20 @@ mod tests {
         );
         assert_eq!(report.metrics.get("nodes_with_sort_spill"), Some(&2.0));
         assert_eq!(report.metrics.get("nodes_analyzed"), Some(&2.0));
+    }
+
+    #[test]
+    fn test_default_work_mem_is_called_assumed() {
+        let mut node = sort_node();
+        node.properties_mut().set("Sort Method", "external merge");
+        let plan = ParsedPlan::new(node);
+        let description = |context: &AnalysisContext| {
+            SortMemoryAnalyzer::new().analyze(&plan, context).findings[0]
+                .description
+                .clone()
+        };
+        assert!(description(&AnalysisContext::new()).contains("work_mem (assumed 4096 kB)"));
+        let known = AnalysisContext::new().with_work_mem_kb(4096);
+        assert!(description(&known).contains("work_mem (4096 kB)"));
     }
 }

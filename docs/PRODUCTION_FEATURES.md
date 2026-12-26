@@ -1,309 +1,67 @@
-# Production Features Roadmap
+# Roadmap
 
-## Overview
-This document outlines missing features and enhancements needed for production-grade deployment of pg-plansight.
+This page lists what is missing for production use, and what is already there. For the
+history of each version, see [CHANGELOG.md](../CHANGELOG.md).
 
-**Last Updated:** 2025-11-07
-**Total Identified Gaps:** ~79 features across 15 categories
+**Last checked against the code:** 2026-12-26 (`master`, version 0.3.0)
 
----
+## Available
 
-## Priority Matrix
+| Area | What exists |
+|------|-------------|
+| Exporter health | `/health` and `/ready` endpoints, structured logs through `RUST_LOG` |
+| Exporter configuration | Validation with `check-config`, unknown keys rejected, reload on `SIGHUP` |
+| Exporter state | SQLite state with retention (`metrics.retain_days`) and a series limit (`metrics.max_query_cardinality`) |
+| Large logs | Streaming parser. Memory depends on the number of distinct queries, not on the log size |
+| Search and filter | `/` in the terminal interface, `pg-plansight query` on the command line |
+| Comparison | `pg-plansight diff` for latency and plan changes between two bundles |
+| Export | JSON and Parquet bundles; CSV output from `query` and `diff` |
+| History | `pg-plansight pull` and `archive` for data that the extension collected |
+| Analysis | Index suggestions, regression detection, drift detection, findings ranked by impact |
+| Sharing | `--redact` removes the original SQL and the plan text |
+| Tests | Unit and integration tests, a parser test against a real PostgreSQL, package tests on several distributions |
+| Packages | DEB and RPM for the command line tool, the exporter and the extension |
 
-### CRITICAL (Must-Have for Production)
+See [CLI.md](CLI.md), [EXPORT_IMPORT.md](EXPORT_IMPORT.md) and
+[CONFIGURATION.md](CONFIGURATION.md) for how to use them.
 
-#### 1. Monitoring & Observability
-- [ ] Application logging for TUI mode (currently silent)
-  - Structured logging with rotation
-  - Debug mode for troubleshooting
-  - Error tracking and reporting
-- [ ] Enhanced health checks for exporter
-  - Liveness and readiness probes
-  - Dependency health (filesystem, SQLite)
-- [ ] Metrics for TUI operations
-  - File parse times
-  - Errors encountered
+## Not available yet
 
-#### 2. Security Enhancements
-- [ ] Authentication/Authorization for Prometheus exporter
-  - Basic auth or token-based authentication
-  - TLS/HTTPS support
-- [ ] Terminal escape sequence sanitization in TUI
-- [ ] State database encryption at rest
-- [ ] Rate limiting on metrics endpoint
-- [ ] State DB size limits and rotation policies
+### Operations
 
-#### 3. Error Recovery & Resilience
-- [ ] Graceful degradation when log files are corrupted
-- [ ] Circuit breakers for file access failures
-- [ ] Retry logic with backoff for transient failures
-- [ ] Watchdog for exporter process health
+- Authentication and TLS on the exporter's `/metrics` endpoint. The default address is
+  loopback. If you listen on another address, put a reverse proxy in front.
+- Encryption of the exporter's state database
+- A log file for the terminal interface
+- Hook capture from more than one database per cluster
+- Sample Grafana dashboards and alert rules
+- A way to find the query text from a metric's `normalized_query_hash` without a
+  separate export
 
----
+### Input
 
-### HIGH PRIORITY (Important for Production)
+- The `csvlog`, `jsonlog` and syslog formats
+- A `log_line_prefix` that does not start with `%m` or `%t`
+- Automatic detection of `log_line_prefix`
+- Logs from other database systems
 
-#### 4. Configuration Management
-- [ ] TUI config file support (`~/.config/pg-plansight/config.toml`)
-  - Default sort order, color schemes, key bindings
-  - Performance tuning (batch sizes, parallel workers)
-  - Custom highlighting rules
-- [ ] Environment variable support for all CLI flags
-- [ ] Config validation on startup
-- [x] Hot reload for exporter configuration *(IN PROGRESS)*
+### Terminal interface
 
-#### 5. Data Export & Integration
-- [ ] CSV export from TUI (filtered query results)
-- [ ] JSON export with full statistics
-- [ ] Report generation (HTML/PDF summaries)
-- [ ] Integration hooks (webhooks for slow queries)
-- [ ] Alerting documentation (Prometheus Alertmanager)
+- A configuration file (default sort order, colors, keys)
+- Bookmarks
 
-#### 6. Testing Infrastructure
-- [x] Integration tests for end-to-end workflows *(IN PROGRESS)*
-  - Core parsing integration tests
-  - TUI integration tests
-  - Exporter integration tests
-- [ ] TUI testing framework (snapshot tests for UI)
-- [ ] Property-based tests for parser (proptest/quickcheck)
-- [ ] Load testing for exporter under high cardinality
-- [ ] CI coverage reporting (codecov integration)
-- [ ] Mutation testing (cargo-mutants)
+### Output
 
-#### 7. Documentation
-- [ ] README.md with quick start guide
-- [ ] User manual (keyboard shortcuts, features, examples)
-- [ ] API documentation (`cargo doc` for library usage)
-- [ ] Troubleshooting guide (common issues, FAQ)
-- [ ] Architecture documentation (ADRs, design decisions)
-- [ ] Sample Grafana dashboards (JSON templates)
+- A text, Markdown or HTML summary report
 
----
+### Distribution
 
-### MEDIUM PRIORITY (Nice-to-Have)
-
-#### 8. Performance & Scalability
-- [ ] Streaming parser for very large files (>10GB)
-- [ ] Compression-aware indexing
-- [ ] Query result pagination in TUI (millions of queries)
-- [ ] Background parsing with progress indicator
-- [ ] Memory limits and backpressure handling
-- [ ] Query plan caching across runs
-
-#### 9. User Experience
-- [ ] Search/filter in TUI (fuzzy search for queries)
-- [ ] Query comparison mode (side-by-side)
-- [ ] Plan diff viewer (compare query plan changes)
-- [ ] Color scheme customization (theme support)
-- [ ] Mouse support (clickable UI elements)
-- [ ] Bookmark/favorite queries
-- [ ] Query history navigation
-
-#### 10. Data Management
-- [ ] Query result persistence in TUI
-- [ ] Historical trending (track query performance)
-- [ ] Data retention policies (automatic cleanup)
-- [ ] Backup/restore for state database
-- [ ] Migration tools for schema changes
-- [ ] Deduplication strategies for high-volume logs
-
-#### 11. Advanced Analytics
-- [ ] Anomaly detection (sudden performance changes)
-- [ ] Query pattern clustering (group similar queries)
-- [ ] Index recommendations based on query patterns
-- [ ] Cost trend analysis (plan cost changes)
-- [ ] Correlation analysis (identify related slow queries)
-- [ ] Regression detection (compare baseline vs current)
-
----
-
-### LOW PRIORITY (Future Enhancements)
-
-#### 12. Multi-Database Support
-- [ ] MySQL slow query log parsing
-- [ ] Oracle trace file parsing
-- [ ] Generic SQL log format support
-- [ ] Cloud provider log formats (AWS RDS, GCP Cloud SQL)
-
-#### 13. Deployment & Distribution
-- [ ] Docker images (official)
-- [ ] Kubernetes manifests (Helm charts)
-- [ ] Homebrew formula (macOS)
-- [ ] Snap/Flatpak packages
-- [ ] Windows builds (MSI installer)
-- [ ] Pre-built binaries for more targets
-
-#### 14. Advanced Features
-- [ ] Live tail mode (watch logs in real-time)
-- [ ] Query replay capability (re-execute with EXPLAIN)
-- [ ] Plan visualization (graphical tree view)
-- [ ] Multi-file comparison (across environments)
-- [ ] Plugin system for custom parsers/exporters
-- [ ] REST API for programmatic access
-
-#### 15. Compliance & Audit
-- [ ] Audit logging (who accessed what)
-- [ ] Data sanitization (PII removal from queries)
-- [ ] Compliance reporting (GDPR, SOC 2)
-- [ ] Access control (RBAC for different user roles)
-
----
-
-## Implementation Roadmap
-
-### Phase 1: MVP → Production
-**Target:** Q1 2026
-**Focus:** Core production readiness
-
-1. Application logging (observability)
-2. Authentication for exporter
-3. Terminal sanitization
-4. Integration tests
-5. README + user docs
-
-**Deliverables:**
-- Production-grade logging with structured output
-- Secure exporter deployment
-- Comprehensive test suite
-- User-facing documentation
-
----
-
-### Phase 2: Hardening
-**Target:** Q2 2026
-**Focus:** Operational excellence
-
-1. TUI config file
-2. CSV/JSON export
-3. Error recovery improvements
-4. Health check enhancements
-5. Comprehensive documentation
-
-**Deliverables:**
-- Configurable TUI experience
-- Data export capabilities
-- Enhanced reliability
-- Complete documentation set
-
----
-
-### Phase 3: Scale & Polish
-**Target:** Q3 2026
-**Focus:** Enterprise features
-
-1. Advanced search/filter in TUI
-2. Performance optimizations
-3. Alerting integration
-4. Historical trending
-5. Docker/Kubernetes packaging
-
-**Deliverables:**
-- Enhanced user experience
-- Better performance at scale
-- Container deployment options
-- Trend analysis features
-
----
-
-### Phase 4: Innovation
-**Target:** Q4 2026
-**Focus:** Advanced capabilities
-
-1. Anomaly detection
-2. Index recommendations
-3. Multi-database support
-4. Plugin system
-
-**Deliverables:**
-- AI-powered insights
-- Proactive optimization suggestions
-- Broader database support
-- Extensibility framework
-
----
-
-## Current Status
-
-### Completed Features ✅
-- Core parsing engine with parallel processing
-- Interactive TUI with syntax highlighting
-- Prometheus exporter with comprehensive metrics
-- Multi-architecture packaging (DEB/RPM)
-- Systemd integration with security hardening
-- Incremental state tracking
-- Compressed file support
-
-### In Progress 🚧
-- Hot reload for exporter configuration
-- Integration test suite
-
-### Blocked ⛔
-- None currently
-
----
-
-## Success Metrics
-
-### Phase 1 Success Criteria
-- [ ] 80%+ code coverage with integration tests
-- [ ] Zero production security vulnerabilities
-- [ ] <100ms TUI response time
-- [ ] Complete user documentation
-
-### Phase 2 Success Criteria
-- [ ] 95%+ code coverage
-- [ ] 99.9% uptime for exporter
-- [ ] Support for 100k+ queries per day
-- [ ] <5 minute MTTR for common issues
-
-### Phase 3 Success Criteria
-- [ ] Support for 1M+ queries per day
-- [ ] <50MB memory usage for TUI
-- [ ] <200MB memory usage for exporter
-- [ ] Container deployment in production
-
-### Phase 4 Success Criteria
-- [ ] Active plugin ecosystem
-- [ ] Support for 3+ database types
-- [ ] AI-powered recommendations in production
-- [ ] Community contributions
-
----
+- Container images and Helm charts
+- An apt or yum repository
+- Homebrew, Snap, Flatpak and Windows packages
 
 ## Contributing
 
-To contribute to this roadmap:
-
-1. Pick an unchecked item from the appropriate priority category
-2. Create a feature branch: `claude/feature-name-<session-id>`
-3. Implement with tests and documentation
-4. Submit PR with reference to this document
-5. Update checkbox when merged
-
----
-
-## Notes
-
-### Design Principles
-- **Security first:** All features must meet security standards
-- **Performance matters:** Sub-100ms user interactions
-- **Reliability:** Graceful degradation over crashes
-- **Usability:** Features should be intuitive
-- **Extensibility:** Design for future enhancements
-
-### Technical Debt
-- None identified currently (well-architected codebase)
-
-### Dependencies
-- Rust 1.82+ (edition 2024)
-- PostgreSQL 12+ for log format compatibility
-- Linux systemd for service deployment
-
----
-
-## References
-
-- [Installation Guide](INSTALLATION.md)
-- [Development Guide](DEVELOPMENT.md)
-- [PostgreSQL Cost Model](../POSTGRESQL_COST_EXPLANATION.md)
-- [Project Overview](../CLAUDE.md)
+Pick an item, open an issue that says how you plan to do it, and send a pull request
+with tests and documentation. Move the item to "Available" in the same pull request.
+See [DEVELOPMENT.md](DEVELOPMENT.md).

@@ -269,9 +269,11 @@ impl App {
     pub async fn start_from_store(
         mut self,
         store: Box<dyn pg_plansight_storage::QueryStore>,
+        warnings: Vec<String>,
     ) -> io::Result<()> {
         use super::state::results_state::ResultsState;
-        let state = ResultsState::from_store_with_llm_config(store, self.llm_config.clone());
+        let state = ResultsState::from_store_with_llm_config(store, self.llm_config.clone())
+            .with_notices(warnings);
         self.run(Box::new(state)).await
     }
 

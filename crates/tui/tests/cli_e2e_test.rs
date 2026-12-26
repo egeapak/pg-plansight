@@ -354,3 +354,25 @@ fn version_prints_the_name_of_the_binary() {
     let output = binary().arg("--version").output().unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("pg-plansight "));
 }
+
+#[test]
+fn a_connection_that_can_be_unencrypted_warns_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let pull = |dsn: &str| {
+        let output = binary()
+            .args(["pull", "--pg-dsn", dsn, "--out"])
+            .arg(dir.path().join("x.plansight"))
+            .output()
+            .unwrap();
+        stderr_of(&output)
+    };
+    // 0.0.0.0 is not a loopback address, but it reaches this machine, so the
+    // connection is refused at once.
+    let stderr = pull("host=0.0.0.0 port=1 user=me sslmode=disable");
+    assert!(
+        stderr.contains("warning: The connection to 0.0.0.0 can be unencrypted"),
+        "{stderr}"
+    );
+    let stderr = pull("host=127.0.0.1 port=1 user=me sslmode=disable");
+    assert!(!stderr.contains("unencrypted"), "{stderr}");
+}
