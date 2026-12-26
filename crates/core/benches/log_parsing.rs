@@ -1,7 +1,7 @@
 #[cfg(feature = "file-io")]
 use criterion::BenchmarkId;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use pg_plansight_core::log_parser::PostgreSQLLogParser;
+use pg_plansight_core::{PostgreSQLLogParser, QueryGrouper};
 use std::fmt::Write as FmtWrite;
 use std::hint::black_box;
 #[cfg(feature = "file-io")]
@@ -119,22 +119,51 @@ fn create_realistic_auto_explain_log(num_plans: usize) -> String {
     out
 }
 
-fn bench_parse_string_e2e(c: &mut Criterion) {
-    let mut group = c.benchmark_group("parse_string_e2e");
+/// Replace the parameters of each query with values that differ per execution,
+/// as an application without prepared statements logs them.
+fn with_literals(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut entry = 0;
+    for line in log.lines() {
+        if line.ends_with("plan:") {
+            entry += 1;
+        }
+        let line = line
+            .replace("$1", &format!("'status {}'", entry % 7))
+            .replace("$2", "'2025-06-12'")
+            .replace("$3", &entry.to_string())
+            .replace("$4", &(entry + 1).to_string())
+            .replace("$5", &(entry % 100).to_string());
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn bench_parse_and_group(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_and_group");
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(15));
 
-    let content = create_realistic_auto_explain_log(10_000);
-    group.throughput(Throughput::Bytes(content.len() as u64));
-    group.bench_function("10k_plans", |b| {
-        b.iter(|| {
-            let mut parser = PostgreSQLLogParser::new();
-            let plans = parser
-                .parse_string_with_progress(black_box(&content), |_, _| {})
-                .unwrap();
-            black_box(plans)
+    let parameters = create_realistic_auto_explain_log(10_000);
+    let literals = with_literals(&parameters);
+    for (name, content) in [
+        ("10k_plans_parameters", parameters),
+        ("10k_plans_literals", literals),
+    ] {
+        group.throughput(Throughput::Bytes(content.len() as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let mut grouper = QueryGrouper::new();
+                PostgreSQLLogParser::new()
+                    .parse_string_into_grouper(black_box(&content), |_, _| {}, &mut grouper)
+                    .unwrap();
+                let groups = grouper.finish();
+                assert_eq!(groups.len(), 20);
+                black_box(groups)
+            });
         });
-    });
+    }
 
     group.finish();
 }
@@ -346,7 +375,7 @@ criterion_group!(
     bench_original_parser,
     bench_string_operations,
     bench_regex_operations,
-    bench_parse_string_e2e,
+    bench_parse_and_group,
     bench_utf8_validation
 );
 #[cfg(not(feature = "file-io"))]
@@ -354,7 +383,7 @@ criterion_group!(
     benches,
     bench_string_operations,
     bench_regex_operations,
-    bench_parse_string_e2e,
+    bench_parse_and_group,
     bench_utf8_validation
 );
 criterion_main!(benches);

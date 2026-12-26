@@ -324,9 +324,10 @@ impl AnalysisExport {
                     timestamp: plan_timestamp,
                     duration_ms: exported.statistics.max_duration_ms,
                     query_text: exported.original_query.clone(),
-                    content_lines: exported.plan.lines().map(|s| s.to_string()).collect(),
+                    plan_text: exported.plan.clone(),
                 }
-                .finalize()
+                .finish()
+                .and_then(|entry| entry.into_query_plan())
             };
 
             let representative_plan = match parse_result {
@@ -350,7 +351,6 @@ impl AnalysisExport {
 
                     let source = PlanSource::Text {
                         raw_text: exported.plan.clone(),
-                        plan_lines: Vec::new(),
                     };
 
                     let parsed = ParsedPlan {
@@ -752,7 +752,6 @@ mod tests {
         // Create a minimal QueryPlan for testing
         let source = PlanSource::Text {
             raw_text: "Seq Scan on users".to_string(),
-            plan_lines: Vec::new(),
         };
 
         let parsed = ParsedPlan {

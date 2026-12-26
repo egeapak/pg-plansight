@@ -403,9 +403,10 @@ impl StatementRecord {
                     timestamp: plan_timestamp,
                     duration_ms: self.max_duration_ms,
                     query_text: original_query.clone(),
-                    content_lines: raw_plan.lines().map(str::to_string).collect(),
+                    plan_text: raw_plan.clone(),
                 }
-                .finalize()
+                .finish()
+                .and_then(|entry| entry.into_query_plan())
             };
 
             match parse_result {
@@ -554,10 +555,7 @@ fn minimal_query_plan(
         query_text,
         normalized_query,
         formatted_query,
-        source: PlanSource::Text {
-            raw_text: raw_plan,
-            plan_lines: Vec::new(),
-        },
+        source: PlanSource::Text { raw_text: raw_plan },
         parsed: ParsedPlan {
             root: PlanNode {
                 node_type: NodeType::Unknown(label.to_string()),

@@ -3,9 +3,8 @@
 //! These builders handle the incremental construction of QueryPlan objects
 //! during parsing, maintaining state as lines are processed.
 
-use crate::QueryPlan;
 use crate::parsing::errors::{ParseError, ParseResult};
-use crate::parsing::parser_trait::{ParseMetadata, PlanParserCore};
+use crate::parsing::plan_entry::PlanEntry;
 use crate::parsing::sql_scanner::SqlScanner;
 use chrono::{DateTime, Utc};
 
@@ -33,7 +32,7 @@ impl UntypedPlanBuilder {
             timestamp: self.timestamp,
             duration_ms: self.duration_ms,
             query_text: self.query_text,
-            content_lines: Vec::new(),
+            plan_text: String::with_capacity(1024),
         }
     }
 
@@ -58,48 +57,26 @@ pub struct TextPlanBuilder {
     pub timestamp: DateTime<Utc>,
     pub duration_ms: f64,
     pub query_text: String,
-    pub content_lines: Vec<String>,
+    pub plan_text: String,
 }
 
 impl TextPlanBuilder {
-    /// Add a line to the plan content
-    /// Returns Ok(Some(QueryPlan)) when plan is complete
-    /// Returns Ok(None) when more lines are needed
-    /// Returns Err(error) for malformed input
-    pub fn add_line(mut self, line: &str) -> ParseResult<(Self, Option<QueryPlan>)> {
-        self.content_lines.push(line.to_string());
-
-        // For text plans, we typically don't know when they're complete
-        // until we see the next log entry or EOF. Return None to continue.
-        Ok((self, None))
+    /// Add a line to the plan. A text plan ends only when the next log entry or
+    /// the end of the input comes.
+    pub fn push_line(&mut self, line: &str) {
+        if !self.plan_text.is_empty() {
+            self.plan_text.push('\n');
+        }
+        self.plan_text.push_str(line);
     }
 
-    /// Force finalization of accumulated content using associated TextPlanParser
-    pub fn finalize(self) -> ParseResult<QueryPlan> {
-        if self.content_lines.is_empty() {
-            return Err(ParseError::EmptyInput {
-                expected: "plan content lines".to_string(),
-            });
-        }
-
-        // Convert accumulated lines to raw plan text
-        let raw_plan = self.content_lines.join("\n");
-
-        // Create metadata
-        let metadata =
-            ParseMetadata::new(self.timestamp, self.duration_ms, self.query_text.clone());
-
-        // Use the associated TextPlanParser directly (no format detection needed)
-        let parser = crate::parsing::TextPlanParser::new()?;
-        let parsed_result = parser.parse(&raw_plan, metadata)?;
-
-        // Use the optimized factory method that accepts pre-parsed results
-        crate::parsing::PlanFactory::create_query_plan_from_parsed(
+    /// Finish the entry with the lines collected so far.
+    pub fn finish(self) -> ParseResult<PlanEntry> {
+        PlanEntry::from_text(
             self.timestamp,
             self.duration_ms,
             self.query_text,
-            raw_plan,
-            parsed_result,
+            self.plan_text,
         )
     }
 }
@@ -110,7 +87,7 @@ pub enum JsonLineOutcome {
     /// The top-level JSON value has not closed yet; keep feeding lines.
     Incomplete,
     /// A complete, schema-valid plan document was parsed.
-    Complete(Box<QueryPlan>),
+    Complete(Box<PlanEntry>),
     /// The accumulated content closed structurally but is not a plan document
     /// (invalid JSON, or valid JSON without a recognizable "Plan"). Appending
     /// more lines can never fix a closed top-level value, so this is terminal:
@@ -168,7 +145,7 @@ impl JsonPlanBuilder {
         self.started && self.depth <= 0
     }
 
-    /// Parse the accumulated JSON **once** and build the finished `QueryPlan`.
+    /// Parse the accumulated JSON **once** and build the finished entry.
     ///
     /// auto_explain's log_format=json emits ONE top-level OBJECT per entry with
     /// the query inside it as a "Query Text" key (auto_explain rewrites
@@ -180,11 +157,7 @@ impl JsonPlanBuilder {
     /// demotes it to query text. `Err` means it parsed as JSON and matched the
     /// object/array shape but failed the plan schema.
     ///
-    /// This replaces the old parse→re-serialize→re-parse→re-parse chain: the
-    /// plan document is deserialized exactly once (`from_str` + one
-    /// `from_value`); `raw_json` keeps the normalized single-element array form
-    /// so the stored/exported shape is unchanged.
-    fn build_query_plan(&mut self) -> ParseResult<Option<QueryPlan>> {
+    fn build_entry(&mut self) -> ParseResult<Option<PlanEntry>> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&self.json_content) else {
             return Ok(None);
         };
@@ -205,24 +178,13 @@ impl JsonPlanBuilder {
             _ => return Ok(None),
         };
 
-        // Keep the stored/exported form identical to before (a one-element
-        // array); serialize once from the value we already hold.
-        let raw_json = serde_json::Value::Array(vec![plan_obj.clone()]).to_string();
-
-        let json_plan: crate::JsonPlan =
-            serde_json::from_value(plan_obj).map_err(|e| ParseError::InvalidJsonFormat {
-                message: "JSON does not match the PostgreSQL plan schema".to_string(),
-                json_error: e.to_string(),
-            })?;
-
-        let plan = crate::parsing::PlanFactory::create_json_query_plan_from_struct(
+        PlanEntry::from_json(
             self.timestamp,
             self.duration_ms,
             self.query_text.clone(),
-            raw_json,
-            json_plan,
-        )?;
-        Ok(Some(plan))
+            plan_obj,
+        )
+        .map(Some)
     }
 
     /// Add a line to the JSON content. See [`JsonLineOutcome`] for the
@@ -243,8 +205,8 @@ impl JsonPlanBuilder {
 
         // The top-level value has closed: it either parses as a plan document
         // now or never will.
-        match self.build_query_plan() {
-            Ok(Some(query_plan)) => (self, JsonLineOutcome::Complete(Box::new(query_plan))),
+        match self.build_entry() {
+            Ok(Some(entry)) => (self, JsonLineOutcome::Complete(Box::new(entry))),
             Ok(None) => (self, JsonLineOutcome::NotAPlan),
             Err(e) => {
                 // Demotion to query text is the right call for JSON literals
@@ -281,15 +243,15 @@ impl JsonPlanBuilder {
         builder
     }
 
-    /// Force finalization of accumulated content, parsing the plan once.
-    pub fn finalize(mut self) -> ParseResult<QueryPlan> {
+    /// Finish the entry with the content collected so far.
+    pub fn finish(mut self) -> ParseResult<PlanEntry> {
         if self.json_content.is_empty() {
             return Err(ParseError::EmptyInput {
                 expected: "JSON content".to_string(),
             });
         }
 
-        self.build_query_plan()?
+        self.build_entry()?
             .ok_or_else(|| ParseError::InvalidJsonFormat {
                 message: "Accumulated content is not a JSON plan document".to_string(),
                 json_error: "expected a JSON array or object".to_string(),
@@ -443,6 +405,7 @@ mod tests {
         let (_b, outcome) = drive_json(builder, doc);
         match outcome {
             JsonLineOutcome::Complete(plan) => {
+                let plan = plan.into_query_plan().unwrap();
                 assert_eq!(plan.query_text, "SELECT * FROM users WHERE id = 42");
                 assert!(plan.raw_plan().contains("Seq Scan"));
                 // Storage form stays the normalized single-element array.

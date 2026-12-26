@@ -25,7 +25,7 @@ mod parsing_debug;
 pub use analysis::*;
 pub use capture::*;
 pub use export::*;
-pub use grouping::{FingerprintCache, QueryGrouper};
+pub use grouping::QueryGrouper;
 pub use latency::{LATENCY_BUCKET_BOUNDS_SECONDS, LATENCY_BUCKET_COUNT, latency_bucket_index};
 pub use log_line_prefix::{DEFAULT_LOG_LINE_PREFIX, LogLinePrefix, UNKNOWN_DATABASE};
 pub use log_parser::*;
@@ -38,7 +38,7 @@ pub use parser_utils::*;
 pub use plan_parser::*;
 pub use plan_properties::*;
 // Re-export specific items from parsing to avoid conflicts
-pub use parsing::{LogEntryParser, PlanFactory, detect_plan_format};
+pub use parsing::{PlanEntry, PlanFactory, detect_plan_format};
 // Re-export new SQL analysis functionality
 pub use sql_analysis::{
     AntiPattern, AntiPatternAnalyzer, AntiPatternKind, AntiPatternSeverity, LiteralInfo,

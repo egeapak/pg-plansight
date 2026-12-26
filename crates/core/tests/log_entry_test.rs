@@ -1,9 +1,6 @@
 //! The part of an auto_explain entry between `Query Text:` and the plan.
-//! Every case runs through the streaming parser and through the line-at-a-time
-//! `LogEntryParser`, which must agree.
 
-use pg_plansight_core::parsing::LogParsingState;
-use pg_plansight_core::{LogEntryParser, PostgreSQLLogParser, calculate_query_fingerprint};
+use pg_plansight_core::{PostgreSQLLogParser, calculate_query_fingerprint};
 
 const HEADER: &str = "2025-06-15 10:00:00.000 UTC [1] app@shop LOG:  duration: 5.000 ms  plan:\n";
 const PLAN: &str = "\tSeq Scan on t  (cost=0.00..1.00 rows=10 width=8)\n\t  Filter: (a = 1)\n";
@@ -15,27 +12,12 @@ fn queries(bodies: &[&str]) -> Vec<String> {
         .map(|body| format!("{HEADER}{body}"))
         .collect();
 
-    let streamed = PostgreSQLLogParser::new()
+    PostgreSQLLogParser::new()
         .parse_string_with_progress(&log, |_, _| {})
-        .expect("log parses");
-
-    let parser = LogEntryParser::new().expect("parser");
-    let mut state = LogParsingState::None;
-    let mut by_line = Vec::new();
-    for line in log.lines() {
-        by_line.extend(
-            parser
-                .process_line(line, None, &mut state)
-                .expect("line parses"),
-        );
-    }
-    by_line.extend(state.finish());
-
-    let texts = |plans: &[pg_plansight_core::QueryPlan]| -> Vec<String> {
-        plans.iter().map(|p| p.query_text().to_string()).collect()
-    };
-    assert_eq!(texts(&streamed), texts(&by_line));
-    texts(&streamed)
+        .expect("log parses")
+        .iter()
+        .map(|plan| plan.query_text().to_string())
+        .collect()
 }
 
 #[test]

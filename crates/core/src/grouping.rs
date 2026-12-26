@@ -1,29 +1,18 @@
 //! Streaming query grouping.
 //!
-//! The batch path ([`crate::log_parser::PostgreSQLLogParser::get_processed_queries`]) takes a fully
-//! materialized `&[QueryPlan]` and reduces it to one [`ProcessedQuery`] per
-//! fingerprint. That requires every plan of the run to be resident at once, and
-//! a `QueryPlan` is expensive: the raw plan text, a `PlanLine` copy of that same
-//! text, the node tree with per-node `original_text`, and three near-copies of
-//! the SQL. Measured on a synthetic auto_explain log, that is ~4.4 KB resident
-//! per plan — 6.2x the log bytes just to hold the parsed plans, rising to ~7.8x
-//! at the peak of the grouping pass, which also holds the representative clones.
-//! So a 2 GB rotated log needs ~12.5 GB before grouping starts and ~15.6 GB at
-//! peak.
+//! The batch path ([`crate::log_parser::PostgreSQLLogParser::get_processed_queries`])
+//! needs every [`QueryPlan`] of the run in memory at once, at several times the
+//! size of the log. [`QueryGrouper`] folds each [`PlanEntry`] into its group as
+//! it is read and keeps only the group's representative, still unparsed. So
 //!
-//! [`QueryGrouper`] folds each plan into its group as it is produced and keeps
-//! only the group's representative, so peak memory is
+//! * peak memory is `distinct fingerprints x sizeof(PlanEntry) + executions x 24
+//!   bytes`, not `executions x sizeof(QueryPlan)`. Literals are parameterized
+//!   away, so the number of fingerprints depends on the application and not on
+//!   the length of the log.
+//! * the query text is normalized once per distinct text, and a plan tree is
+//!   built once per group, when the group is finished.
 //!
-//! ```text
-//!   distinct fingerprints x sizeof(QueryPlan)  +  executions x 24 bytes
-//! ```
-//!
-//! instead of `executions x sizeof(QueryPlan)`. The number of distinct
-//! fingerprints is a property of the application (literals are parameterized
-//! away by normalization), not of the log's length, so the first term stops
-//! growing once the workload's query shapes have been seen.
-//!
-//! Two honest caveats on that formula:
+//! Two honest caveats on the memory formula:
 //!
 //! * The 24 bytes is `sizeof(ExecutionRecord)`, but the vector holding them
 //!   grows by doubling, so the real cost is 24 bytes per *capacity* slot — up to
@@ -43,16 +32,17 @@
 
 use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::models::{DateFilter, ExecutionRecord, ProcessedQuery, QueryGroupStatistics, QueryPlan};
 use crate::parser_utils::QueryStatisticsCalculator;
+use crate::parsing::PlanEntry;
 use crate::sql_analysis::normalize_query_enhanced;
 
 /// Upper bound on the persistent fingerprint cache. Long-lived groupers (the
 /// exporter daemon reuses one across poll cycles) otherwise grow an entry per
 /// distinct raw query text forever.
-pub const MAX_FINGERPRINT_CACHE_ENTRIES: usize = 100_000;
+const MAX_FINGERPRINT_CACHE_ENTRIES: usize = 100_000;
 
 /// Distinct-fingerprint count at which a memory warning is emitted.
 ///
@@ -69,99 +59,59 @@ pub const MAX_FINGERPRINT_CACHE_ENTRIES: usize = 100_000;
 /// past 1.5 GB, by which point an operator can no longer do anything about it.
 pub const GROUP_RETENTION_WARN_THRESHOLD: usize = 50_000;
 
-/// Bounded LRU cache mapping a query-text hash to its normalized fingerprint.
+/// Bounded cache from the hash of a query text to its fingerprint.
 ///
-/// A long-lived parser would otherwise grow one entry per distinct query text
-/// forever — and distinct *texts* are unbounded even when distinct
-/// *fingerprints* are not, since `WHERE id = 1` and `WHERE id = 2` are two texts
-/// with one fingerprint. Evicting the least-recently-used entry when full keeps
-/// the hot working set warm at steady cost — unlike clearing the whole cache at
-/// the threshold, which periodically dropped every entry and re-normalized the
-/// entire next batch (a recurring CPU sawtooth, and permanently useless for a
-/// working set just over the cap).
+/// Distinct *texts* are unbounded even when distinct *fingerprints* are not,
+/// since `WHERE id = 1` and `WHERE id = 2` are two texts with one fingerprint.
+/// So the cache keeps two generations: when the recent one is full, it replaces
+/// the previous one. An entry that is still in use moves back to the recent
+/// generation, so the texts that repeat stay cached.
 #[derive(Debug)]
-pub struct FingerprintCache {
-    cap: usize,
-    tick: u64,
-    /// hash -> (fingerprint, last-access tick).
-    entries: HashMap<u64, (String, u64)>,
-    /// last-access tick -> hash; the first key is the least-recently-used entry.
-    order: BTreeMap<u64, u64>,
+struct FingerprintCache {
+    generation_size: usize,
+    recent: HashMap<u64, u64>,
+    previous: HashMap<u64, u64>,
 }
 
 impl FingerprintCache {
-    pub fn with_capacity(cap: usize) -> Self {
+    fn with_capacity(capacity: usize) -> Self {
         Self {
-            cap,
-            tick: 0,
-            entries: HashMap::with_capacity(cap.min(1024)),
-            order: BTreeMap::new(),
+            generation_size: (capacity / 2).max(1),
+            recent: HashMap::new(),
+            previous: HashMap::new(),
         }
     }
 
-    /// Return the fingerprint for `hash`, refreshing its recency on a hit.
-    pub fn get(&mut self, hash: u64) -> Option<String> {
-        let (fingerprint, old_tick) = {
-            let entry = self.entries.get(&hash)?;
-            (entry.0.clone(), entry.1)
-        };
-        self.tick += 1;
-        let now = self.tick;
-        self.order.remove(&old_tick);
-        self.order.insert(now, hash);
-        if let Some(entry) = self.entries.get_mut(&hash) {
-            entry.1 = now;
+    fn get(&mut self, text_hash: u64) -> Option<u64> {
+        if let Some(fingerprint) = self.recent.get(&text_hash) {
+            return Some(*fingerprint);
         }
+        let fingerprint = self.previous.remove(&text_hash)?;
+        self.insert(text_hash, fingerprint);
         Some(fingerprint)
     }
 
-    /// Insert or refresh `hash`, evicting the least-recently-used entry when the
-    /// cap would be exceeded (`cap == 0` disables the bound).
-    pub fn insert(&mut self, hash: u64, fingerprint: String) {
-        self.tick += 1;
-        let now = self.tick;
-        if let Some(entry) = self.entries.get_mut(&hash) {
-            self.order.remove(&entry.1);
-            entry.0 = fingerprint;
-            entry.1 = now;
-            self.order.insert(now, hash);
-            return;
+    fn insert(&mut self, text_hash: u64, fingerprint: u64) {
+        if self.recent.len() >= self.generation_size {
+            self.previous = std::mem::take(&mut self.recent);
         }
-        if self.cap > 0
-            && self.entries.len() >= self.cap
-            && let Some((&lru_tick, &lru_hash)) = self.order.iter().next()
-        {
-            self.order.remove(&lru_tick);
-            self.entries.remove(&lru_hash);
-        }
-        self.entries.insert(hash, (fingerprint, now));
-        self.order.insert(now, hash);
+        self.recent.insert(text_hash, fingerprint);
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.tick = 0;
+    fn clear(&mut self) {
+        self.recent.clear();
+        self.previous.clear();
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    fn len(&self) -> usize {
+        self.recent.len() + self.previous.len()
     }
 }
 
-impl Default for FingerprintCache {
-    fn default() -> Self {
-        Self::with_capacity(MAX_FINGERPRINT_CACHE_ENTRIES)
-    }
-}
-
-/// Calculate a fast hash for a query string using xxHash.
-pub(crate) fn query_hash(query: &str) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(query.as_bytes())
+/// The fingerprint of a statement: xxh3 of its normalized text. Every public id
+/// is this number as 16 hexadecimal digits.
+pub(crate) fn normalized_fingerprint(normalized_query: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(normalized_query.as_bytes())
 }
 
 /// Key of a group in the grouper's map. Plans without a database are keyed by the
@@ -172,21 +122,22 @@ pub fn group_key(fingerprint: &str, database: &str) -> String {
     format!("{fingerprint}\u{1f}{database}")
 }
 
-/// Resolve a query text to its fingerprint, consulting `cache` first.
-///
-/// Malformed SQL that `sqlparser` rejects falls back to the raw text hash, so
-/// such statements group by exact text rather than collapsing into one bucket.
-pub(crate) fn fingerprint_for(cache: &mut FingerprintCache, query_text: &str) -> String {
-    let hash = query_hash(query_text);
-    if let Some(cached) = cache.get(hash) {
-        return cached;
+/// What a [`QueryGrouper`] groups by: the statement and its database.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GroupId {
+    fingerprint: u64,
+    database: Option<Arc<str>>,
+}
+
+impl GroupId {
+    /// The key of this group in the finished map.
+    fn into_key(self) -> String {
+        let fingerprint = format!("{:016x}", self.fingerprint);
+        match self.database {
+            Some(database) => group_key(&fingerprint, &database),
+            None => fingerprint,
+        }
     }
-    let fingerprint = match normalize_query_enhanced(query_text) {
-        Ok(result) => result.fingerprint,
-        Err(_) => format!("{:016x}", hash),
-    };
-    cache.insert(hash, fingerprint.clone());
-    fingerprint
 }
 
 /// One fingerprint's in-progress aggregate: the representative plan plus the
@@ -195,20 +146,22 @@ pub(crate) fn fingerprint_for(cache: &mut FingerprintCache, query_text: &str) ->
 struct GroupAccumulator {
     /// Slowest execution seen so far. Ties resolve to the *last* one, matching
     /// the batch path's `is_ge` comparison against `Iterator::max_by`.
-    representative: QueryPlan,
-    representative_duration: f64,
+    representative: PlanEntry,
+    /// The normalized query, if it was at hand when the group was created. All
+    /// executions of a group share it.
+    normalized_query: Option<String>,
     executions: Vec<ExecutionRecord>,
     min_timestamp: DateTime<Utc>,
     max_timestamp: DateTime<Utc>,
 }
 
 impl GroupAccumulator {
-    fn new(plan: QueryPlan) -> Self {
-        let timestamp = plan.timestamp;
-        let duration_ms = plan.duration_ms;
+    fn new(entry: PlanEntry, normalized_query: Option<String>) -> Self {
+        let timestamp = entry.timestamp();
+        let duration_ms = entry.duration_ms();
         Self {
-            representative_duration: duration_ms,
-            representative: plan,
+            representative: entry,
+            normalized_query,
             executions: vec![ExecutionRecord {
                 timestamp,
                 duration_ms,
@@ -218,28 +171,27 @@ impl GroupAccumulator {
         }
     }
 
-    fn push(&mut self, plan: QueryPlan) {
-        let timestamp = plan.timestamp;
-        let duration_ms = plan.duration_ms;
-        if timestamp < self.min_timestamp {
-            self.min_timestamp = timestamp;
-        }
-        if timestamp > self.max_timestamp {
-            self.max_timestamp = timestamp;
-        }
+    fn push(&mut self, entry: PlanEntry) {
+        let timestamp = entry.timestamp();
+        self.min_timestamp = self.min_timestamp.min(timestamp);
+        self.max_timestamp = self.max_timestamp.max(timestamp);
         self.executions.push(ExecutionRecord {
             timestamp,
-            duration_ms,
+            duration_ms: entry.duration_ms(),
         });
-        // `is_ge` makes the LAST maximum win on duration ties, matching
-        // `Iterator::max_by`; `total_cmp` orders NaN deterministically instead
-        // of collapsing to `false` the way `>=` would.
-        if duration_ms.total_cmp(&self.representative_duration).is_ge() {
-            self.representative_duration = duration_ms;
-            self.representative = plan;
+        self.offer_representative(entry);
+        // The entry is dropped here unless it became the representative — this
+        // is the whole point of the streaming path.
+    }
+
+    /// `is_ge` makes the LAST maximum win on duration ties, matching
+    /// `Iterator::max_by`; `total_cmp` orders NaN deterministically instead of
+    /// collapsing to `false` the way `>=` would.
+    fn offer_representative(&mut self, entry: PlanEntry) {
+        let current = self.representative.duration_ms();
+        if entry.duration_ms().total_cmp(&current).is_ge() {
+            self.representative = entry;
         }
-        // `plan` is dropped here unless it became the representative — this is
-        // the whole point of the streaming path.
     }
 
     /// Fold `other` in, preserving the ordering semantics of a single sequential
@@ -248,30 +200,27 @@ impl GroupAccumulator {
     /// `PostgreSQLLogParser::parse_multiple_files_async`, which merges per-file
     /// groupers in file order).
     fn merge(&mut self, other: GroupAccumulator) {
-        if other.min_timestamp < self.min_timestamp {
-            self.min_timestamp = other.min_timestamp;
-        }
-        if other.max_timestamp > self.max_timestamp {
-            self.max_timestamp = other.max_timestamp;
-        }
+        self.min_timestamp = self.min_timestamp.min(other.min_timestamp);
+        self.max_timestamp = self.max_timestamp.max(other.max_timestamp);
         self.executions.extend(other.executions);
-        if other
-            .representative_duration
-            .total_cmp(&self.representative_duration)
-            .is_ge()
-        {
-            self.representative_duration = other.representative_duration;
-            self.representative = other.representative;
-        }
+        self.normalized_query = self.normalized_query.take().or(other.normalized_query);
+        self.offer_representative(other.representative);
     }
 
-    fn finish(self) -> ProcessedQuery {
-        finalize_group(
-            self.representative,
-            self.executions,
-            self.min_timestamp,
-            self.max_timestamp,
-        )
+    fn finish(self) -> Option<ProcessedQuery> {
+        match self.representative.build(self.normalized_query) {
+            Ok(plan) => Some(finalize_group(
+                plan,
+                self.executions,
+                self.min_timestamp,
+                self.max_timestamp,
+            )),
+            Err(e) => {
+                // `PlanEntry` checks a plan when it is read, so this is a bug.
+                tracing::error!(error = %e, "Dropping a query group without a usable plan");
+                None
+            }
+        }
     }
 }
 
@@ -325,14 +274,8 @@ pub(crate) fn finalize_group(
 /// a warm cache while still getting per-cycle isolation of the group map.
 #[derive(Debug)]
 pub struct QueryGrouper {
-    groups: HashMap<String, GroupAccumulator>,
+    groups: HashMap<GroupId, GroupAccumulator>,
     cache: FingerprintCache,
-    /// Memo for the immediately preceding query text. Consecutive executions of
-    /// one statement are the common shape in a log, and this answers them
-    /// without the LRU's recency bookkeeping. The batch path used an unbounded
-    /// per-batch `HashMap<&str, String>` for this; that cannot be carried over,
-    /// because keys are *raw texts* (unbounded) rather than fingerprints.
-    last: Option<(u64, String)>,
     /// Optional time window. Applied before folding so out-of-window plans are
     /// never retained — the batch path filtered only after every plan of every
     /// file was already resident, which made `--since` useless for memory.
@@ -356,8 +299,7 @@ impl QueryGrouper {
     pub fn new() -> Self {
         Self {
             groups: HashMap::new(),
-            cache: FingerprintCache::default(),
-            last: None,
+            cache: FingerprintCache::with_capacity(MAX_FINGERPRINT_CACHE_ENTRIES),
             filter: None,
             max_plans: 0,
             accepted: 0,
@@ -438,26 +380,40 @@ impl QueryGrouper {
 
     pub fn clear_fingerprint_cache(&mut self) {
         self.cache.clear();
-        self.last = None;
     }
 
-    fn fingerprint(&mut self, query_text: &str) -> String {
-        let hash = query_hash(query_text);
-        if let Some((last_hash, fingerprint)) = &self.last
-            && *last_hash == hash
-        {
-            return fingerprint.clone();
+    /// The fingerprint of an entry, and the normalized query if it had to be
+    /// computed.
+    fn resolve(&mut self, entry: &PlanEntry) -> (u64, Option<String>) {
+        if let Some(normalized) = entry.normalized_query() {
+            return (normalized_fingerprint(normalized), None);
         }
-        let fingerprint = fingerprint_for(&mut self.cache, query_text);
-        self.last = Some((hash, fingerprint.clone()));
-        fingerprint
+        let query_text = entry.query_text();
+        let text_hash = xxhash_rust::xxh3::xxh3_64(query_text.as_bytes());
+        if let Some(fingerprint) = self.cache.get(text_hash) {
+            return (fingerprint, None);
+        }
+        // A statement that sqlparser rejects keeps its text, so such statements
+        // group by exact text rather than collapsing into one bucket.
+        let normalized = normalize_query_enhanced(query_text)
+            .map_or_else(|_| query_text.to_string(), |result| result.normalized_sql);
+        let fingerprint = normalized_fingerprint(&normalized);
+        self.cache.insert(text_hash, fingerprint);
+        (fingerprint, Some(normalized))
     }
 
-    /// Fold one plan into its group. Returns false if the plan was dropped
+    /// The fingerprint that [`ProcessedQuery::fingerprint`] will report for the
+    /// group of this entry.
+    pub fn fingerprint(&mut self, entry: &PlanEntry) -> String {
+        format!("{:016x}", self.resolve(entry).0)
+    }
+
+    /// Fold one execution into its group. Returns false if it was dropped
     /// (outside the time window, or past the plan cap).
-    pub fn fold(&mut self, plan: QueryPlan) -> bool {
+    pub fn fold(&mut self, entry: impl Into<PlanEntry>) -> bool {
+        let entry = entry.into();
         if let Some(filter) = &self.filter
-            && !filter.matches(plan.timestamp)
+            && !filter.matches(entry.timestamp())
         {
             return false;
         }
@@ -467,14 +423,16 @@ impl QueryGrouper {
         }
         self.accepted += 1;
 
-        let mut key = self.fingerprint(&plan.query_text);
-        if let Some(database) = &plan.database {
-            key = group_key(&key, database);
-        }
-        match self.groups.get_mut(&key) {
-            Some(group) => group.push(plan),
+        let (fingerprint, normalized_query) = self.resolve(&entry);
+        let id = GroupId {
+            fingerprint,
+            database: entry.database().cloned(),
+        };
+        match self.groups.get_mut(&id) {
+            Some(group) => group.push(entry),
             None => {
-                self.groups.insert(key, GroupAccumulator::new(plan));
+                self.groups
+                    .insert(id, GroupAccumulator::new(entry, normalized_query));
                 self.warn_if_high_cardinality();
             }
         }
@@ -510,16 +468,15 @@ impl QueryGrouper {
     pub fn merge(&mut self, other: QueryGrouper) {
         self.accepted += other.accepted;
         self.truncated |= other.truncated;
-        for (fingerprint, group) in other.groups {
-            match self.groups.get_mut(&fingerprint) {
+        for (id, group) in other.groups {
+            match self.groups.get_mut(&id) {
                 Some(existing) => existing.merge(group),
                 None => {
-                    self.groups.insert(fingerprint, group);
+                    self.groups.insert(id, group);
                 }
             }
         }
         self.warn_if_high_cardinality();
-        self.last = None;
     }
 
     /// Finalize and take the accumulated groups, leaving the grouper empty and
@@ -527,7 +484,6 @@ impl QueryGrouper {
     pub fn take_groups(&mut self) -> HashMap<String, ProcessedQuery> {
         self.accepted = 0;
         self.truncated = false;
-        self.last = None;
         let groups = std::mem::take(&mut self.groups);
         finalize_groups(groups)
     }
@@ -539,21 +495,16 @@ impl QueryGrouper {
 }
 
 /// Finalize every group, in parallel where the feature allows.
-fn finalize_groups(groups: HashMap<String, GroupAccumulator>) -> HashMap<String, ProcessedQuery> {
+fn finalize_groups(groups: HashMap<GroupId, GroupAccumulator>) -> HashMap<String, ProcessedQuery> {
+    let finish = |(id, group): (GroupId, GroupAccumulator)| Some((id.into_key(), group.finish()?));
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        groups
-            .into_par_iter()
-            .map(|(fingerprint, group)| (fingerprint, group.finish()))
-            .collect()
+        groups.into_par_iter().filter_map(finish).collect()
     }
     #[cfg(not(feature = "parallel"))]
     {
-        groups
-            .into_iter()
-            .map(|(fingerprint, group)| (fingerprint, group.finish()))
-            .collect()
+        groups.into_iter().filter_map(finish).collect()
     }
 }
 
@@ -568,49 +519,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fingerprint_cache_evicts_least_recently_used() {
-        let mut cache = FingerprintCache::with_capacity(2);
-        cache.insert(1, "a".to_string());
-        cache.insert(2, "b".to_string());
-        // Touch key 1 so key 2 becomes the least-recently-used.
-        assert_eq!(cache.get(1).as_deref(), Some("a"));
-        // Inserting a third key evicts the LRU (key 2), not key 1.
-        cache.insert(3, "c".to_string());
-        assert_eq!(cache.get(2), None, "LRU entry must be evicted");
-        assert_eq!(cache.get(1).as_deref(), Some("a"), "touched entry survives");
-        assert_eq!(cache.get(3).as_deref(), Some("c"));
-        assert_eq!(cache.len(), 2, "cache stays bounded at its capacity");
-    }
-
-    #[test]
-    fn fingerprint_cache_reinsert_refreshes_without_growing() {
-        let mut cache = FingerprintCache::with_capacity(2);
-        cache.insert(1, "a".to_string());
-        cache.insert(1, "a2".to_string()); // same key updates in place
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(1).as_deref(), Some("a2"));
-    }
-
-    #[test]
-    fn fingerprint_cache_zero_cap_is_unbounded() {
-        let mut cache = FingerprintCache::with_capacity(0);
-        for i in 0..10 {
-            cache.insert(i, format!("f{i}"));
+    fn fingerprint_cache_keeps_the_texts_that_repeat() {
+        let mut cache = FingerprintCache::with_capacity(4);
+        cache.insert(1, 10);
+        for text in 2..50 {
+            assert_eq!(cache.get(1), Some(10), "text 1 repeats, so it stays");
+            cache.insert(text, text);
+            assert!(cache.len() <= 4, "the cache stays within its capacity");
         }
-        assert_eq!(cache.len(), 10, "cap 0 disables eviction");
+        assert_eq!(cache.get(2), None, "text 2 did not repeat");
+        assert_eq!(cache.get(49), Some(49));
+        cache.clear();
+        assert_eq!((cache.len(), cache.get(1)), (0, None));
     }
 
     #[test]
     fn take_groups_resets_groups_but_keeps_the_cache() {
         let mut grouper = QueryGrouper::new();
-        let plan = crate::capture::query_plan_from_capture(
+        let entry = crate::capture::plan_entry_from_capture(
             chrono::Utc::now(),
             1.0,
             "SELECT 1".to_string(),
             "Result  (cost=0.00..0.01 rows=1 width=4)",
         )
         .unwrap();
-        assert!(grouper.fold(plan));
+        assert!(grouper.fold(entry));
         assert_eq!(grouper.group_count(), 1);
 
         let first = grouper.take_groups();

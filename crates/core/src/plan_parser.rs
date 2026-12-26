@@ -1231,6 +1231,50 @@ impl PlanParser {
         Ok(ParsedPlan::new(root))
     }
 
+    /// Check that a text plan can be turned into a tree, without building it.
+    ///
+    /// This accepts exactly the plans that [`Self::parse_plan_from_lines`]
+    /// accepts, so a caller can count a plan now and build its tree later, or
+    /// never.
+    pub(crate) fn check_text_plan(text: &str) -> Result<(), ParseError> {
+        let parser = Self {};
+        // Indentation of the nodes from the root to the current one.
+        let mut open_nodes: Vec<usize> = Vec::with_capacity(16);
+        for line in text.lines() {
+            let content = line.trim();
+            if content.is_empty() {
+                continue;
+            }
+            let indent = parser.convert_raw_indentation_to_logical(crate::get_indent_level(line));
+            let at_root = open_nodes.is_empty();
+            while open_nodes.last().is_some_and(|open| indent <= *open) {
+                open_nodes.pop();
+            }
+            if open_nodes.is_empty() && !at_root {
+                return Ok(()); // The root node is complete.
+            }
+            if crate::simd_scan::parse_cost_tuple(content.as_bytes()).is_none() {
+                if COST_REGEX.is_match(content) {
+                    parser.extract_cost(content)?;
+                } else if at_root {
+                    return Err(ParseError::InvalidNodeStructure(
+                        "The plan does not start with a node".to_string(),
+                    ));
+                } else {
+                    continue; // A property of the current node.
+                }
+            }
+            if open_nodes.len() >= MAX_PLAN_DEPTH {
+                return Err(ParseError::MaxDepthExceeded(MAX_PLAN_DEPTH));
+            }
+            open_nodes.push(indent);
+        }
+        if open_nodes.is_empty() {
+            return Err(ParseError::EmptyInput);
+        }
+        Ok(())
+    }
+
     /// Main parsing dispatch method for QueryPlan enum
     pub fn parse_query_plan(
         &self,
@@ -1885,6 +1929,59 @@ mod tests {
         assert_eq!(actuals.actual_time_ms, None);
         assert_eq!(actuals.actual_rows, Some(7));
         assert_eq!(actuals.actual_loops, Some(1));
+    }
+
+    /// `check_text_plan` decides whether an execution counts, and the tree is
+    /// built much later, so the two must accept the same plans.
+    #[test]
+    fn check_accepts_exactly_the_plans_that_parse() {
+        const LINES: [&str; 12] = [
+            "Sort  (cost=1.00..2.00 rows=1 width=4)",
+            "  Sort Key: a",
+            "  ->  Hash Join  (cost=1.00..2.00 rows=1 width=4)",
+            "        Hash Cond: (a = b)",
+            "        ->  Seq Scan on t  (cost=0.00..1.00 rows=1 width=4)",
+            "\t        Filter: (note = '(cost=1.00..2.00 rows=1 width=4)')",
+            "              ->  Seq Scan on u  (cost=1.2.3..1.00 rows=1 width=4)",
+            "        ->  Seq Scan on v  (cost=0.00..1.00 rows=1 width=99999999999)",
+            "        ->  Seq Scan on w  (cost=0.00..1...0 rows=1 width=4)",
+            "        Filter: (note = '(cost=')",
+            "",
+            "\u{a0}\u{a0}->  Result  (cost=0.00..0.01 rows=1 width=4)",
+        ];
+        let parse = |text: &str| {
+            let lines: Vec<PlanLine> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(PlanLine::new)
+                .collect();
+            PlanParser::new().unwrap().parse_plan_from_lines(&lines)
+        };
+        let mut state = 7u64;
+        let (mut accepted, mut rejected) = (0, 0);
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..6 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                text.push_str(LINES[(state >> 33) as usize % LINES.len()]);
+                text.push('\n');
+            }
+            let ok = parse(&text).is_ok();
+            assert_eq!(PlanParser::check_text_plan(&text).is_ok(), ok, "{text}");
+            if ok { accepted += 1 } else { rejected += 1 }
+        }
+        assert!(accepted > 1000 && rejected > 1000, "{accepted} {rejected}");
+
+        for depth in [MAX_PLAN_DEPTH - 1, MAX_PLAN_DEPTH, MAX_PLAN_DEPTH + 1] {
+            let text: String = (0..depth)
+                .map(|level| format!("{:1$}{2}\n", "", level * 2, LINES[0]))
+                .collect();
+            let ok = depth <= MAX_PLAN_DEPTH;
+            assert_eq!(parse(&text).is_ok(), ok);
+            assert_eq!(PlanParser::check_text_plan(&text).is_ok(), ok);
+        }
     }
 
     #[test]

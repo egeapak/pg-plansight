@@ -8,7 +8,7 @@ use pg_plansight_core::analysis::{
 };
 use pg_plansight_core::ml::FeatureVector;
 use pg_plansight_core::{
-    latency_bucket_index, query_plan_from_capture, LogLinePrefix, PostgreSQLLogParser,
+    latency_bucket_index, plan_entry_from_capture, LogLinePrefix, PostgreSQLLogParser,
     ProcessedQuery, QueryGrouper, LATENCY_BUCKET_COUNT, UNKNOWN_DATABASE,
 };
 use std::collections::HashMap;
@@ -140,7 +140,7 @@ pub fn aggregate_log(
     }
 
     // Log mode carries no core queryId, so the side table is empty.
-    let qid_by_norm = HashMap::new();
+    let qid_by_fingerprint = HashMap::new();
     let processed = grouper.finish();
     let batch_total_duration_ms = batch_total_duration(processed.values());
     let engine = AnalysisEngineBuilder::new()
@@ -153,7 +153,7 @@ pub fn aggregate_log(
                 &parser,
                 &engine,
                 pq,
-                &qid_by_norm,
+                &qid_by_fingerprint,
                 slo_threshold_ms,
                 batch_total_duration_ms,
             );
@@ -167,25 +167,25 @@ pub fn aggregate_log(
 /// Reduce a batch of in-process captures (Phase 2b) to one [`StatRow`] per
 /// distinct fingerprint, using the same grouping/analysis as [`aggregate_log`].
 pub fn aggregate_captures(captures: Vec<Capture>, slo_threshold_ms: f64) -> Vec<StatRow> {
-    // Map normalized query → core queryId (any non-zero in the group). Keying on
-    // the normalized form (shared by all executions of a fingerprint) means the
+    // Map fingerprint → core queryId (any non-zero in the group). Keying on the
+    // fingerprint (shared by all executions of a group) means the
     // representative row gets the group's id even if its own execution recorded
     // id 0, and avoids threading the id through the core parser.
-    let mut qid_by_norm: HashMap<String, i64> = HashMap::new();
+    let mut qid_by_fingerprint: HashMap<String, i64> = HashMap::new();
     let mut grouper = QueryGrouper::new();
     for c in captures {
         let qid = c.query_id;
-        let Ok(plan) =
-            query_plan_from_capture(c.timestamp, c.duration_ms, c.query_text, &c.plan_text)
+        let Ok(entry) =
+            plan_entry_from_capture(c.timestamp, c.duration_ms, c.query_text, &c.plan_text)
         else {
             continue;
         };
         if qid != 0 {
-            qid_by_norm
-                .entry(plan.normalized_query.clone())
+            qid_by_fingerprint
+                .entry(grouper.fingerprint(&entry))
                 .or_insert(qid);
         }
-        grouper.fold(plan);
+        grouper.fold(entry);
     }
     if grouper.group_count() == 0 {
         return Vec::new();
@@ -203,7 +203,7 @@ pub fn aggregate_captures(captures: Vec<Capture>, slo_threshold_ms: f64) -> Vec<
                     parser,
                     &engine,
                     pq,
-                    &qid_by_norm,
+                    &qid_by_fingerprint,
                     slo_threshold_ms,
                     batch_total_duration_ms,
                 )
@@ -228,7 +228,7 @@ fn build_stat_row(
     parser: &PostgreSQLLogParser,
     engine: &AnalysisEngine,
     pq: ProcessedQuery,
-    qid_by_norm: &HashMap<String, i64>,
+    qid_by_fingerprint: &HashMap<String, i64>,
     slo_threshold_ms: f64,
     batch_total_duration_ms: f64,
 ) -> StatRow {
@@ -326,12 +326,11 @@ fn build_stat_row(
     window.sort_unstable_by(|a, b| a.minute_epoch.total_cmp(&b.minute_epoch));
 
     let representative_sql = pq.representative_plan.query_text().to_string();
-    let query_id = qid_by_norm
-        .get(&pq.representative_plan.normalized_query)
-        .copied();
+    let fingerprint = pq.fingerprint();
+    let query_id = qid_by_fingerprint.get(&fingerprint).copied();
 
     StatRow {
-        fingerprint: pq.fingerprint(),
+        fingerprint,
         database: pq.database().map(str::to_string),
         query_id,
         normalized_query: pq.representative_plan.normalized_query.clone(),

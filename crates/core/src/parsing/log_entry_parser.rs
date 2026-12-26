@@ -2,11 +2,10 @@
 //!
 //! Handles parsing of PostgreSQL log entries to extract plan information
 
-use crate::QueryPlan;
-use crate::parser_utils::{parse_duration_from_line, parse_timestamp};
-use crate::parsing::errors::{ParseError, ParseResult};
+use crate::parsing::errors::ParseError;
 use crate::parsing::format_detection::looks_like_json_start;
 use crate::parsing::plan_builders::{JsonLineOutcome, JsonPlanBuilder, QueryPlanBuilder};
+use crate::parsing::plan_entry::PlanEntry;
 use regex::Regex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,26 +24,26 @@ pub enum LogParsingState {
 
 impl LogParsingState {
     /// Reset the state with a new builder, returning any completed plan
-    pub fn reset_with_builder(&mut self, builder: QueryPlanBuilder) -> Option<QueryPlan> {
+    pub fn reset_with_builder(&mut self, builder: QueryPlanBuilder) -> Option<PlanEntry> {
         let old_state = std::mem::replace(self, LogParsingState::WaitingForQuery(builder));
         old_state.finalize_plan()
     }
 
     /// Finish parsing and return any completed plan
-    pub fn finish(&mut self) -> Option<QueryPlan> {
+    pub fn finish(&mut self) -> Option<PlanEntry> {
         let old_state = std::mem::replace(self, LogParsingState::None);
         old_state.finalize_plan()
     }
 
     /// Finalize the current state into a plan if possible. An entry that ends
     /// without a usable plan is reported, so that data loss is visible.
-    fn finalize_plan(self) -> Option<QueryPlan> {
+    fn finalize_plan(self) -> Option<PlanEntry> {
         let (timestamp, result) = match self {
             Self::ParsingTextPlan(QueryPlanBuilder::Text(builder)) => {
-                (builder.timestamp, builder.finalize())
+                (builder.timestamp, builder.finish())
             }
             Self::ParsingJsonPlan(QueryPlanBuilder::Json(builder), _) => {
-                (builder.timestamp, builder.finalize())
+                (builder.timestamp, builder.finish())
             }
             Self::ParsingQuery(QueryPlanBuilder::Untyped(builder))
             | Self::SkippingParameters(QueryPlanBuilder::Untyped(builder), _) => (
@@ -87,17 +86,11 @@ impl LogParsingState {
     }
 
     /// Advance the state machine by one **continuation** line (a line that is
-    /// not itself a timestamped log line). This is the single implementation of
-    /// the transitions between the states that collect an entry, shared by the streaming file parser
-    /// (`PostgreSQLLogParser`) and the line-at-a-time [`LogEntryParser`] used by
-    /// the in-database extension — so the two can no longer drift.
+    /// not itself a timestamped log line).
     ///
     /// `line_trimmed` is the line with its trailing newline removed (leading
     /// indentation is preserved for text-plan lines); `plan_regex` recognizes a
     /// text-plan node line. Callers must have already skipped blank lines.
-    /// A text-plan finalization error is returned in
-    /// [`ContinuationOutcome::error`] with the state reset to `None`, letting
-    /// each caller choose to propagate it or warn and continue.
     pub fn advance_continuation(
         self,
         line_trimmed: &str,
@@ -198,7 +191,6 @@ impl LogParsingState {
             JsonLineOutcome::Complete(plan) => ContinuationOutcome {
                 state: LogParsingState::None,
                 plan: Some(*plan),
-                error: None,
             },
             JsonLineOutcome::Incomplete => {
                 ContinuationOutcome::to(LogParsingState::ParsingJsonPlan(
@@ -218,25 +210,14 @@ impl LogParsingState {
     }
 
     /// Feed one line to a text-plan builder.
-    fn advance_text(typed_builder: QueryPlanBuilder, line_trimmed: &str) -> ContinuationOutcome {
-        let QueryPlanBuilder::Text(text_builder) = typed_builder else {
-            return ContinuationOutcome::to(LogParsingState::ParsingTextPlan(typed_builder));
-        };
-        match text_builder.add_line(line_trimmed) {
-            Ok((_, Some(plan))) => ContinuationOutcome {
-                state: LogParsingState::None,
-                plan: Some(plan),
-                error: None,
-            },
-            Ok((updated_builder, None)) => ContinuationOutcome::to(
-                LogParsingState::ParsingTextPlan(QueryPlanBuilder::Text(updated_builder)),
-            ),
-            Err(e) => ContinuationOutcome {
-                state: LogParsingState::None,
-                plan: None,
-                error: Some(e),
-            },
+    fn advance_text(
+        mut typed_builder: QueryPlanBuilder,
+        line_trimmed: &str,
+    ) -> ContinuationOutcome {
+        if let QueryPlanBuilder::Text(text_builder) = &mut typed_builder {
+            text_builder.push_line(line_trimmed);
         }
+        ContinuationOutcome::to(LogParsingState::ParsingTextPlan(typed_builder))
     }
 }
 
@@ -307,121 +288,16 @@ fn ends_inside_value(content: &str, open_before: bool) -> bool {
     open_before ^ (quotes % 2 == 1)
 }
 
-/// Outcome of [`LogParsingState::advance_continuation`]: the next state, any
-/// completed plan, and a text-plan finalization error (state is `None` then).
+/// Outcome of [`LogParsingState::advance_continuation`]: the next state and any
+/// completed plan.
 pub struct ContinuationOutcome {
     pub state: LogParsingState,
-    pub plan: Option<QueryPlan>,
-    pub error: Option<ParseError>,
+    pub plan: Option<PlanEntry>,
 }
 
 impl ContinuationOutcome {
-    /// A plain state transition with no completed plan and no error.
+    /// A plain state transition with no completed plan.
     fn to(state: LogParsingState) -> Self {
-        Self {
-            state,
-            plan: None,
-            error: None,
-        }
-    }
-}
-
-pub struct LogEntryParser {
-    log_line_regex: Regex,
-    duration_regex: Regex,
-    plan_regex: Regex,
-}
-
-impl LogEntryParser {
-    pub fn new() -> ParseResult<Self> {
-        Ok(Self {
-            log_line_regex: Regex::new(crate::parser_utils::LOG_LINE_PATTERN).map_err(|_| {
-                ParseError::RegexError {
-                    message: "Failed to compile log line regex".to_string(),
-                    pattern: crate::parser_utils::LOG_LINE_PATTERN.to_string(),
-                }
-            })?,
-            duration_regex: Regex::new(r"duration: ([\d.]+) ms\s+plan:\s*$").map_err(|_| {
-                ParseError::RegexError {
-                    message: "Failed to compile duration regex".to_string(),
-                    pattern: r"duration: ([\d.]+) ms\s+plan:\s*$".to_string(),
-                }
-            })?,
-            plan_regex: Regex::new(r"\(cost=[\d.]+\.\.[\d.]+\s+rows=\d+\s+width=\d+\)").map_err(
-                |_| ParseError::RegexError {
-                    message: "Failed to compile plan regex".to_string(),
-                    pattern: r"\(cost=[\d.]+\.\.[\d.]+\s+rows=\d+\s+width=\d+\)".to_string(),
-                },
-            )?,
-        })
-    }
-
-    /// Process a single log line and update the parsing state
-    pub fn process_line(
-        &self,
-        line: &str,
-        line_number: Option<usize>,
-        state: &mut LogParsingState,
-    ) -> ParseResult<Option<QueryPlan>> {
-        let line_trimmed = line.trim_end();
-
-        // Check if this is a timestamped log line
-        if let Some(captures) = self.log_line_regex.captures(line_trimmed) {
-            let timestamp_str = captures.get(1).unwrap().as_str();
-            let message = captures.get(2).unwrap().as_str();
-
-            // Check for "duration: X ms plan:" which starts auto_explain output
-            if let Some(duration) = parse_duration_from_line(message, &self.duration_regex) {
-                let timestamp =
-                    parse_timestamp(timestamp_str).map_err(|e| ParseError::LogParsingError {
-                        message: format!("Failed to parse timestamp: {}", e),
-                        line_number,
-                        line_content: line.to_string(),
-                    })?;
-
-                let new_builder = QueryPlanBuilder::new(timestamp, duration);
-                Ok(state.reset_with_builder(new_builder))
-            }
-            // Any other timestamped log line ends the current parsing
-            else {
-                Ok(state.finish())
-            }
-        } else {
-            // Handle continuation lines (lines that don't match the log format)
-            self.process_continuation_line(line_trimmed, line_number, state)
-        }
-    }
-
-    /// Process lines that are part of a plan (continuation lines) by delegating
-    /// to the shared [`LogParsingState::advance_continuation`], propagating any
-    /// text-plan error with this line's number and content.
-    fn process_continuation_line(
-        &self,
-        line: &str,
-        line_number: Option<usize>,
-        state: &mut LogParsingState,
-    ) -> ParseResult<Option<QueryPlan>> {
-        if line.trim().is_empty() {
-            return Ok(None);
-        }
-
-        let old_state = std::mem::replace(state, LogParsingState::None);
-        let outcome = old_state.advance_continuation(line, &self.plan_regex);
-        *state = outcome.state;
-
-        if let Some(e) = outcome.error {
-            return Err(ParseError::LogParsingError {
-                message: format!("Text plan parsing error: {}", e),
-                line_number,
-                line_content: line.to_string(),
-            });
-        }
-        Ok(outcome.plan)
-    }
-}
-
-impl Default for LogEntryParser {
-    fn default() -> Self {
-        Self::new().expect("Failed to create default LogEntryParser")
+        Self { state, plan: None }
     }
 }
