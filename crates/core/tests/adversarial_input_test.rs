@@ -125,3 +125,55 @@ fn huge_duration_value_does_not_panic() {
          Seq Scan on t  (cost=0.00..1.10 rows=10 width=4)\n";
     let _plans = parse_str(content);
 }
+
+/// Query text is untrusted, and every SQL analyzer builds a syntax tree from it.
+/// These shapes are cheap to write and used to overflow the stack, which aborts
+/// the CLI and the exporter, and restarts the whole server in the extension.
+/// The test aborts, not fails, if one of them gets through.
+#[test]
+fn deep_sql_does_not_overflow_the_stack() {
+    use pg_plansight_core::parser_utils::format_sql_query;
+    use pg_plansight_core::sql_analysis::{
+        AntiPatternAnalyzer, ComplexityAnalyzer, MetadataExtractor, normalize_query_enhanced,
+    };
+
+    // Counts on both sides of the guard's limits: the small ones are parsed and
+    // walked for real, the large ones must be refused.
+    for n in [10, 700, 1400, 5_000, 20_000, 400_000] {
+        for sql in [
+            format!("SELECT {}1", "1+".repeat(n)),
+            format!("SELECT * FROM t WHERE {}a=1", "a=1 OR ".repeat(n)),
+            format!("SELECT 1{}", "::int".repeat(n)),
+            format!("SELECT a{}", " IS NULL".repeat(n)),
+            format!("SELECT a, b{}", " UNION SELECT a, b".repeat(n)),
+            format!("SELECT * FROM t{}", " JOIN t".repeat(n)),
+            format!("SELECT * FROM t{}", " JOIN t AS on".repeat(n)),
+            format!("SELECT {}1{}", "(".repeat(n), ")".repeat(n)),
+        ] {
+            let normalized = normalize_query_enhanced(&sql).unwrap();
+            if n >= 5_000 {
+                assert!(!normalized.successful);
+                assert_eq!(normalized.normalized_sql, sql, "falls back to the raw text");
+            }
+            format_sql_query(&sql);
+            let _ = ComplexityAnalyzer::new().analyze(&sql);
+            let _ = MetadataExtractor::new().extract(&sql);
+            AntiPatternAnalyzer::new().analyze(&sql);
+        }
+    }
+}
+
+/// One oversized query must not cost the rest of the log.
+#[test]
+fn log_with_one_deep_query_keeps_the_other_plans() {
+    let entry = |sql: &str| {
+        format!(
+            "2025-06-25 00:03:51.601 UTC [1] LOG:  duration: 7.0 ms  plan:\n\
+             \tQuery Text: {sql}\n\
+             \tSeq Scan on t  (cost=0.00..1.10 rows=10 width=4)\n"
+        )
+    };
+    let deep = format!("SELECT * FROM t WHERE {}a=1", "a=1 OR ".repeat(100_000));
+    let plans = parse_str(&format!("{}{}", entry(&deep), entry("SELECT 1 FROM t")));
+    assert_eq!(plans.len(), 2);
+}
