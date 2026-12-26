@@ -194,6 +194,7 @@ fn hash_node_topology(node: &PlanNode, hasher: &mut Xxh3) {
         NodeType::Aggregate(AggregateType::GroupAggregate { .. }) => 21,
         NodeType::Aggregate(_) => 22,
         NodeType::Utility(UtilityType::Sort { .. }) => 30,
+        NodeType::Utility(UtilityType::Gather { .. }) => 31,
         NodeType::Utility(UtilityType::GatherMerge { .. }) => 32,
         NodeType::Utility(UtilityType::Limit { .. }) => 33,
         NodeType::Utility(UtilityType::Materialize) => 34,

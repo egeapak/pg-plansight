@@ -585,11 +585,17 @@ fn compute_node_self_cost(node: &PlanNode) -> f64 {
 #[inline]
 fn gather_workers_launched(node: &PlanNode) -> Option<u32> {
     let is_gather = match &node.node_type {
-        NodeType::Utility(UtilityType::GatherMerge {
-            workers_launched: Some(w),
-            ..
-        }) if *w > 0 => return Some(*w),
-        NodeType::Utility(UtilityType::GatherMerge { .. }) => true,
+        NodeType::Utility(
+            UtilityType::Gather {
+                workers_launched: Some(w),
+                ..
+            }
+            | UtilityType::GatherMerge {
+                workers_launched: Some(w),
+                ..
+            },
+        ) if *w > 0 => return Some(*w),
+        NodeType::Utility(UtilityType::Gather { .. } | UtilityType::GatherMerge { .. }) => true,
         NodeType::Unknown(name) => {
             name.eq_ignore_ascii_case("gather") || name.eq_ignore_ascii_case("gather merge")
         }

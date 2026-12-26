@@ -450,9 +450,10 @@ the 0.1.0 tables, so captures in that window are lost. The update:
   `metrics_window` table;
 - rewrites both tables under an exclusive lock, so expect it to take time on a large
   store;
-- runs the configuration check: warnings are printed, and an error-level finding
+- runs the configuration check and prints what it finds. An error-level finding
   (capture is on but cannot work, for example `plansight.database` points at another
-  database) aborts the update until the setting is fixed.
+  database) is printed as a `WARNING` and does not stop the update. Fix the setting,
+  then run `SELECT * FROM plansight_check();` again.
 
 The capture defaults changed in 0.2.0 — `plansight.min_duration_ms` is now `1`
 (was `0`) and `plansight.sample_rate` is `0.8` (was `1.0`). Set both explicitly

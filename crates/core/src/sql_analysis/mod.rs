@@ -12,6 +12,7 @@ pub mod complexity;
 pub(crate) mod guarded_parse;
 pub mod metadata;
 pub mod normalization;
+pub mod redaction;
 pub mod regression;
 #[cfg(feature = "regression-analysis")]
 pub mod statistics;
@@ -35,6 +36,8 @@ pub use metadata::{
     AccessPattern, ColumnReference, ExecutionPattern, FunctionReference, MetadataExtractor,
     PerformanceHint, QueryClassification, QueryMetadata, QueryOperation, TableReference,
 };
+
+pub use redaction::{redact_metadata, redact_sql};
 
 pub use regression::{
     BasicRegressionEngine, MetricRegression, PerformanceDataPoint, PerformanceMetric,

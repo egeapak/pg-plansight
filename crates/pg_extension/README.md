@@ -165,6 +165,8 @@ Every table, view, and column — with example rows — is documented in
 - `plansight_fingerprint(text) -> text` — the grouping id of a statement, as
   stored in `plansight.statements.fingerprint`, reported by the CLI export as
   `query_hash` and used by the exporter as `normalized_query_hash`.
+  `PUBLIC` cannot execute `plansight_format` or `plansight_fingerprint`. To let a role use
+  them, run `GRANT EXECUTE ON FUNCTION plansight_format(text), plansight_fingerprint(text) TO <role>;`
 - `plansight_reset()` — discard all accumulated statistics.
 - `plansight_check()` — **configuration doctor**. Returns `(severity, code, category,
   message)` rows (`code` is a stable id such as `database.mismatch`) flagging inconsistencies: capture mode set but the library isn't
@@ -173,8 +175,8 @@ Every table, view, and column — with example rows — is documented in
   installed in a different database than `plansight.database`; `synchronous=on` or
   `sample_rate=0`; `sample_by=query_id` without a core queryId; ring overflow.
   `SELECT * FROM plansight_check();` The same check runs at `CREATE EXTENSION` and
-  `ALTER EXTENSION UPDATE`: warnings and info reach the client as `WARNING` /
-  `NOTICE`, and an `error` row aborts the statement with the list of problems.
+  `ALTER EXTENSION UPDATE`: errors and warnings reach the client as `WARNING`
+  and info as `NOTICE`. The statement continues.
 - `plansight_capture_stats()` also reports the extension's **own per-query
   overhead** — `overhead_calls` and `overhead_{mean,min,max,stddev}_us`, the
   microseconds it adds at `ExecutorEnd` (render + ring push / sync persist) — so

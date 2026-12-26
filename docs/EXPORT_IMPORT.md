@@ -37,7 +37,7 @@ Options that you can add to `--export`:
 |--------|--------|
 | `--since`, `--until` | Use only a part of the log, for example `--since 2h` |
 | `--log-line-prefix <FORMAT>` | The server's `log_line_prefix`. Include `%d` to keep queries from different databases apart |
-| `--redact` | Leave out the original SQL, the plan text and host details. Statistics, fingerprints and the normalized SQL (with `?` or `$1` in place of values) stay |
+| `--redact` | Leave out the original SQL, the plan text and host details. Statistics, fingerprints and the normalized SQL stay. In that SQL, `$1`, `'?'` or `0` replaces each value and each column number. SQL that cannot be parsed is left out |
 | `--no-executions` | Bundle only: leave out `executions.parquet`, for a smaller bundle |
 | `--include-plan-nodes` | Bundle only: add `plan_nodes.parquet`, with one row per plan node |
 

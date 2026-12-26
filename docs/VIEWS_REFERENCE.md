@@ -27,7 +27,7 @@ below derive from it.
 | `database` | `text` **PK** part | Database the statement ran in: `current_database()` for hook capture; for log ingest the `%d` of the server's `log_line_prefix`, or `unknown` when the prefix has no `%d`. Rows upgraded from 0.1.0 get `current_database()`, or `unknown` when `capture_mode` is `log`. Appears second-to-last in the column list (before `latency_buckets`). |
 | `query_id` | `bigint` | Core `compute_query_id` of the representative execution, to join `pg_stat_statements`. `NULL` on PG12/PG13, when `compute_query_id` is off, or for log-mode ingest. Meaningful only within the DB that produced the representative plan (queryId embeds relation OIDs). |
 | `normalized_query` | `text` | Query with literals parameterized (`id = $1`). |
-| `representative_sql` | `text` | The slowest-seen example query, raw. Pretty form is derived on demand via `plansight_format()`. |
+| `representative_sql` | `text` | The slowest-seen example query, raw. Pretty form is derived on demand via `plansight_format()` (needs `EXECUTE`, which `PUBLIC` does not have). |
 | `representative_plan` | `text` | Raw `EXPLAIN` text of the slowest-seen execution. Empty for stats-only (`capture_plan=off`) captures. |
 | `calls` | `bigint` | Cumulative count of **captured** executions (additive). With `sample_rate<1` this is the sampled count, not the true total. |
 | `total_time_ms` | `double precision` | Sum of captured durations (additive). |
@@ -88,6 +88,8 @@ restarts never double-count.
 | `log_path` | `text` **PK** | Absolute path of the tailed log file. |
 | `byte_offset` | `bigint` | Bytes consumed so far. |
 | `updated_at` | `timestamptz` | Last advance. |
+| `attempt_end` | `bigint` | Set while the worker parses, `NULL` otherwise: the end offset of the chunk it is working on. A worker that starts and finds a value knows that the previous one died there, and reads that chunk again one entry at a time. |
+| `attempt_entry_end` | `bigint` | Set as well while the worker parses a single entry: the end offset of that entry. If the worker dies there, the next one skips the entry and logs a `WARNING`. |
 
 ```
             log_path                  | byte_offset |        updated_at
@@ -402,8 +404,8 @@ Returns one `(severity, code, category, message)` row per detected issue (or a
 single `ok` row when none); `code` is a stable id such as `database.mismatch`.
 Severity is `error` (capture won't work), `warning` (works, but likely not as
 intended), `info` (a benign interaction), or `ok`. The check also runs at
-`CREATE EXTENSION` and `ALTER EXTENSION UPDATE`: warnings and info become
-`WARNING` / `NOTICE`, and any `error` row aborts the statement.
+`CREATE EXTENSION` and `ALTER EXTENSION UPDATE`: errors and warnings become
+`WARNING`, info becomes `NOTICE`, and the statement continues.
 
 Every check it performs:
 

@@ -28,6 +28,8 @@ comparison link at the bottom of this file when you promote a section.
 - TUI: `?` opens a help screen, `w` saves the SQL and the plan to a file, and `Tab` selects
   the pane to scroll in the detail view. Copying works over SSH in terminals that support
   OSC 52. (#87)
+- Extension settings `plansight.max_statements` and `plansight.histogram_retention_days` limit
+  the stored statistics. Both are `0` by default, which means no limit. (#98)
 - `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
 
 ### Changed
@@ -54,6 +56,8 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90)
+- Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
+  `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
   corrected setup steps for the extension. (#85)
 
@@ -64,9 +68,18 @@ comparison link at the bottom of this file when you promote a section.
 - The extension's background worker no longer restarts the server again and again when a log
   entry crashes it: it skips that entry. An SQL error no longer ends the worker, and it reads
   at most 8 MiB of the log at a time. (#92)
+- When the extension's capture ring is full, queries skip the plan capture and its cost. The
+  worker empties the ring earlier, and does not capture its own statements. (#98)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90)
+- Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
+  startup costs on healthy plans. The severity of inefficient filters is correct inside loops
+  and parallel workers, which can add findings. (#96)
 - Error messages of the CLI include the cause. (#87)
+- Importing a redacted file keeps the original query fingerprints. Before, every
+  query without text got the same one. (#91)
+- Exports store when the slowest execution ran (`plan_timestamp`). Before, an
+  imported plan showed the time of the last execution. (#91)
 
 ### Security
 
@@ -76,9 +89,17 @@ comparison link at the bottom of this file when you promote a section.
   `UNION` chain, or many joins without a condition overflowed the stack. In the
   extension, any role could restart the whole server this way, and one such query
   in the log crashed the CLI, the exporter and the log-mode worker. Statements over
-  256 KiB, 1,500 chained operators, 200 joins, or 16 joins without a condition are
+  256 KiB, 1,500 chained operators, 100 joins, or 16 joins without a condition are
   now treated as SQL that does not parse: they are grouped by their exact text.
   The fingerprint of such a statement can change. (#86)
+- **`--redact` no longer leaves literal values in the output.** It kept values from
+  statements that do not parse, from statements with more literals than the
+  parameter limit, and from forms such as `DATE '...'`. Parquet bundles also kept
+  the constants of join conditions in the query metadata. Check redacted files that
+  you shared before. Redaction now checks every token: a remaining string becomes
+  `'?'`, a remaining number becomes `0`, and text that does not parse is dropped. (#91)
+- **Bundles from other people are checked.** A `manifest.json` can no longer name a
+  file outside the bundle, or abort the CLI with a wrong row count. (#91)
 
 ## [0.3.0] - 2026-12-20
 
