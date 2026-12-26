@@ -17,6 +17,13 @@ fn resolve_from(argument: Option<String>, env: Option<String>) -> Result<String>
     }
 }
 
+/// The warning for a connection that can be unencrypted. An invalid string gives
+/// none, because connecting reports what is wrong with it.
+pub fn plaintext_warning(dsn: &str) -> Option<String> {
+    let config = pg_plansight_pg_client::connection_config(dsn).ok()?;
+    pg_plansight_pg_client::plaintext_warning(&config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
