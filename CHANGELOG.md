@@ -42,6 +42,18 @@ comparison link at the bottom of this file when you promote a section.
 
 ### Changed
 
+- **Some query fingerprints change.** Normalization grouped some statements wrongly:
+  - `DATE '...'`, `TIMESTAMP '...'`, dollar-quoted, bit, hex, national and Unicode
+    strings are now replaced, so one statement no longer makes one group per value.
+  - Column numbers in `ORDER BY`, `GROUP BY` and `DISTINCT ON` are kept, so
+    `ORDER BY 1` and `ORDER BY 2` are two groups.
+  - New placeholders start after the highest `$n` of the statement.
+  - `-5` is one literal, so `x > -5` and `x > 5` are one group.
+
+  Only statements with one of these forms get a new fingerprint. For them, the
+  extension tables and the exporter start a new row or series next to the old one,
+  and a `diff` against an older file shows one removed and one new query. Existing
+  data is not converted.
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each.
 
