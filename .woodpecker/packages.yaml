@@ -43,7 +43,18 @@ steps:
       CROSS_CONTAINER_IN_CONTAINER: "true"
     commands:
       - apt-get update -qq && apt-get install -y -qq --no-install-recommends docker.io binutils dpkg-dev rpm jq >/dev/null
-      - curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+      # Pinned and checked: this container has the Docker socket, and its output is
+      # what the release step uploads.
+      - |
+        arch=$(uname -m)
+        case "$arch" in
+          x86_64) sum=de50c507b1af1c336d4d2f509af572a432a635d5555168d9990648a537ad4e1a ;;
+          aarch64) sum=73c7779ddadec62e9186622613e2ac6c3afa5501b7dfbbefe06c095e053a54b9 ;;
+          *) echo "no cargo-binstall checksum for $arch" >&2; exit 1 ;;
+        esac
+        curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/binstall.tgz "https://github.com/cargo-bins/cargo-binstall/releases/download/v1.31.0/cargo-binstall-$arch-unknown-linux-musl.tgz"
+        echo "$sum  /tmp/binstall.tgz" | sha256sum -c -
+        tar xzf /tmp/binstall.tgz -C /usr/local/cargo/bin cargo-binstall
       - cargo binstall -y --locked cargo-deb cargo-generate-rpm@0.19.0 just
       # From git, not the 0.2.5 release: Cross.toml pins `:main` images (musl
       # 1.2.3), built for this revision. Keep in step with CROSS_REV in

@@ -2,8 +2,15 @@
 
 Every knob is a `plansight.*` GUC. Most are **`Suset`** (superuser-settable per
 session — `SET plansight.x = …`) and reloadable on `SIGHUP`; a few that the
-background worker reads once are **`Sighup`**. Defaults preserve current
-behavior, so an upgrade changes nothing until you opt in.
+background worker uses are **`Sighup`** (set them in `postgresql.conf` or with
+`ALTER SYSTEM`).
+
+Nothing is captured until you set `capture_mode`. After that, the defaults do not
+capture everything: executions faster than 1 ms are skipped (`min_duration_ms`), and
+80% of the rest are captured (`sample_rate`). `calls` and the total times count
+captured executions only. Version 0.1.0 captured everything by default, so if you
+upgrade from it and want that behavior, set `min_duration_ms = 0` and
+`sample_rate = 1.0`.
 
 For the measured cost of each knob see [`PGRX_BENCHMARKS.md`](PGRX_BENCHMARKS.md);
 for the SQL tables/views/columns these feed (with example rows) see
@@ -21,7 +28,12 @@ and [`crates/exporter/README.md`](../crates/exporter/README.md).
 |-------|---------|
 | `off` (default) | no automatic capture; manual `plansight_ingest()` still works |
 | `log` | tail an `auto_explain` text log (`plansight.log_path`); cost is auto_explain's, in a separate process |
-| `hook` | in-process executor hooks render the plan into a shared-memory ring, drained by the worker off the hot path |
+| `hook` | in-process executor hooks render the plan into a shared-memory ring, drained by the worker off the hot path. Stores only the queries that run in `plansight.database` |
+
+`hook` mode covers **one database per cluster**. Captures from other databases are
+dropped, and the server log gets a warning ("dropped N hook capture(s) from other
+databases"). `log` mode covers every database that writes to the log, and labels each
+query with its database when `log_line_prefix` contains `%d`.
 
 The knobs below apply to **`hook`** mode.
 
@@ -30,7 +42,7 @@ The knobs below apply to **`hook`** mode.
 | GUC | Type / range | Default | Ctx | Purpose |
 |-----|--------------|---------|-----|---------|
 | `capture_mode` | `off`/`log`/`hook` | `off` | Suset | capture source (above) |
-| `database` | string | `postgres` | Sighup | DB the worker writes to (must have the extension); read once at worker start |
+| `database` | string | `postgres` | Sighup | DB the worker writes to (must have the extension). In `hook` mode it is also the only DB that is captured, so set it to your application's database. Read once at worker start, so a change needs a restart |
 | `log_path` | string | — | Sighup | auto_explain log file to tail (`log` mode) |
 | `flush_interval` | int 1–3600 s | `10` | Sighup | seconds between worker drains |
 | `metrics_window_minutes` | int 1–1440 | `15` | Sighup | rolling window length for `plansight.metrics_recent` (backed by `plansight.metrics_window`) |
@@ -49,6 +61,7 @@ The knobs below apply to **`hook`** mode.
 | `track_nested` | bool | `off` | Suset | also capture queries nested in functions/triggers (default: top-level only, like pg_stat_statements) |
 | `synchronous` | bool | `off` | Suset | UPSERT inline instead of via the ring — deterministic; **tests/debug only**, heavy on the hot path |
 | `profile` | bool | `off` | Suset | accumulate per-phase hot-path timings for `plansight_capture_timings()` |
+| `drift_enabled` | bool | `on` | Sighup | score how far each query moves from its own baseline (since 0.3.0, see [Drift detection](#drift-detection)) |
 
 ## Sampling: `sample_rate` × `sample_by`
 
@@ -82,7 +95,45 @@ plansight.track_settings = off          # ~3.6 µs/render
 plansight.track_costs    = off
 ```
 
-## New in this release
+## Drift detection
+
+Since 0.3.0, the worker keeps a small model per `(fingerprint, database)`. The model
+learns the normal latency, row counts and plan shape of that query, and gives each new
+batch of captures a score for how unusual it is. The scores are in
+`plansight.query_drift`, and `plansight.drifting_queries` ranks them:
+
+```sql
+SELECT normalized_query, drift_score, top_feature, n_updates
+FROM   plansight.drifting_queries
+LIMIT  10;
+```
+
+- The score goes from 0 (normal) to 1 (far from the baseline). It stays 0 until a query
+  has 32 updates.
+- If a change lasts, the model accepts it as the new baseline after about 48 updates, and
+  the score goes down again.
+- The work runs in the background worker, not in your queries. The exception is
+  `synchronous = on`, which adds a model read and write to each captured query.
+- To turn it off, set `plansight.drift_enabled = off` and reload. Existing scores stay
+  in the table.
+
+The columns are described in
+[VIEWS_REFERENCE.md](VIEWS_REFERENCE.md#plansightdrifting_queries).
+
+The exporter has its own drift scores, from the logs it reads. They are on by default
+and use these settings in its `config.toml`:
+
+```toml
+[drift]
+enabled = true
+warmup_samples = 32      # updates before a score is published
+learning_rate = 0.015
+```
+
+It publishes `<namespace>_query_drift_score` and
+`<namespace>_query_drift_feature_id`.
+
+## Notes on the capture options
 
 - **`capture_plan = off` (stats-only)** — skips the EXPLAIN render *and* all
   per-node instrumentation; records `calls`/timing with an empty plan and no plan
