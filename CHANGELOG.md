@@ -60,8 +60,28 @@ comparison link at the bottom of this file when you promote a section.
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
 - The regression analysis of a query with many executions is much faster: 30,000 executions
   take 14 ms, before 3.9 s. The results are the same. (#110)
+- **Some query fingerprints change.** Normalization grouped some statements wrongly:
+  - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
+    `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
+    They now share a group with the `'...'::type` form.
+  - Dollar-quoted, bit, hex, national and Unicode strings are replaced, so one
+    statement no longer makes one group per value.
+  - Column numbers in `ORDER BY`, `GROUP BY` and `DISTINCT ON` are kept, so
+    `ORDER BY 1` and `ORDER BY 2` are two groups. The other placeholders of such a
+    statement get new numbers: `GROUP BY 1 LIMIT 5` ends in `LIMIT $1`, not `$2`.
+  - New placeholders start after the highest `$n` of the statement.
+  - A signed number is one literal everywhere, so `x > -5` and `x > 5` are one
+    group. This includes `LIMIT -1`, `arr[-1]`, `SET x = -1` and `(-5)::int`.
+  - The body of `CREATE FUNCTION` is kept, also when it is in single quotes.
+
+  Only statements with one of these forms get a new fingerprint. For them, the
+  extension tables and the exporter start a new row or series next to the old one,
+  and a `diff` against an older file shows one removed and one new query. Existing
+  data is not converted. (#97)
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
+- Library: `LiteralInfo.position` is the number of the placeholder, not the count of
+  literals. (#97)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
   corrected setup steps for the extension. (#85)
 
