@@ -24,6 +24,10 @@ comparison link at the bottom of this file when you promote a section.
 - The exporter's PostgreSQL connection accepts `sslrootcert` for a private CA and
   `sslmode=verify-ca` / `verify-full`, reads `PGPASSWORD` when the DSN has no password,
   and warns when a remote connection may be unencrypted. (#84)
+- TUI: `?` opens a help screen, `w` saves the SQL and the plan to a file, and `Tab` selects
+  the pane to scroll in the detail view. Copying works over SSH in terminals that support
+  OSC 52. (#87)
+- `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
 
 ### Changed
 
@@ -35,6 +39,16 @@ comparison link at the bottom of this file when you promote a section.
 - Exporter `check-config` rejects a backend that the build does not include, and an
   `opentelemetry` backend without its section. `daemon` without `--config` logs the
   defaults in use. (#84)
+- **`--export` exits non-zero when it cannot read a path.** It still exports the files that
+  it can read. It writes nothing when no file looks like a PostgreSQL log. A log without
+  plans gives a warning and exit code 0. (#87)
+- The TUI shows read errors and the reason for an empty result, stacks its panes below 120
+  columns, and shows measured time, rows and loops for each plan node. (#87)
+- SQL over fixed limits (256 KiB of text, or very long chains of operators or joins) is not
+  parsed. It is grouped by its exact text, so its fingerprint can change. (#86)
+- Text and JSON plans give the same node types and findings. The plan shape hash changes for
+  the affected plans, so drift detection can report one plan change per query after the
+  upgrade. (#89)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
   corrected setup steps for the extension. (#85)
 
@@ -42,6 +56,9 @@ comparison link at the bottom of this file when you promote a section.
 
 - Extension `hook` mode no longer makes parallel queries fail with
   `could not find key ... in shm TOC`. (#83)
+- A very long SQL statement no longer overflows the stack. Before, it could stop the CLI, the
+  exporter, or the whole PostgreSQL server through `plansight_fingerprint()`. (#86)
+- Error messages of the CLI include the cause. (#87)
 
 ## [0.3.0] - 2026-12-20
 
