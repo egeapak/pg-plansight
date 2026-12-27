@@ -142,7 +142,7 @@ pub trait PlanSink {
 struct PlanCollector {
     plans: Vec<QueryPlan>,
     /// The first plan of each query text. A log repeats the same texts, and
-    /// normalizing one costs more than the rest of the work for a plan.
+    /// parsing one as SQL costs more than the rest of the work for a plan.
     first_with_text: HashMap<u64, usize>,
 }
 
@@ -152,9 +152,11 @@ impl PlanSink for PlanCollector {
         let known = self
             .first_with_text
             .get(&text_hash)
-            .map(|&first| self.plans[first].normalized_query.clone());
+            .map(|&first| &self.plans[first]);
         let is_new = known.is_none();
-        match entry.build(known) {
+        let normalized = known.map(|plan| plan.normalized_query.clone());
+        let formatted = known.map(|plan| plan.formatted_query.clone());
+        match entry.build(normalized, formatted) {
             Ok(plan) => {
                 if is_new {
                     self.first_with_text.insert(text_hash, self.plans.len());
