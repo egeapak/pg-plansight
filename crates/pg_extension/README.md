@@ -137,6 +137,11 @@ The worker tracks a durable byte offset (`plansight.ingest_offset`) so restarts
 never double-count, and reuses the exact Phase 1 aggregation, so auto-captured
 rows carry the same full analysis.
 
+The worker reads time zone abbreviations in the log with PostgreSQL's default meaning: `CST` is
+US Central Time, `IST` is India and `BST` is British Summer Time. There is no setting to change
+this. If your server means another zone, set `log_timezone = 'UTC'` on the server. Otherwise the
+stored times are wrong by some hours.
+
 ### Limit the stored statistics
 
 Two settings limit the tables in both modes. The worker applies them about once a minute,

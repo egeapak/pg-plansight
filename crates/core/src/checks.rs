@@ -4,6 +4,7 @@
 //! findings capped at [`Severity::Warn`], so a foreign problem never blocks it.
 
 use crate::log_line_prefix::LogLinePrefix;
+use crate::parser_utils::TimezoneResolver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -81,6 +82,35 @@ pub fn check_log_line_prefix(format: &str) -> Vec<Finding> {
     }
 }
 
+/// Another offset for `UTC` or `GMT` is usually a mistake. It stays a warning
+/// because a server with the POSIX zone `log_timezone = 'UTC+3'` really writes
+/// local time marked `UTC`.
+pub fn check_log_timezone(timezone: &TimezoneResolver) -> Vec<Finding> {
+    timezone
+        .shifted_utc_names()
+        .into_iter()
+        .map(|(name, seconds)| {
+            let offset = |sign: char| {
+                let minutes = seconds.abs() / 60;
+                format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+            };
+            // POSIX zones count west of UTC, so their sign is the opposite.
+            let (sign, posix_sign) = if seconds < 0 { ('-', '+') } else { ('+', '-') };
+            let (offset, posix) = (offset(sign), offset(posix_sign));
+            Finding::new(
+                Severity::Warn,
+                "log_timezone.shifted_utc",
+                "log_timezone",
+                format!(
+                    "the log time zone option reads times marked {name} as {offset}, not as \
+                     +00:00. This is only right if the server has log_timezone = '{name}{posix}' \
+                     (such a setting has the opposite sign)."
+                ),
+            )
+        })
+        .collect()
+}
+
 /// The `auto_explain` settings plansight depends on when reading plans from the log.
 #[derive(Debug, Clone, Default)]
 pub struct AutoExplainSettings {
@@ -136,6 +166,21 @@ mod tests {
         assert_eq!(finding.severity, Severity::Warn);
         let low = Finding::new(Severity::Info, "x", "c", "m").capped(Severity::Warn);
         assert_eq!(low.severity, Severity::Info);
+    }
+
+    #[test]
+    fn shifted_utc_warns() {
+        let check = |value: &str| check_log_timezone(&value.parse().unwrap());
+        assert!(check("GMT=+00:00,IST=+01:00").is_empty());
+        assert!(check("CST=+08:00").is_empty());
+        let findings = check("utc=-03:00,CST=+08:00,GMT=+02:00");
+        assert_eq!(findings.len(), 2);
+        assert_eq!(highest(&findings), Some(Severity::Warn));
+        assert!(findings[0].message.contains("marked GMT as +02:00"));
+        assert!(findings[0].message.contains("'GMT-02:00'"));
+        assert!(findings[1].message.contains("marked UTC as -03:00"));
+        assert!(findings[1].message.contains("'UTC+03:00'"));
+        assert_eq!(check("UCT=+05:30").len(), 1);
     }
 
     #[test]

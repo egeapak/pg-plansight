@@ -8,7 +8,7 @@ use pg_plansight::log_inputs::{LogInputs, NoPlansReason};
 use pg_plansight::pg_bridge::{PullOptions, archive_history, pull_snapshot};
 use pg_plansight::train::{TrainArgs, run_train};
 use pg_plansight::ui::{App, LlmConfig};
-use pg_plansight_core::checks::{Severity, check_log_line_prefix, highest};
+use pg_plansight_core::checks::{Severity, check_log_line_prefix, check_log_timezone, highest};
 use pg_plansight_core::{
     DEFAULT_LOG_LINE_PREFIX, DateFilter, LogFormat, LogLinePrefix, TimezoneResolver,
     parse_relative_date,
@@ -147,7 +147,7 @@ struct Cli {
     #[arg(
         long,
         value_name = "NAME=OFFSET",
-        conflicts_with = "import",
+        conflicts_with_all = ["import", "pg_dsn"],
         help = "Meaning of a time zone abbreviation in the log, e.g. CST=+08:00 for China. Without \
                 it, CST is US Central Time, IST is India and BST is British Summer Time. Separate \
                 several with commas."
@@ -159,7 +159,8 @@ struct Cli {
         requires = "export",
         help = "Omit query text and plan text from the export. Query text and plan text both \
                 embed literal values (emails, tokens, IDs); use this when the export leaves \
-                the host. Statistics and fingerprints are retained."
+                the host. Databases are renamed to database_1, database_2 and so on. Statistics \
+                and fingerprints are retained."
     )]
     redact: bool,
 
@@ -296,7 +297,7 @@ enum Commands {
         /// Only statements first seen at or before this time (e.g., 1h, 2024-01-01T15:00:00)
         #[arg(long, value_parser = parse_date_arg)]
         until: Option<DateTime<Utc>>,
-        /// Omit raw query text, plan text, and host metadata
+        /// Omit raw query text, plan text, host metadata and database names
         #[arg(long)]
         redact: bool,
     },
@@ -316,7 +317,7 @@ enum Commands {
         /// Also archive and prune inactive statements whose last_seen is older than this time
         #[arg(long, value_parser = parse_date_arg)]
         prune_inactive_statements: Option<DateTime<Utc>>,
-        /// Omit raw query text and plan text from the archive
+        /// Omit raw query text, plan text and database names from the archive
         #[arg(long)]
         redact: bool,
         /// Write and verify the Parquet archive without deleting rows from PostgreSQL
@@ -694,7 +695,10 @@ async fn run() -> io::Result<()> {
 
     let mut warnings = Vec::new();
     let log_line_prefix = if cli.import.is_none() {
-        let findings = check_log_line_prefix(&cli.log_line_prefix);
+        let mut findings = check_log_line_prefix(&cli.log_line_prefix);
+        if let Some(timezone) = &cli.log_timezone {
+            findings.extend(check_log_timezone(timezone));
+        }
         let invalid = highest(&findings) == Some(Severity::Error);
         for finding in findings {
             if invalid || cli.export.is_some() {
