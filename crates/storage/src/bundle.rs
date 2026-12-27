@@ -28,17 +28,14 @@ use parquet::schema::types::ColumnPath;
 use pg_plansight_core::analysis::engine::EngineResult;
 use pg_plansight_core::analysis::{AnalysisContext, CombinedAnalysisResult, Severity};
 use pg_plansight_core::models::PlanSourceFormat;
-use pg_plansight_core::parsing::{
-    JsonPlanParser, ParseMetadata, PlanFactory, PlanParserCore, TextPlanBuilder,
-};
 use pg_plansight_core::sql_analysis::{
     QueryMetadata, database_aliases, redact_metadata, redact_normalized_sql,
 };
 use pg_plansight_core::{
     AnalysisExport, AnalysisPeriod, ExecutionRecord, ExportedPlanFormat, HourlyMetrics,
-    LATENCY_BUCKET_COUNT, NodeType, ParsedPlan, PerformancePercentiles, PlanCost, PlanNode,
-    PlanProperties, PlanSource, ProcessedQuery, QueryGroupStatistics, QueryPlan, format_sql_query,
-    grouping::group_key, latency_bucket_index,
+    LATENCY_BUCKET_COUNT, NodeType, ParsedPlan, PerformancePercentiles, PlanCost, PlanEntry,
+    PlanNode, PlanProperties, PlanSource, ProcessedQuery, QueryGroupStatistics, QueryPlan,
+    format_sql_query, grouping::group_key, latency_bucket_index,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -404,38 +401,27 @@ impl StatementRecord {
                 "(plan not captured)",
             )
         } else {
-            let parse_result = if is_json {
-                let metadata = ParseMetadata::new(
-                    plan_timestamp,
-                    self.max_duration_ms,
-                    original_query.clone(),
-                );
-                PlanParserCore::parse(&JsonPlanParser::new(), &raw_plan, metadata).and_then(
-                    |parsed| {
-                        PlanFactory::create_query_plan_from_parsed(
-                            plan_timestamp,
-                            self.max_duration_ms,
-                            original_query.clone(),
-                            raw_plan.clone(),
-                            parsed,
-                        )
-                    },
-                )
+            let format = if is_json {
+                PlanSourceFormat::Json
             } else {
-                TextPlanBuilder {
-                    timestamp: plan_timestamp,
-                    duration_ms: self.max_duration_ms,
-                    query_text: original_query.clone(),
-                    plan_text: raw_plan.clone(),
-                }
-                .finish()
-                .and_then(|entry| entry.into_query_plan())
+                PlanSourceFormat::Text
             };
+            let parse_result = PlanEntry::from_stored(
+                plan_timestamp,
+                self.max_duration_ms,
+                original_query.clone(),
+                format,
+                raw_plan.clone(),
+            )
+            .and_then(|entry| {
+                entry.build(
+                    Some(normalized_query.clone()),
+                    Some(formatted_query.clone()),
+                )
+            });
 
             match parse_result {
                 Ok(mut plan) => {
-                    plan.normalized_query = normalized_query;
-                    plan.formatted_query = formatted_query;
                     plan.database = self.database.as_deref().map(Arc::from);
                     if plan.parsed.planning_time_ms.is_none() {
                         plan.parsed.planning_time_ms = self.planning_time_ms;

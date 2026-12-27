@@ -391,28 +391,16 @@ mod tests {
     fn test_query_plan_enum_interface() {
         let now = Utc::now();
 
-        // Test TextPlan variant using new parsing architecture
-        use crate::parsing::{ParseMetadata, PlanFactory, PlanParserCore, TextPlanParser};
-
         let plan_text = r#"Index Scan using "PK_VentilatorHourlyCaches" on "Shared"."VentilatorHourlyCaches" v  (cost=0.42..851.21 rows=822 width=16)
   Output: "AcceptanceId", "MeasuredDate", "VentilatorId""#;
-        let metadata = ParseMetadata::new(
-            now,
-            3680.828,
-            "SELECT v.AcceptanceId, v.MeasuredDate, v.VentilatorId FROM VentilatorHourlyCaches v"
-                .to_string(),
-        );
-        let parser = TextPlanParser::new().unwrap();
-        let parsed_result = parser.parse(plan_text, metadata).unwrap();
-
-        let text_plan = PlanFactory::create_query_plan_from_parsed(
+        let text_plan = crate::PlanEntry::from_text(
             now,
             3680.828,
             "SELECT v.AcceptanceId, v.MeasuredDate, v.VentilatorId FROM VentilatorHourlyCaches v"
                 .to_string(),
             plan_text.to_string(),
-            parsed_result,
         )
+        .and_then(crate::PlanEntry::into_query_plan)
         .unwrap();
         assert!(text_plan.is_text_plan());
         assert!(!text_plan.is_json_plan());

@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::fs;
 #[cfg(feature = "file-io")]
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use crate::PlanLine;
 use crate::models::{HourlyMetrics, PerformancePercentiles};
@@ -17,7 +18,6 @@ pub struct RegexPatterns {
     pub log_line_regex: Regex,
     pub duration_regex: Regex,
     pub plan_regex: Regex,
-    pub placeholder_regex: Regex,
 }
 
 /// Matches the timestamp a `%m` or `%t` log_line_prefix puts first on the
@@ -27,6 +27,14 @@ pub struct RegexPatterns {
 /// remains the message for all existing callers; parse_timestamp() consumes
 /// the zone.
 pub(crate) const LOG_LINE_PATTERN: &str = r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?: (?:[A-Z]{2,5}|[+-]\d{2}(?::?\d{2})?))?)(.*)";
+
+static LOG_LINE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(LOG_LINE_PATTERN).unwrap());
+
+static DURATION_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"duration: ([\d.]+) ms\s+plan:\s*$").unwrap());
+
+static RELATIVE_DATE_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d+)([smhdw])$").unwrap());
 
 /// Cheap byte-level check for a `YYYY-MM-DD HH:MM:SS` line prefix — the shape
 /// every `%m`/`%t`-prefixed PostgreSQL log line starts with. Used by the
@@ -54,10 +62,10 @@ pub fn is_log_line_start(line: &[u8]) -> bool {
 impl RegexPatterns {
     pub fn new() -> Self {
         Self {
-            log_line_regex: Regex::new(LOG_LINE_PATTERN).unwrap(),
-            duration_regex: Regex::new(r"duration: ([\d.]+) ms\s+plan:\s*$").unwrap(),
-            plan_regex: Regex::new(r"\(cost=[\d.]+\.\.[\d.]+\s+rows=\d+\s+width=\d+\)").unwrap(),
-            placeholder_regex: Regex::new(r"\$\d+").unwrap(),
+            // A clone shares the compiled program.
+            log_line_regex: LOG_LINE_REGEX.clone(),
+            duration_regex: DURATION_REGEX.clone(),
+            plan_regex: crate::plan_parser::COST_REGEX.clone(),
         }
     }
 }
@@ -412,8 +420,7 @@ pub fn parse_relative_date(date_str: &str) -> anyhow::Result<DateTime<Utc>> {
     }
 
     // Parse relative time format (e.g., "2h", "3d", "1w")
-    let regex = Regex::new(r"^(\d+)([smhdw])$")?;
-    if let Some(caps) = regex.captures(date_str) {
+    if let Some(caps) = RELATIVE_DATE_REGEX.captures(date_str) {
         let amount: i64 = caps.get(1).unwrap().as_str().parse()?;
         let unit = caps.get(2).unwrap().as_str();
 

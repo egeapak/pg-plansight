@@ -498,15 +498,9 @@ fn pg_row_to_statement(row: &tokio_postgres::Row, redact: bool) -> StatementReco
 
     // Compute plan_shape_hash from the representative plan if present.
     let shape_hash = if !representative_plan_raw.trim().is_empty() {
-        let tmp_ts = epoch_to_dt(last_seen_epoch);
-        pg_plansight_core::query_plan_from_capture(
-            tmp_ts,
-            max_time_ms,
-            representative_sql_raw.clone(),
-            &representative_plan_raw,
-        )
-        .map(|qp| plan_shape_hash(qp.parsed()))
-        .unwrap_or(0)
+        pg_plansight_core::ParsedPlan::from_text_plan(&representative_plan_raw)
+            .map(|plan| plan_shape_hash(&plan))
+            .unwrap_or(0)
     } else {
         0
     };

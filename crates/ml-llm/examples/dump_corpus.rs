@@ -6,7 +6,7 @@
 //!    Synthesizes a diverse, schema-disjoint corpus of PostgreSQL
 //!    `EXPLAIN (ANALYZE, BUFFERS)` plans covering major `FindingType` cascades
 //!    with identifier randomization across `train` / `val` / `test` splits.
-//!    Each plan is parsed with `TextPlanParser`, analyzed with
+//!    Each plan is parsed with `ParsedPlan::from_text_plan`, analyzed with
 //!    `AnalysisEngineBuilder::new().with_default_analyzers().build()`,
 //!    serialized via `serialize_plan_prompt`, summarized via
 //!    `summarize_template`, and verified via `GroundingVerifier`.
@@ -17,10 +17,9 @@
 //!    plan prompt, verifies finite logits and deterministic output, and prints
 //!    latency and verification statistics.
 
-use chrono::Utc;
+use pg_plansight_core::ParsedPlan;
 use pg_plansight_core::analysis::AnalysisContext;
 use pg_plansight_core::analysis::engine::AnalysisEngineBuilder;
-use pg_plansight_core::parsing::{ParseMetadata, PlanParserCore, TextPlanParser};
 use pg_plansight_ml_llm::{
     BpeTokenizer, GenerateConfig, GroundingVerifier, KvCache, LlmModel, ScratchArena, decode_pslm,
     serialize_plan_prompt, summarize_template,
@@ -183,7 +182,6 @@ impl Scenario {
 
 struct GeneratedPlan {
     plan_text: String,
-    sql: String,
     exec_ms: f64,
 }
 
@@ -243,14 +241,7 @@ fn synthesize_plan(scenario: Scenario, split: Split, rng: &mut SplitMix64) -> Ge
                 hit2 = shared_hit - shared_hit / 4,
                 read2 = shared_read - shared_read / 2,
             );
-            let sql = format!(
-                "SELECT a.*, b.* FROM {t1} a JOIN {t2} b ON b.id = a.{jcol} WHERE a.{fcol} = 'active' ORDER BY a.{scol} DESC"
-            );
-            GeneratedPlan {
-                plan_text,
-                sql,
-                exec_ms,
-            }
+            GeneratedPlan { plan_text, exec_ms }
         }
 
         Scenario::MissingIndexSeqScan => {
@@ -272,12 +263,7 @@ fn synthesize_plan(scenario: Scenario, split: Split, rng: &mut SplitMix64) -> Ge
                  Planning Time: {plan_ms:.3} ms\n\
                  Execution Time: {exec_ms:.3} ms"
             );
-            let sql = format!("SELECT * FROM {t1} WHERE {fcol} = 'pending'");
-            GeneratedPlan {
-                plan_text,
-                sql,
-                exec_ms,
-            }
+            GeneratedPlan { plan_text, exec_ms }
         }
 
         Scenario::HashJoinMemorySpill => {
@@ -314,12 +300,7 @@ fn synthesize_plan(scenario: Scenario, split: Split, rng: &mut SplitMix64) -> Ge
                 hit2 = hit - hit / 2,
                 read2 = read - read / 2,
             );
-            let sql = format!("SELECT a.*, b.* FROM {t1} a JOIN {t2} b ON a.{jcol} = b.id");
-            GeneratedPlan {
-                plan_text,
-                sql,
-                exec_ms,
-            }
+            GeneratedPlan { plan_text, exec_ms }
         }
 
         Scenario::LossyBitmapHeapScan => {
@@ -350,12 +331,7 @@ fn synthesize_plan(scenario: Scenario, split: Split, rng: &mut SplitMix64) -> Ge
                 idx_hit = shared_hit / 5,
                 idx_read = shared_read / 10,
             );
-            let sql = format!("SELECT * FROM {t1} WHERE {fcol} = 'queued'");
-            GeneratedPlan {
-                plan_text,
-                sql,
-                exec_ms,
-            }
+            GeneratedPlan { plan_text, exec_ms }
         }
 
         Scenario::IndexOnlyScanHeapFetches => {
@@ -377,12 +353,7 @@ fn synthesize_plan(scenario: Scenario, split: Split, rng: &mut SplitMix64) -> Ge
                  Planning Time: {plan_ms:.3} ms\n\
                  Execution Time: {exec_ms:.3} ms"
             );
-            let sql = format!("SELECT {scol} FROM {t1} WHERE {scol} >= '2026-01-01'");
-            GeneratedPlan {
-                plan_text,
-                sql,
-                exec_ms,
-            }
+            GeneratedPlan { plan_text, exec_ms }
         }
 
         Scenario::CleanFastPlan => {
@@ -401,12 +372,7 @@ fn synthesize_plan(scenario: Scenario, split: Split, rng: &mut SplitMix64) -> Ge
                  Planning Time: {plan_ms:.3} ms\n\
                  Execution Time: {exec_ms:.3} ms"
             );
-            let sql = format!("SELECT {jcol} FROM {t1} WHERE {jcol} = 42");
-            GeneratedPlan {
-                plan_text,
-                sql,
-                exec_ms,
-            }
+            GeneratedPlan { plan_text, exec_ms }
         }
     }
 }
@@ -474,12 +440,8 @@ fn run_verify_pslm(path: &PathBuf) -> Result<(), String> {
         Split::Test,
         &mut rng,
     );
-    let parser = TextPlanParser::new().map_err(|e| format!("TextPlanParser::new: {e}"))?;
-    let meta = ParseMetadata::new(Utc::now(), sample.exec_ms, sample.sql);
-    let parsed = parser
-        .parse(&sample.plan_text, meta)
-        .map_err(|e| format!("plan parse failed: {e}"))?
-        .parsed_plan;
+    let parsed = ParsedPlan::from_text_plan(&sample.plan_text)
+        .map_err(|e| format!("plan parse failed: {e}"))?;
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()
         .build();
@@ -554,7 +516,6 @@ fn run_verify_pslm(path: &PathBuf) -> Result<(), String> {
 }
 
 fn run_dump_corpus(out_path: Option<&PathBuf>, count: usize, seed: u64) -> Result<(), String> {
-    let parser = TextPlanParser::new().map_err(|e| format!("TextPlanParser::new: {e}"))?;
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()
         .build();
@@ -591,16 +552,12 @@ fn run_dump_corpus(out_path: Option<&PathBuf>, count: usize, seed: u64) -> Resul
         let dom = domain_for_split(split);
         let generated = synthesize_plan(scenario, split, &mut rng);
 
-        let meta = ParseMetadata::new(Utc::now(), generated.exec_ms, generated.sql);
-        let parsed = parser
-            .parse(&generated.plan_text, meta)
-            .map_err(|e| {
-                format!(
-                    "failed to parse generated plan #{idx} ({:?}): {e}",
-                    scenario
-                )
-            })?
-            .parsed_plan;
+        let parsed = ParsedPlan::from_text_plan(&generated.plan_text).map_err(|e| {
+            format!(
+                "failed to parse generated plan #{idx} ({:?}): {e}",
+                scenario
+            )
+        })?;
 
         let ctx = AnalysisContext::new().with_query_duration(generated.exec_ms);
         let combined = engine.analyze(&parsed, &ctx).combined_result;

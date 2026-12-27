@@ -8,7 +8,9 @@ use crate::parser_utils::format_sql_query;
 use crate::parsing::errors::{ParseError, ParseResult};
 use crate::plan_parser::PlanParser;
 use crate::sql_analysis::normalize_query_enhanced;
-use crate::{JsonPlan, NodeType, ParsedPlan, PlanCost, PlanLine, PlanNode, PlanSource, QueryPlan};
+use crate::{
+    JsonPlan, NodeType, ParsedPlan, PlanCost, PlanNode, PlanSource, PlanSourceFormat, QueryPlan,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize as _;
 use std::sync::Arc;
@@ -45,9 +47,16 @@ enum RawPlan {
 
 #[derive(Debug)]
 struct JsonDocument {
-    /// The plan object as logged, kept for export.
-    value: serde_json::Value,
+    raw: RawJson,
     plan: JsonPlan,
+}
+
+#[derive(Debug)]
+enum RawJson {
+    /// The plan object as logged.
+    Object(serde_json::Value),
+    /// The text of an exported plan.
+    Text(String),
 }
 
 impl PlanEntry {
@@ -80,17 +89,37 @@ impl PlanEntry {
         query_text: String,
         document: serde_json::Value,
     ) -> ParseResult<Self> {
-        let plan = JsonPlan::deserialize(&document).map_err(|e| ParseError::InvalidJsonFormat {
-            message: "JSON does not match the PostgreSQL plan schema".to_string(),
-            json_error: e.to_string(),
-        })?;
+        let plan = JsonPlan::deserialize(&document).map_err(json_schema_error)?;
         Ok(Self::raw(
             timestamp,
             duration_ms,
             query_text,
             RawPlan::Json(Box::new(JsonDocument {
-                value: document,
+                raw: RawJson::Object(document),
                 plan,
+            })),
+        ))
+    }
+
+    /// An entry with the text of a plan that was stored in either format.
+    pub fn from_stored(
+        timestamp: DateTime<Utc>,
+        duration_ms: f64,
+        query_text: String,
+        format: PlanSourceFormat,
+        plan: String,
+    ) -> ParseResult<Self> {
+        if format == PlanSourceFormat::Text {
+            return Self::from_text(timestamp, duration_ms, query_text, plan);
+        }
+        let parsed = JsonPlan::from_text(&plan)?;
+        Ok(Self::raw(
+            timestamp,
+            duration_ms,
+            query_text,
+            RawPlan::Json(Box::new(JsonDocument {
+                raw: RawJson::Text(plan),
+                plan: parsed,
             })),
         ))
     }
@@ -162,7 +191,7 @@ impl PlanEntry {
 
     /// Build the plan tree. The caller passes the forms of the query text that it
     /// already has, so that they are not computed again.
-    pub(crate) fn build(
+    pub fn build(
         self,
         normalized_query: Option<String>,
         formatted_query: Option<String>,
@@ -221,18 +250,11 @@ impl RawPlan {
                 )),
             )),
             Self::Text(raw_text) => {
-                let lines: Vec<PlanLine> = raw_text
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(PlanLine::new)
-                    .collect();
-                let parsed = PlanParser::new()
-                    .and_then(|parser| parser.parse_plan_from_lines(&lines))
-                    .map_err(text_plan_error)?;
+                let parsed = ParsedPlan::from_text_plan(&raw_text).map_err(text_plan_error)?;
                 Ok((PlanSource::Text { raw_text }, parsed))
             }
             Self::Json(document) => {
-                let JsonDocument { value, plan } = *document;
+                let JsonDocument { raw, plan } = *document;
                 let parsed = ParsedPlan::from_json_plan_struct(&plan).map_err(|e| {
                     ParseError::InvalidJsonFormat {
                         message: "Failed to convert JSON plan to a structured plan".to_string(),
@@ -241,15 +263,52 @@ impl RawPlan {
                 })?;
                 Ok((
                     PlanSource::Json {
-                        // `EXPLAIN (FORMAT JSON)` prints a one-element array,
-                        // and exports use that form for both log formats.
-                        raw_json: serde_json::Value::Array(vec![value]).to_string(),
+                        raw_json: match raw {
+                            // `EXPLAIN (FORMAT JSON)` prints a one-element array,
+                            // and exports use that form for both log formats.
+                            RawJson::Object(plan) => {
+                                serde_json::Value::Array(vec![plan]).to_string()
+                            }
+                            RawJson::Text(text) => text,
+                        },
                         parsed_json: plan,
                     },
                     parsed,
                 ))
             }
         }
+    }
+}
+
+impl JsonPlan {
+    /// Read a JSON plan document. PostgreSQL produces two shapes: EXPLAIN
+    /// (FORMAT JSON) prints an array of plans, and auto_explain logs one object.
+    pub fn from_text(json: &str) -> ParseResult<Self> {
+        let document: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| ParseError::InvalidJsonFormat {
+                message: "Input is not valid JSON".to_string(),
+                json_error: e.to_string(),
+            })?;
+        let plan = match document {
+            serde_json::Value::Array(plans) => {
+                plans
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| ParseError::MissingJsonPlanData {
+                        message: "JSON plan array is empty".to_string(),
+                        field: "Plan".to_string(),
+                    })?
+            }
+            plan => plan,
+        };
+        serde_json::from_value(plan).map_err(json_schema_error)
+    }
+}
+
+fn json_schema_error(error: serde_json::Error) -> ParseError {
+    ParseError::InvalidJsonFormat {
+        message: "JSON does not match the PostgreSQL plan schema".to_string(),
+        json_error: error.to_string(),
     }
 }
 
