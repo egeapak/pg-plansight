@@ -85,6 +85,8 @@ comparison link at the bottom of this file when you promote a section.
   data is not converted. (#97)
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
+- Opening one query of a large `.plansight` bundle reads only the part of the file that holds
+  its executions, not all of it. This also works for existing bundles. (#106)
 - Library: `parse_multiple_files_with_prefix_async` is now
   `parse_multiple_files_with_format_async` and takes a `LogFormat`. (#107)
 - Library: `LiteralInfo.position` is the number of the placeholder, not the count of
