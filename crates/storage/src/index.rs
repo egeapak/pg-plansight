@@ -238,7 +238,12 @@ pub fn build_index(bundle: &BundleReader, target_path: &Path) -> Result<()> {
             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 snap_name,
-                bundle.dir().display().to_string(),
+                // The path can name a person or a customer.
+                if manifest.redacted {
+                    String::new()
+                } else {
+                    bundle.dir().display().to_string()
+                },
                 manifest.format_version as i64,
                 manifest.content_signature(),
                 manifest.analysis_period.start.timestamp_micros(),

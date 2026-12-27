@@ -4,7 +4,7 @@ use super::guarded_parse::parse_statements;
 use super::metadata::QueryMetadata;
 use crate::UNKNOWN_DATABASE;
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::collections::{BTreeSet, HashMap};
 
 /// Return `sql` with every literal value removed, or `None` when that cannot be
@@ -29,7 +29,7 @@ pub fn redact_sql(sql: &str) -> Option<String> {
         return None;
     }
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
-    if tokens.iter().any(has_uncertain_end) {
+    if string_ends_are_uncertain(sql) {
         return None;
     }
 
@@ -78,13 +78,77 @@ pub fn redact_sql(sql: &str) -> Option<String> {
 ///
 /// Pass an empty `original` when it is not known: then only `normalized` is checked.
 pub fn redact_normalized_sql(normalized: &str, original: &str) -> Option<String> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, original)
-        .tokenize()
-        .ok()?;
-    if tokens.iter().any(has_uncertain_end) {
+    if string_ends_are_uncertain(original) {
         return None;
     }
     redact_sql(normalized)
+}
+
+/// The extension cuts captured SQL at 1024 bytes, or up to 3 bytes earlier to keep
+/// whole characters. A text this long may have lost its last quote.
+const MAY_BE_CUT_BYTES: usize = 1021;
+
+/// Whether `sql` can also be read with `standard_conforming_strings = off`, so that
+/// a string ends at a different place.
+///
+/// Most statements have only one reading. `LIKE 'a\_' ESCAPE '\'` has an open string
+/// at the end when a backslash escapes the quote, so no server ran it that way.
+fn string_ends_are_uncertain(sql: &str) -> bool {
+    let mut text = sql.to_string();
+    loop {
+        let tokens = match Tokenizer::new(&PostgreSqlDialect {}, &text).tokenize_with_location() {
+            Ok(tokens) => tokens,
+            Err(error) => return !error.message.starts_with("Unterminated"),
+        };
+        let Some(string) = tokens.iter().find(|t| has_uncertain_end(&t.token)) else {
+            // Every string ends, also when a backslash escapes a quote.
+            return text != sql;
+        };
+        if sql.len() >= MAY_BE_CUT_BYTES {
+            return true;
+        }
+        // Read this string again with escapes, and go on behind it.
+        let start = byte_offset(&text, string.span.start);
+        let Some(quote) = text[start..].find('\'') else {
+            return true;
+        };
+        let start = start + quote + 1;
+        let Some(length) = escaped_string_length(&text[start..]) else {
+            return false;
+        };
+        text.replace_range(start..start + length, "");
+    }
+}
+
+fn byte_offset(text: &str, location: Location) -> usize {
+    let line_start: usize = text
+        .split_inclusive('\n')
+        .take(location.line.saturating_sub(1) as usize)
+        .map(str::len)
+        .sum();
+    let column = location.column.saturating_sub(1) as usize;
+    line_start
+        + text[line_start..]
+            .chars()
+            .take(column)
+            .map(char::len_utf8)
+            .sum::<usize>()
+}
+
+/// Bytes before the closing quote of a string in which a backslash escapes the next
+/// character. `None` when the string does not end.
+fn escaped_string_length(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' if chars.next_if(|(_, next)| *next == '\'').is_none() => return Some(index),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether a string has a quote after an odd number of backslashes. Such a string
@@ -212,7 +276,23 @@ mod tests {
         assert!(normalized.contains("SEKRET24"), "{normalized}");
         assert_eq!(redact_normalized_sql(&normalized, original), None);
         assert_eq!(redact_sql(original), None);
-        assert_eq!(redact_sql(r"SELECT 'a\''b'"), None);
+        assert_eq!(redact_sql(r"SELECT 'a\', ' OR b --'"), None);
+        // The first string starts after a character of two bytes and a new line.
+        assert_eq!(redact_sql("SELECT 'é',\n 'é', 'a\\', ' OR b --'"), None);
+        // The end may be cut off.
+        let long = format!("SELECT 'a\\', '{}'", "x".repeat(MAY_BE_CUT_BYTES));
+        assert_eq!(redact_sql(&long), None);
+
+        // With escapes, the last string of these has no end.
+        for sql in [
+            r"SELECT * FROM t WHERE a = 'c:\dir\'",
+            r"SELECT * FROM t WHERE a LIKE 'x\_%' ESCAPE '\'",
+            r"SELECT 'a\''b'",
+            "SELECT 'é',\n 'c:\\', 'x'",
+        ] {
+            let redacted = redact_sql(sql).expect(sql);
+            assert!(!redacted.contains('\\'), "{redacted}");
+        }
 
         // These end at the same place with both settings.
         for sql in [
