@@ -3,7 +3,7 @@
 //! Handles parsing of PostgreSQL log entries to extract plan information
 
 use crate::QueryPlan;
-use crate::parser_utils::{parse_duration_from_line, parse_timestamp};
+use crate::parser_utils::{TimezoneResolver, parse_duration_from_line, parse_timestamp_with_tz};
 use crate::parsing::errors::{ParseError, ParseResult};
 use crate::parsing::format_detection::looks_like_json_start;
 use crate::parsing::plan_builders::{JsonLineOutcome, JsonPlanBuilder, QueryPlanBuilder};
@@ -330,6 +330,7 @@ pub struct LogEntryParser {
     log_line_regex: Regex,
     duration_regex: Regex,
     plan_regex: Regex,
+    timezone: TimezoneResolver,
 }
 
 impl LogEntryParser {
@@ -353,7 +354,16 @@ impl LogEntryParser {
                     pattern: r"\(cost=[\d.]+\.\.[\d.]+\s+rows=\d+\s+width=\d+\)".to_string(),
                 },
             )?,
+            timezone: TimezoneResolver::default(),
         })
+    }
+
+    /// Set the meaning of time zone abbreviations, as
+    /// [`PostgreSQLLogParser::with_timezone_override`](crate::PostgreSQLLogParser::with_timezone_override)
+    /// does for the streaming parser.
+    pub fn with_timezone_override(mut self, timezone: TimezoneResolver) -> Self {
+        self.timezone = timezone;
+        self
     }
 
     /// Process a single log line and update the parsing state
@@ -373,10 +383,12 @@ impl LogEntryParser {
             // Check for "duration: X ms plan:" which starts auto_explain output
             if let Some(duration) = parse_duration_from_line(message, &self.duration_regex) {
                 let timestamp =
-                    parse_timestamp(timestamp_str).map_err(|e| ParseError::LogParsingError {
-                        message: format!("Failed to parse timestamp: {}", e),
-                        line_number,
-                        line_content: line.to_string(),
+                    parse_timestamp_with_tz(timestamp_str, &self.timezone).map_err(|e| {
+                        ParseError::LogParsingError {
+                            message: format!("Failed to parse timestamp: {}", e),
+                            line_number,
+                            line_content: line.to_string(),
+                        }
                     })?;
 
                 let new_builder = QueryPlanBuilder::new(timestamp, duration);

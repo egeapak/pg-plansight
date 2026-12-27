@@ -39,7 +39,8 @@ comparison link at the bottom of this file when you promote a section.
 - `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
 - `--log-timezone CST=+08:00` in the CLI, and `log_parsing.log_timezone` in the exporter, set
   the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
-  Time and `IST` always India, so times from other zones were wrong by hours. (#107)
+  Time and `IST` always India, so times from other zones were wrong by hours. An offset other
+  than `+00:00` for `UTC` or `GMT` gives a warning. (#107, #114)
 
 ### Changed
 
