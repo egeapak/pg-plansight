@@ -45,6 +45,12 @@ fn assert_logs_unread(dir: &Path, command: &str) {
     let state = pg_plansight_exporter::StateManager::new(dir.join("state.db"));
     let files = state.get_all_file_states().unwrap();
     assert!(files.is_empty(), "{command} marked logs as read: {files:?}");
+
+    let conn = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+    let hashes: i64 = conn
+        .query_row("SELECT count(*) FROM query_hashes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(hashes, 0, "{command} saved query hashes of a failed run");
 }
 
 #[test]

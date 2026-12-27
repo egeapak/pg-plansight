@@ -1,6 +1,5 @@
-use super::traits::MetricsBackend;
+use super::traits::{MetricsBackend, QueryMetrics};
 use anyhow::Result;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Composite backend that forwards metrics to multiple backends simultaneously
@@ -23,87 +22,9 @@ impl MetricsBackend for CompositeBackend {
         self
     }
 
-    fn record_query_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
+    fn record_query(&self, query: &QueryMetrics<'_>) {
         for backend in &self.backends {
-            backend.record_query_duration(labels, duration);
-        }
-    }
-
-    fn increment_query_executions(&self, labels: &HashMap<&str, String>) {
-        for backend in &self.backends {
-            backend.increment_query_executions(labels);
-        }
-    }
-
-    fn increment_slow_queries(&self, labels: &HashMap<&str, String>) {
-        for backend in &self.backends {
-            backend.increment_slow_queries(labels);
-        }
-    }
-
-    fn increment_slow_queries_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        for backend in &self.backends {
-            backend.increment_slow_queries_by(labels, count);
-        }
-    }
-
-    fn record_query_plan_cost(&self, labels: &HashMap<&str, String>, cost: f64) {
-        for backend in &self.backends {
-            backend.record_query_plan_cost(labels, cost);
-        }
-    }
-
-    fn record_query_rows_examined(&self, labels: &HashMap<&str, String>, rows: f64) {
-        for backend in &self.backends {
-            backend.record_query_rows_examined(labels, rows);
-        }
-    }
-
-    fn record_database_avg_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
-        for backend in &self.backends {
-            backend.record_database_avg_duration(labels, duration);
-        }
-    }
-
-    fn record_database_qps(&self, labels: &HashMap<&str, String>, qps: f64) {
-        for backend in &self.backends {
-            backend.record_database_qps(labels, qps);
-        }
-    }
-
-    fn increment_database_unique_queries(&self, labels: &HashMap<&str, String>, count: u64) {
-        for backend in &self.backends {
-            backend.increment_database_unique_queries(labels, count);
-        }
-    }
-
-    fn increment_plan_node_type(&self, labels: &HashMap<&str, String>) {
-        for backend in &self.backends {
-            backend.increment_plan_node_type(labels);
-        }
-    }
-
-    fn increment_scan_type(&self, labels: &HashMap<&str, String>) {
-        for backend in &self.backends {
-            backend.increment_scan_type(labels);
-        }
-    }
-
-    fn increment_scan_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        for backend in &self.backends {
-            backend.increment_scan_type_by(labels, count);
-        }
-    }
-
-    fn increment_join_type(&self, labels: &HashMap<&str, String>) {
-        for backend in &self.backends {
-            backend.increment_join_type(labels);
-        }
-    }
-
-    fn increment_join_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        for backend in &self.backends {
-            backend.increment_join_type_by(labels, count);
+            backend.record_query(query);
         }
     }
 
@@ -113,27 +34,21 @@ impl MetricsBackend for CompositeBackend {
         }
     }
 
-    fn increment_logs_parsed(&self, labels: &HashMap<&str, String>) {
+    fn add_logs_parsed(&self, log_path_pattern: &str, count: u64) {
         for backend in &self.backends {
-            backend.increment_logs_parsed(labels);
+            backend.add_logs_parsed(log_path_pattern, count);
         }
     }
 
-    fn increment_logs_parsed_by(&self, labels: &HashMap<&str, String>, count: u64) {
+    fn increment_parse_errors(&self, log_path_pattern: &str, error_type: &str) {
         for backend in &self.backends {
-            backend.increment_logs_parsed_by(labels, count);
+            backend.increment_parse_errors(log_path_pattern, error_type);
         }
     }
 
-    fn increment_parse_errors(&self, labels: &HashMap<&str, String>) {
+    fn record_export_duration(&self, operation: &str, duration_secs: f64) {
         for backend in &self.backends {
-            backend.increment_parse_errors(labels);
-        }
-    }
-
-    fn record_export_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
-        for backend in &self.backends {
-            backend.record_export_duration(labels, duration);
+            backend.record_export_duration(operation, duration_secs);
         }
     }
 
@@ -146,54 +61,6 @@ impl MetricsBackend for CompositeBackend {
     fn set_last_successful_parse(&self, timestamp: i64) {
         for backend in &self.backends {
             backend.set_last_successful_parse(timestamp);
-        }
-    }
-
-    fn set_query_latency_cv(&self, labels: &HashMap<&str, String>, cv: f64) {
-        for backend in &self.backends {
-            backend.set_query_latency_cv(labels, cv);
-        }
-    }
-
-    fn set_query_total_time_share_pct(&self, labels: &HashMap<&str, String>, pct: f64) {
-        for backend in &self.backends {
-            backend.set_query_total_time_share_pct(labels, pct);
-        }
-    }
-
-    fn set_query_latency_p95_ms(&self, labels: &HashMap<&str, String>, p95_ms: f64) {
-        for backend in &self.backends {
-            backend.set_query_latency_p95_ms(labels, p95_ms);
-        }
-    }
-
-    fn set_query_latency_p99_ms(&self, labels: &HashMap<&str, String>, p99_ms: f64) {
-        for backend in &self.backends {
-            backend.set_query_latency_p99_ms(labels, p99_ms);
-        }
-    }
-
-    fn set_query_first_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64) {
-        for backend in &self.backends {
-            backend.set_query_first_seen_seconds(labels, secs);
-        }
-    }
-
-    fn set_query_last_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64) {
-        for backend in &self.backends {
-            backend.set_query_last_seen_seconds(labels, secs);
-        }
-    }
-
-    fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
-        for backend in &self.backends {
-            backend.set_query_drift_score(labels, score);
-        }
-    }
-
-    fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
-        for backend in &self.backends {
-            backend.set_query_drift_feature_id(labels, feature_id);
         }
     }
 
@@ -210,48 +77,72 @@ impl MetricsBackend for CompositeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::tests::sample_query;
 
+    /// The trait methods do nothing by default, so a method that the composite
+    /// does not forward would lose a metric without a compile error.
     #[cfg(feature = "prometheus")]
     #[test]
-    fn test_composite_backend_with_prometheus() {
+    fn every_metric_reaches_every_backend() {
         use crate::metrics::PrometheusBackend;
+        use crate::metrics::tests::record_everything;
 
-        let backend1 = Arc::new(PrometheusBackend::new("test1", vec![1.0], 0).unwrap());
-        let backend2 = Arc::new(PrometheusBackend::new("test2", vec![1.0], 0).unwrap());
+        let new_backend = || Arc::new(PrometheusBackend::new("test", vec![1.0], 0).unwrap());
+        let direct = new_backend();
+        record_everything(direct.as_ref());
 
-        let composite = CompositeBackend::new(vec![backend1.clone(), backend2.clone()]);
+        let forwarded = [new_backend(), new_backend()];
+        let composite =
+            CompositeBackend::new(forwarded.iter().map(|b| b.clone() as Arc<_>).collect());
+        record_everything(&composite);
 
-        let mut labels = HashMap::new();
-        labels.insert("normalized_query_hash", "hash".to_string());
-        labels.insert("database", "db".to_string());
+        for backend in forwarded {
+            assert_eq!(backend.registry.gather(), direct.registry.gather());
+        }
+    }
 
-        composite.record_query_duration(&labels, 5.5);
+    /// One-shot commands mark logs as read when `shutdown` returns `Ok`.
+    #[test]
+    fn shutdown_reaches_every_backend_and_reports_a_failure() {
+        use std::sync::atomic::{AtomicU32, Ordering};
 
-        // Verify both backends received the metric
-        let metrics1 = backend1.registry.gather();
-        let metrics2 = backend2.registry.gather();
+        struct Flush {
+            delivered: bool,
+            calls: AtomicU32,
+        }
+        impl MetricsBackend for Flush {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn shutdown(&self) -> Result<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                anyhow::ensure!(self.delivered, "not delivered");
+                Ok(())
+            }
+        }
 
-        assert!(
-            metrics1
-                .iter()
-                .any(|m| m.name() == "test1_query_duration_seconds")
-        );
-        assert!(
-            metrics2
-                .iter()
-                .any(|m| m.name() == "test2_query_duration_seconds")
-        );
+        for delivered in [[true, true], [true, false], [false, true]] {
+            let backends = delivered.map(|delivered| {
+                Arc::new(Flush {
+                    delivered,
+                    calls: AtomicU32::new(0),
+                })
+            });
+            let composite =
+                CompositeBackend::new(backends.iter().map(|b| b.clone() as Arc<_>).collect());
+            assert_eq!(composite.shutdown().is_ok(), delivered == [true, true]);
+            for backend in &backends {
+                assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
+            }
+        }
     }
 
     #[test]
     fn test_composite_backend_empty() {
         let composite = CompositeBackend::new(vec![]);
 
-        let mut labels = HashMap::new();
-        labels.insert("test", "value".to_string());
-
         // Should not panic with empty backends
-        composite.record_query_duration(&labels, 1.0);
+        composite.record_query(&sample_query("hash"));
         composite.set_exporter_up(1);
     }
 }

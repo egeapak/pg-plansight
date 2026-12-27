@@ -22,6 +22,10 @@ fn parse_rfc3339(value: &str) -> Result<DateTime<Utc>> {
         .with_timezone(&Utc))
 }
 
+/// Table-name prefixes, so that a statement names its database explicitly.
+const SAVED: &str = "main.";
+const STAGED: &str = "temp.staged_";
+
 /// Schema version stored in `PRAGMA user_version`.
 ///
 /// 0 = the original schema; 1 = `processed_files` gained `dev`/`ino`;
@@ -55,6 +59,8 @@ pub struct FileState {
 pub struct StateManager {
     db_path: PathBuf,
     conn: Arc<Mutex<Option<Connection>>>,
+    /// See [`StateManager::staged`].
+    staged: bool,
 }
 
 impl StateManager {
@@ -62,6 +68,109 @@ impl StateManager {
         Self {
             db_path: db_path.into(),
             conn: Arc::new(Mutex::new(None)),
+            staged: false,
+        }
+    }
+
+    /// A handle that keeps its writes out of the database until
+    /// [`Self::commit_staged`].
+    ///
+    /// Checkpoints, query hashes and drift models go to temporary tables of the
+    /// shared connection, and reads look there first. SQLite moves temporary
+    /// tables to disk when they grow, so a run over many distinct queries does
+    /// not hold them in memory. They disappear with the connection: a run that
+    /// fails or is killed leaves nothing behind.
+    ///
+    /// Requires an initialized database. Use one staged handle per connection.
+    pub fn staged(&self) -> Result<Self> {
+        self.with_conn(|conn| {
+            for table in ["processed_files", "query_hashes", "query_drift_models"] {
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {STAGED}{table}"))?;
+            }
+            conn.execute_batch(
+                "CREATE TEMP TABLE staged_processed_files (
+                     file_path TEXT PRIMARY KEY,
+                     last_position INTEGER NOT NULL,
+                     last_modified_time INTEGER NOT NULL,
+                     file_size INTEGER NOT NULL,
+                     last_processed_at TEXT NOT NULL,
+                     dev INTEGER,
+                     ino INTEGER
+                 );
+                 CREATE TEMP TABLE staged_query_hashes (
+                     query_hash TEXT NOT NULL,
+                     database TEXT NOT NULL,
+                     normalized_query TEXT NOT NULL,
+                     first_seen_at TEXT NOT NULL,
+                     last_seen_at TEXT NOT NULL,
+                     PRIMARY KEY (query_hash, database)
+                 );
+                 CREATE TEMP TABLE staged_query_drift_models (
+                     query_hash TEXT NOT NULL,
+                     database TEXT NOT NULL,
+                     model_blob BLOB NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     PRIMARY KEY (query_hash, database)
+                 );",
+            )?;
+            Ok(())
+        })?;
+        Ok(Self {
+            staged: true,
+            ..self.clone()
+        })
+    }
+
+    /// Move everything written through [`Self::staged`] into the database, in
+    /// **one** transaction. Does nothing on a handle that is not staged.
+    pub fn commit_staged(&self) -> Result<()> {
+        if !self.staged {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            // Another process may have saved a query hash since this run first
+            // read it, so keep the earliest first_seen_at and the latest
+            // last_seen_at. `WHERE true` separates SELECT from ON CONFLICT.
+            tx.execute_batch(&format!(
+                "INSERT OR REPLACE INTO {SAVED}processed_files
+                     (file_path, last_position, last_modified_time, file_size,
+                      last_processed_at, dev, ino)
+                     SELECT file_path, last_position, last_modified_time, file_size,
+                            last_processed_at, dev, ino
+                     FROM {STAGED}processed_files;
+                 INSERT INTO {SAVED}query_hashes
+                     (query_hash, database, normalized_query, first_seen_at, last_seen_at)
+                     SELECT query_hash, database, normalized_query, first_seen_at, last_seen_at
+                     FROM {STAGED}query_hashes WHERE true
+                     ON CONFLICT (query_hash, database) DO UPDATE SET
+                         normalized_query = excluded.normalized_query,
+                         first_seen_at = min(first_seen_at, excluded.first_seen_at),
+                         last_seen_at = max(last_seen_at, excluded.last_seen_at);
+                 INSERT OR REPLACE INTO {SAVED}query_drift_models
+                     (query_hash, database, model_blob, updated_at)
+                     SELECT query_hash, database, model_blob, updated_at
+                     FROM {STAGED}query_drift_models;
+                 DELETE FROM {STAGED}processed_files;
+                 DELETE FROM {STAGED}query_hashes;
+                 DELETE FROM {STAGED}query_drift_models;"
+            ))?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Prefix of the tables this handle writes to.
+    fn write_prefix(&self) -> &'static str {
+        if self.staged { STAGED } else { SAVED }
+    }
+
+    /// Prefixes of the tables this handle reads, newest state first.
+    fn read_prefixes(&self) -> &'static [&'static str] {
+        if self.staged {
+            &[STAGED, SAVED]
+        } else {
+            &[SAVED]
         }
     }
 
@@ -219,16 +328,23 @@ impl StateManager {
 
     pub fn get_file_state(&self, file_path: &Path) -> Result<Option<FileState>> {
         self.with_conn(|conn| {
-            let result = conn
-                .query_row(
-                    "SELECT file_path, last_position, last_modified_time, file_size, \
-                     last_processed_at, dev, ino \
-                     FROM processed_files WHERE file_path = ?1",
-                    params![file_path.to_string_lossy()],
-                    Self::row_to_file_state,
-                )
-                .optional()?;
-            Ok(result)
+            for prefix in self.read_prefixes() {
+                let state = conn
+                    .query_row(
+                        &format!(
+                            "SELECT file_path, last_position, last_modified_time, file_size, \
+                             last_processed_at, dev, ino \
+                             FROM {prefix}processed_files WHERE file_path = ?1"
+                        ),
+                        params![file_path.to_string_lossy()],
+                        Self::row_to_file_state,
+                    )
+                    .optional()?;
+                if state.is_some() {
+                    return Ok(state);
+                }
+            }
+            Ok(None)
         })
     }
 
@@ -254,26 +370,27 @@ impl StateManager {
     }
 
     pub fn update_file_state(&self, state: &FileState) -> Result<()> {
-        self.with_conn(|conn| Self::write_file_state(conn, state))
-    }
-
-    fn write_file_state(conn: &Connection, state: &FileState) -> Result<()> {
-        conn.execute(
-            "INSERT OR REPLACE INTO processed_files \
-             (file_path, last_position, last_modified_time, file_size, last_processed_at, \
-              dev, ino) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                state.file_path.to_string_lossy(),
-                state.last_position as i64,
-                state.last_modified_time,
-                state.file_size as i64,
-                state.last_processed_at.to_rfc3339(),
-                state.dev.map(|v| v as i64),
-                state.ino.map(|v| v as i64),
-            ],
-        )?;
-        Ok(())
+        let prefix = self.write_prefix();
+        self.with_conn(|conn| {
+            conn.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO {prefix}processed_files \
+                     (file_path, last_position, last_modified_time, file_size, \
+                      last_processed_at, dev, ino) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                ),
+                params![
+                    state.file_path.to_string_lossy(),
+                    state.last_position as i64,
+                    state.last_modified_time,
+                    state.file_size as i64,
+                    state.last_processed_at.to_rfc3339(),
+                    state.dev.map(|v| v as i64),
+                    state.ino.map(|v| v as i64),
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_all_file_states(&self) -> Result<HashMap<PathBuf, FileState>> {
@@ -330,19 +447,28 @@ impl StateManager {
         }
 
         let now = Utc::now().to_rfc3339();
+        let known_first_seen: String = self
+            .read_prefixes()
+            .iter()
+            .map(|prefix| {
+                format!(
+                    "(SELECT first_seen_at FROM {prefix}query_hashes \
+                     WHERE query_hash = ?1 AND database = ?2), "
+                )
+            })
+            .collect();
+        let sql = format!(
+            "INSERT OR REPLACE INTO {}query_hashes \
+             (query_hash, database, normalized_query, first_seen_at, last_seen_at) \
+             VALUES (?1, ?2, ?3, COALESCE({known_first_seen}?4), ?4) \
+             RETURNING first_seen_at, last_seen_at",
+            self.write_prefix()
+        );
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
             let mut seen = HashMap::with_capacity(entries.len());
             {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO query_hashes \
-                     (query_hash, database, normalized_query, first_seen_at, last_seen_at) \
-                     VALUES (?1, ?2, ?3, \
-                             COALESCE((SELECT first_seen_at FROM query_hashes \
-                                       WHERE query_hash = ?1 AND database = ?2), ?4), \
-                             ?4) \
-                     RETURNING first_seen_at, last_seen_at",
-                )?;
+                let mut stmt = tx.prepare_cached(&sql)?;
 
                 for (key, normalized_query) in entries {
                     let (hash, database) = key;
@@ -376,18 +502,23 @@ impl StateManager {
         }
 
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT model_blob FROM query_drift_models \
-                 WHERE query_hash = ?1 AND database = ?2",
-            )?;
             let mut models = HashMap::with_capacity(keys.len());
-            for key in keys {
-                let (hash, database) = key;
-                if let Some(blob) = stmt
-                    .query_row(params![hash, database], |row| row.get::<_, Vec<u8>>(0))
-                    .optional()?
-                {
-                    models.insert(key.clone(), blob);
+            for prefix in self.read_prefixes() {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT model_blob FROM {prefix}query_drift_models \
+                     WHERE query_hash = ?1 AND database = ?2"
+                ))?;
+                for key in keys {
+                    if models.contains_key(key) {
+                        continue;
+                    }
+                    let (hash, database) = key;
+                    if let Some(blob) = stmt
+                        .query_row(params![hash, database], |row| row.get::<_, Vec<u8>>(0))
+                        .optional()?
+                    {
+                        models.insert(key.clone(), blob);
+                    }
                 }
             }
             Ok(models)
@@ -400,36 +531,21 @@ impl StateManager {
             return Ok(());
         }
 
-        self.with_conn(|conn| {
-            let tx = conn.transaction()?;
-            Self::write_drift_models(&tx, entries)?;
-            tx.commit()?;
-            Ok(())
-        })
-    }
-
-    fn write_drift_models(conn: &Connection, entries: &[DriftModelEntry]) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let mut stmt = conn.prepare_cached(
-            "INSERT OR REPLACE INTO query_drift_models \
+        let sql = format!(
+            "INSERT OR REPLACE INTO {}query_drift_models \
              (query_hash, database, model_blob, updated_at) \
              VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for (hash, database, blob) in entries {
-            stmt.execute(params![hash, database, blob.as_slice(), now])?;
-        }
-        Ok(())
-    }
-
-    /// Write the checkpoints and drift models of one finished run in **one**
-    /// transaction.
-    pub fn commit_run(&self, files: &[FileState], models: &[DriftModelEntry]) -> Result<()> {
+            self.write_prefix()
+        );
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
-            for state in files {
-                Self::write_file_state(&tx, state)?;
+            {
+                let mut stmt = tx.prepare_cached(&sql)?;
+                for (hash, database, blob) in entries {
+                    stmt.execute(params![hash, database, blob.as_slice(), now])?;
+                }
             }
-            Self::write_drift_models(&tx, models)?;
             tx.commit()?;
             Ok(())
         })
@@ -761,6 +877,111 @@ mod tests {
         let manager = StateManager::new(&db_path);
         manager.initialize().unwrap();
         (manager, temp_dir)
+    }
+
+    fn file_state(path: &str, last_position: u64) -> FileState {
+        FileState {
+            file_path: PathBuf::from(path),
+            last_position,
+            last_modified_time: 1,
+            file_size: last_position,
+            last_processed_at: Utc::now(),
+            dev: None,
+            ino: None,
+        }
+    }
+
+    fn drift_entry(byte: u8) -> DriftModelEntry {
+        (
+            "h".to_string(),
+            "db".to_string(),
+            [byte; DRIFT_MODEL_SERIALIZED_LEN],
+        )
+    }
+
+    /// `(files, query hashes, drift models)` that another process can see.
+    fn saved_rows(dir: &tempfile::TempDir) -> (i64, i64, i64) {
+        StateManager::new(dir.path().join("test.db"))
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT count(*) FROM processed_files), \
+                            (SELECT count(*) FROM query_hashes), \
+                            (SELECT count(*) FROM query_drift_models)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn staged_writes_are_saved_only_by_the_commit() {
+        let (manager, dir) = setup_manager();
+        let staged = manager.staged().unwrap();
+        let key = [("h".to_string(), "db".to_string())];
+
+        staged.update_file_state(&file_state("/a.log", 7)).unwrap();
+        staged.record_query_hash("h", "db", "SELECT ?").unwrap();
+        staged.upsert_drift_models(&[drift_entry(1)]).unwrap();
+        assert_eq!(saved_rows(&dir), (0, 0, 0));
+
+        // The run itself reads its own writes.
+        let own = staged.get_file_state(Path::new("/a.log")).unwrap();
+        assert_eq!(own.unwrap().last_position, 7);
+        assert_eq!(staged.load_drift_models(&key).unwrap()[&key[0]][0], 1);
+
+        staged.commit_staged().unwrap();
+        assert_eq!(saved_rows(&dir), (1, 1, 1));
+    }
+
+    #[test]
+    fn staged_reads_prefer_the_run_and_fall_back_to_the_database() {
+        let (manager, _dir) = setup_manager();
+        let key = [("h".to_string(), "db".to_string())];
+        manager.update_file_state(&file_state("/a.log", 1)).unwrap();
+        manager.upsert_drift_models(&[drift_entry(1)]).unwrap();
+        let (first_seen, _) = manager.record_query_hash("h", "db", "SELECT ?").unwrap();
+
+        let staged = manager.staged().unwrap();
+        let position = |m: &StateManager| {
+            let state = m.get_file_state(Path::new("/a.log")).unwrap();
+            state.unwrap().last_position
+        };
+        assert_eq!(position(&staged), 1);
+        assert_eq!(staged.load_drift_models(&key).unwrap()[&key[0]][0], 1);
+        let seen = staged.record_query_hash("h", "db", "SELECT ?").unwrap();
+        assert_eq!(seen.0, first_seen, "first_seen comes from the database");
+
+        staged.update_file_state(&file_state("/a.log", 2)).unwrap();
+        staged.upsert_drift_models(&[drift_entry(2)]).unwrap();
+        assert_eq!(position(&staged), 2);
+        assert_eq!(staged.load_drift_models(&key).unwrap()[&key[0]][0], 2);
+        assert_eq!(position(&manager), 1);
+    }
+
+    /// The daemon can see a query between the staged write and the commit.
+    #[test]
+    fn commit_staged_keeps_the_widest_seen_range() {
+        let (manager, _dir) = setup_manager();
+        let staged = manager.staged().unwrap();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let (run_first, _) = staged.record_query_hash("h", "db", "SELECT ?").unwrap();
+        pause();
+        let (_, daemon_last) = manager.record_query_hash("h", "db", "SELECT ?").unwrap();
+        staged.commit_staged().unwrap();
+
+        let saved: (String, String) = manager
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT first_seen_at, last_seen_at FROM query_hashes",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(parse_rfc3339(&saved.0).unwrap(), run_first);
+        assert_eq!(parse_rfc3339(&saved.1).unwrap(), daemon_last);
     }
 
     #[test]
