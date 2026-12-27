@@ -37,6 +37,9 @@ comparison link at the bottom of this file when you promote a section.
   discarded. `plansight_check()` reports them, and also reports a standby server and
   sampled totals. (#101)
 - `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
+- `--log-timezone CST=+08:00` in the CLI, and `log_parsing.log_timezone` in the exporter, set
+  the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
+  Time and `IST` always India, so times from other zones were wrong by hours. (#107)
 
 ### Changed
 
@@ -80,6 +83,8 @@ comparison link at the bottom of this file when you promote a section.
   data is not converted. (#97)
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
+- Library: `parse_multiple_files_with_prefix_async` is now
+  `parse_multiple_files_with_format_async` and takes a `LogFormat`. (#107)
 - Library: `LiteralInfo.position` is the number of the placeholder, not the count of
   literals. (#97)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
