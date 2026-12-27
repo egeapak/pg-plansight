@@ -1,3 +1,5 @@
+use anyhow::Context;
+use pg_plansight_core::{LogFormat, LogLinePrefix};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -60,6 +62,27 @@ pub struct LogParsingConfig {
     /// database and to use `filters.include_databases` / `exclude_databases`.
     #[serde(default = "default_log_line_prefix")]
     pub log_line_prefix: String,
+    /// Meaning of the time zone abbreviations in the log, as comma-separated
+    /// `NAME=OFFSET`, e.g. `CST=+08:00` for a server in China. Abbreviations
+    /// that are not named here keep PostgreSQL's default meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_timezone: Option<String>,
+}
+
+impl LogParsingConfig {
+    pub(crate) fn log_format(&self) -> anyhow::Result<LogFormat> {
+        Ok(LogFormat {
+            prefix: LogLinePrefix::parse(&self.log_line_prefix)
+                .context("invalid log_parsing.log_line_prefix")?,
+            timezone: self
+                .log_timezone
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .context("invalid log_parsing.log_timezone")?
+                .unwrap_or_default(),
+        })
+    }
 }
 
 /// The `[postgres]` source: polls `plansight.metrics*` in a database where the
@@ -218,8 +241,6 @@ impl Config {
     /// — stalling the file checkpoint permanently while re-incrementing
     /// counters for the same byte range on each retry.
     pub fn validate(&self) -> anyhow::Result<()> {
-        use anyhow::Context;
-
         let metrics_path = self.server.metrics_path.as_str();
         if !metrics_path.starts_with('/') || metrics_path.contains(char::is_whitespace) {
             anyhow::bail!(
@@ -255,8 +276,7 @@ impl Config {
             })?;
         }
 
-        let prefix = pg_plansight_core::LogLinePrefix::parse(&self.log_parsing.log_line_prefix)
-            .context("invalid log_parsing.log_line_prefix")?;
+        let prefix = self.log_parsing.log_format()?.prefix;
 
         if let Some(filters) = &self.filters {
             if let Some(patterns) = &filters.exclude_query_patterns {
@@ -370,6 +390,7 @@ impl Default for Config {
                 max_queries_per_file: default_max_queries_per_file(),
                 max_read_bytes_per_cycle: default_max_read_bytes_per_cycle(),
                 log_line_prefix: default_log_line_prefix(),
+                log_timezone: None,
             },
             metrics: MetricsConfig {
                 namespace: default_namespace(),
@@ -736,6 +757,20 @@ exclude_databases = ["template1"]
         assert!(err.contains("log_line_prefix"), "{err}");
     }
 
+    #[test]
+    fn log_timezone_is_validated() {
+        let with = |value: &str| {
+            let src = DATABASE_FILTER_CONFIG.replace(
+                "log_line_prefix = \"%PREFIX%\"",
+                &format!("log_line_prefix = \"%m %d \"\nlog_timezone = \"{value}\""),
+            );
+            toml::from_str::<Config>(&src).unwrap().validate()
+        };
+        with("CST=+08:00").unwrap();
+        let err = format!("{:#}", with("Asia/Shanghai").unwrap_err());
+        assert!(err.contains("log_parsing.log_timezone"), "{err}");
+    }
+
     /// Other filter keys must keep working — the rejection above is specific.
     #[test]
     fn other_filters_remain_supported() {
@@ -927,6 +962,7 @@ database_path = "/tmp/state.db"
                 max_queries_per_file: 0,
                 max_read_bytes_per_cycle: 0,
                 log_line_prefix: pg_plansight_core::DEFAULT_LOG_LINE_PREFIX.to_string(),
+                log_timezone: None,
             },
             ..Config::default()
         };

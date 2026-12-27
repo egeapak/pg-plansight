@@ -42,10 +42,23 @@ decompressed while reading.
 |--------|---------|---------|
 | `--since <TIME>`, `--until <TIME>` | all | Use only this part of the logs |
 | `--log-line-prefix <FORMAT>` | `%m [%p] ` | The server's `log_line_prefix` (`SHOW log_line_prefix;`). It must start with `%m` or `%t`. Include `%d` to group queries per database |
+| `--log-timezone <NAME=OFFSET>` | none | Meaning of a time zone abbreviation in the log, see below |
 | `--model-path <FILE>` | none | Local model (`.pslm`) for the root-cause summary in the Insights tab. Also `PG_PLANSIGHT_MODEL_PATH` |
 | `--lora-path <FILE>` | none | Adapter (`.psla`) for that model. Also `PG_PLANSIGHT_LORA_PATH` |
 | `--no-llm` | off | Always use the built-in summary template |
 | `--llm-threads <N>` | `4` | CPU threads for the local model |
+
+PostgreSQL can write the time zone as an abbreviation, and some abbreviations have several
+meanings. pg-plansight reads `CST` as US Central Time, `IST` as India and `BST` as British
+Summer Time. If your server means another zone, all times are wrong by some hours, and so are
+the results of `--since` and `--until`. To correct this, give the offset from UTC:
+
+```bash
+pg-plansight --log-timezone CST=+08:00 postgresql.log             # China
+pg-plansight --log-timezone GMT=+00:00,IST=+01:00 postgresql.log  # Ireland
+```
+
+An offset in the log itself, such as `+08`, is always used as it is.
 
 Without a model file, the summary comes from the template. pg-plansight does not download a
 model and does not send your data anywhere.
