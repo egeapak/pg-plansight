@@ -116,7 +116,7 @@ score. The worker writes it while `plansight.drift_enabled` is `on`. Read it thr
 `top_feature` is one of `log_mean_ms`, `log_p95_ms`, `latency_cv`, `log_plan_cost`,
 `row_est_log_err` (planner row estimate error), `shared_hit_ratio`, `log_shared_read`,
 `log_temp_blocks`, `log_heap_fetches`, `log_rows_removed_ratio`, `seq_scan_ratio` or
-`plan_flip` (the plan shape changed). A name that starts with `log_` means that the model
+`plan_flip` (the plan shape, a table or an index changed). A name that starts with `log_` means that the model
 uses the logarithm of the value.
 
 ---

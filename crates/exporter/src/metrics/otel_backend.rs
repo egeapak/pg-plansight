@@ -1,5 +1,5 @@
 #[cfg(feature = "opentelemetry")]
-use super::traits::MetricsBackend;
+use super::traits::{MetricsBackend, QueryMetrics};
 #[cfg(feature = "opentelemetry")]
 use anyhow::Result;
 #[cfg(feature = "opentelemetry")]
@@ -9,8 +9,6 @@ use opentelemetry::{
 };
 #[cfg(feature = "opentelemetry")]
 use opentelemetry_sdk::metrics::SdkMeterProvider;
-#[cfg(feature = "opentelemetry")]
-use std::collections::HashMap;
 #[cfg(feature = "opentelemetry")]
 use std::sync::Arc;
 
@@ -26,15 +24,8 @@ pub struct OpenTelemetryBackend {
 
     // Query complexity metrics
     query_plan_cost: Histogram<f64>,
-    query_rows_examined: Histogram<f64>,
-
-    // Database aggregate metrics
-    database_avg_duration: Histogram<f64>,
-    database_qps: Histogram<f64>,
-    database_unique_queries: Counter<u64>,
 
     // Plan analysis metrics
-    plan_node_types: Counter<u64>,
     scan_types: Counter<u64>,
     join_types: Counter<u64>,
 
@@ -93,33 +84,7 @@ impl OpenTelemetryBackend {
             .with_description("Estimated plan cost, observed once per execution")
             .build();
 
-        let query_rows_examined = meter
-            .f64_histogram(format!("{}.query.rows_examined", namespace))
-            .with_description("Number of rows examined by query")
-            .build();
-
-        // Database aggregate metrics
-        let database_avg_duration = meter
-            .f64_histogram(format!("{}.database.avg_query_duration_seconds", namespace))
-            .with_description("Average query duration per database")
-            .build();
-
-        let database_qps = meter
-            .f64_histogram(format!("{}.database.queries_per_second", namespace))
-            .with_description("Queries per second rate per database")
-            .build();
-
-        let database_unique_queries = meter
-            .u64_counter(format!("{}.database.unique_queries_total", namespace))
-            .with_description("Total number of unique queries per database")
-            .build();
-
         // Plan analysis metrics
-        let plan_node_types = meter
-            .u64_counter(format!("{}.plan.node_types_total", namespace))
-            .with_description("Total count of plan node types")
-            .build();
-
         let scan_types = meter
             .u64_counter(format!("{}.plan.scan_types_total", namespace))
             .with_description("Scan nodes by type, counted once per execution")
@@ -225,11 +190,6 @@ impl OpenTelemetryBackend {
             query_executions,
             slow_queries,
             query_plan_cost,
-            query_rows_examined,
-            database_avg_duration,
-            database_qps,
-            database_unique_queries,
-            plan_node_types,
             scan_types,
             join_types,
             exporter_up,
@@ -248,13 +208,6 @@ impl OpenTelemetryBackend {
             query_drift_feature_id,
         })
     }
-
-    fn labels_to_attributes(&self, labels: &HashMap<&str, String>) -> Vec<KeyValue> {
-        labels
-            .iter()
-            .map(|(k, v)| KeyValue::new(k.to_string(), v.clone()))
-            .collect()
-    }
 }
 
 #[cfg(feature = "opentelemetry")]
@@ -263,98 +216,87 @@ impl MetricsBackend for OpenTelemetryBackend {
         self
     }
 
-    fn record_query_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_duration.record(duration, &attrs);
-    }
+    fn record_query(&self, query: &QueryMetrics<'_>) {
+        let database = KeyValue::new("database", query.labels.database.to_string());
+        let labels = [
+            KeyValue::new("normalized_query_hash", query.labels.hash.to_string()),
+            database.clone(),
+        ];
 
-    fn increment_query_executions(&self, labels: &HashMap<&str, String>) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_executions.add(1, &attrs);
-    }
+        for &duration in query.durations_secs {
+            self.query_duration.record(duration, &labels);
+            self.query_plan_cost.record(query.plan_cost, &labels);
+        }
+        let [hash, _] = &labels;
+        self.query_executions.add(
+            query.durations_secs.len() as u64,
+            &[
+                hash.clone(),
+                database.clone(),
+                KeyValue::new("status", "success"),
+            ],
+        );
 
-    fn increment_slow_queries(&self, labels: &HashMap<&str, String>) {
-        let attrs = self.labels_to_attributes(labels);
-        self.slow_queries.add(1, &attrs);
-    }
+        for (counter, label, counts) in [
+            (&self.slow_queries, "threshold", query.slow),
+            (&self.scan_types, "scan_type", query.scans),
+            (&self.join_types, "join_type", query.joins),
+        ] {
+            for &(value, count) in counts {
+                counter.add(
+                    count,
+                    &[database.clone(), KeyValue::new(label, value.to_string())],
+                );
+            }
+        }
 
-    fn increment_slow_queries_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.slow_queries.add(count, &attrs);
-    }
-
-    fn record_query_plan_cost(&self, labels: &HashMap<&str, String>, cost: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_plan_cost.record(cost, &attrs);
-    }
-
-    fn record_query_rows_examined(&self, labels: &HashMap<&str, String>, rows: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_rows_examined.record(rows, &attrs);
-    }
-
-    fn record_database_avg_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.database_avg_duration.record(duration, &attrs);
-    }
-
-    fn record_database_qps(&self, labels: &HashMap<&str, String>, qps: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.database_qps.record(qps, &attrs);
-    }
-
-    fn increment_database_unique_queries(&self, labels: &HashMap<&str, String>, count: u64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.database_unique_queries.add(count, &attrs);
-    }
-
-    fn increment_plan_node_type(&self, labels: &HashMap<&str, String>) {
-        let attrs = self.labels_to_attributes(labels);
-        self.plan_node_types.add(1, &attrs);
-    }
-
-    fn increment_scan_type(&self, labels: &HashMap<&str, String>) {
-        let attrs = self.labels_to_attributes(labels);
-        self.scan_types.add(1, &attrs);
-    }
-
-    fn increment_scan_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.scan_types.add(count, &attrs);
-    }
-
-    fn increment_join_type(&self, labels: &HashMap<&str, String>) {
-        let attrs = self.labels_to_attributes(labels);
-        self.join_types.add(1, &attrs);
-    }
-
-    fn increment_join_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.join_types.add(count, &attrs);
+        self.query_latency_cv.record(query.latency_cv, &labels);
+        self.query_total_time_share_pct
+            .record(query.total_time_share_pct, &labels);
+        self.query_latency_p95_ms
+            .record(query.latency_p95_ms, &labels);
+        self.query_latency_p99_ms
+            .record(query.latency_p99_ms, &labels);
+        self.query_first_seen_seconds
+            .record(query.first_seen_secs, &labels);
+        self.query_last_seen_seconds
+            .record(query.last_seen_secs, &labels);
+        if let Some(drift) = query.drift {
+            self.query_drift_score.record(drift.score, &labels);
+            self.query_drift_feature_id
+                .record(drift.feature_id, &labels);
+        }
     }
 
     fn set_exporter_up(&self, up: i64) {
         self.exporter_up.record(up, &[]);
     }
 
-    fn increment_logs_parsed(&self, labels: &HashMap<&str, String>) {
-        let attrs = self.labels_to_attributes(labels);
-        self.logs_parsed_total.add(1, &attrs);
+    fn add_logs_parsed(&self, log_path_pattern: &str, count: u64) {
+        self.logs_parsed_total.add(
+            count,
+            &[
+                KeyValue::new("log_path_pattern", log_path_pattern.to_string()),
+                KeyValue::new("status", "success"),
+            ],
+        );
     }
 
-    fn increment_logs_parsed_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.logs_parsed_total.add(count, &attrs);
+    fn increment_parse_errors(&self, log_path_pattern: &str, error_type: &str) {
+        self.parse_errors_total.add(
+            1,
+            &[
+                KeyValue::new("log_path_pattern", log_path_pattern.to_string()),
+                KeyValue::new("error_type", error_type.to_string()),
+            ],
+        );
     }
 
-    fn increment_parse_errors(&self, labels: &HashMap<&str, String>) {
-        let attrs = self.labels_to_attributes(labels);
-        self.parse_errors_total.add(1, &attrs);
-    }
-
-    fn record_export_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.export_duration.record(duration, &attrs);
+    fn record_export_duration(&self, operation: &str, duration_secs: f64) {
+        self.export_duration.record(
+            duration_secs,
+            &[KeyValue::new("operation", operation.to_string())],
+        );
     }
 
     fn set_memory_usage(&self, bytes: i64) {
@@ -363,46 +305,6 @@ impl MetricsBackend for OpenTelemetryBackend {
 
     fn set_last_successful_parse(&self, timestamp: i64) {
         self.last_successful_parse.record(timestamp, &[]);
-    }
-
-    fn set_query_latency_cv(&self, labels: &HashMap<&str, String>, cv: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_latency_cv.record(cv, &attrs);
-    }
-
-    fn set_query_total_time_share_pct(&self, labels: &HashMap<&str, String>, pct: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_total_time_share_pct.record(pct, &attrs);
-    }
-
-    fn set_query_latency_p95_ms(&self, labels: &HashMap<&str, String>, p95_ms: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_latency_p95_ms.record(p95_ms, &attrs);
-    }
-
-    fn set_query_latency_p99_ms(&self, labels: &HashMap<&str, String>, p99_ms: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_latency_p99_ms.record(p99_ms, &attrs);
-    }
-
-    fn set_query_first_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_first_seen_seconds.record(secs, &attrs);
-    }
-
-    fn set_query_last_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_last_seen_seconds.record(secs, &attrs);
-    }
-
-    fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_drift_score.record(score, &attrs);
-    }
-
-    fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
-        let attrs = self.labels_to_attributes(labels);
-        self.query_drift_feature_id.record(feature_id, &attrs);
     }
 
     fn shutdown(&self) -> Result<()> {

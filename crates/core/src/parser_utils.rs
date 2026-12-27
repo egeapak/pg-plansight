@@ -121,6 +121,21 @@ impl TimezoneResolver {
         self
     }
 
+    /// Names of UTC itself (`UTC`, `GMT`, ...) that are overridden with another
+    /// offset, sorted.
+    pub(crate) fn shifted_utc_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .overrides
+            .iter()
+            .filter(|&(name, &seconds)| {
+                seconds != 0 && matches!(name.as_str(), "UTC" | "GMT" | "UT" | "ZULU")
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     /// Resolve a non-numeric abbreviation to seconds east of UTC: overrides win
     /// over the fixed offset, which wins over the built-in Default-tznames
     /// table. `None` means the token is unrecognized everywhere.
@@ -132,6 +147,43 @@ impl TimezoneResolver {
             return Some(seconds);
         }
         default_abbreviation_offset_seconds(token)
+    }
+}
+
+impl std::str::FromStr for TimezoneResolver {
+    type Err = anyhow::Error;
+
+    /// Read `NAME=OFFSET` entries separated by commas, such as
+    /// `CST=+08:00` or `GMT=+00:00,IST=+01:00`. Each name replaces the built-in
+    /// meaning of that abbreviation; all others keep theirs.
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        let mut resolver = Self::new();
+        for entry in value.split(',').map(str::trim) {
+            let (name, offset) = entry.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{entry:?} is not NAME=OFFSET. NAME is the abbreviation in the log, not a \
+                     zone name such as Asia/Shanghai. Example: CST=+08:00"
+                )
+            })?;
+            let (name, offset) = (name.trim(), offset.trim());
+            // Only such names are read as a time zone: see `LOG_LINE_PATTERN`.
+            if !(2..=5).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_alphabetic()) {
+                anyhow::bail!(
+                    "{name:?} is not a time zone abbreviation of 2 to 5 letters, such as CST"
+                );
+            }
+            let seconds = numeric_token_offset_seconds(offset).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{offset:?} is not an offset from UTC. Use +HH:MM east of UTC and -HH:MM \
+                     west of UTC, for example +08:00"
+                )
+            })?;
+            if resolver.overrides.contains_key(&name.to_ascii_uppercase()) {
+                anyhow::bail!("{name:?} is given more than once");
+            }
+            resolver = resolver.with_override(name, seconds);
+        }
+        Ok(resolver)
     }
 }
 
@@ -1157,6 +1209,52 @@ mod tests {
         let tz = TimezoneResolver::new().with_override("cSt", 8 * 3600);
         let china = parse_timestamp_with_tz("2025-06-15 10:30:00 CST", &tz).unwrap();
         assert_eq!(china.to_rfc3339(), "2025-06-15T02:30:00+00:00");
+    }
+
+    #[test]
+    fn test_timezone_option_is_parsed() {
+        let tz: TimezoneResolver = "cst=+08:00, IST=+0200,NPT=+05:45,XST=-03".parse().unwrap();
+        for (zone, expected) in [
+            ("CST", "02:30"),
+            ("IST", "08:30"),
+            ("NPT", "04:45"),
+            ("XST", "13:30"),
+            // Not named, so these keep their built-in meaning.
+            ("UTC", "10:30"),
+            ("CET", "09:30"),
+            ("+01", "09:30"),
+        ] {
+            let time = parse_timestamp_with_tz(&format!("2025-06-15 10:30:00 {zone}"), &tz);
+            assert_eq!(
+                time.unwrap().format("%H:%M").to_string(),
+                expected,
+                "{zone}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_invalid_timezone_option_is_rejected() {
+        for (value, message) in [
+            ("", "not NAME=OFFSET"),
+            ("Asia/Shanghai", "not NAME=OFFSET"),
+            ("+08:00", "not NAME=OFFSET"),
+            ("CST=+08:00,", "not NAME=OFFSET"),
+            ("Asia/Shanghai=+08:00", "abbreviation"),
+            ("C=+08:00", "abbreviation"),
+            ("=+08:00", "abbreviation"),
+            ("CST=", "offset"),
+            ("CST=8", "offset"),
+            ("CST=08:00", "offset"),
+            ("CST=+8", "offset"),
+            ("CST=+25:00", "offset"),
+            ("CST=+08:60", "offset"),
+            ("CST=Asia/Shanghai", "offset"),
+            ("CST=+08:00,cst=-06:00", "more than once"),
+        ] {
+            let error = value.parse::<TimezoneResolver>().unwrap_err().to_string();
+            assert!(error.contains(message), "{value:?}: {error}");
+        }
     }
 
     #[test]

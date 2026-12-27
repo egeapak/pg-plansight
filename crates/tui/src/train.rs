@@ -77,6 +77,13 @@ pub struct TrainArgs {
         help = "PostgreSQL log_line_prefix used when parsing raw log files"
     )]
     pub log_line_prefix: String,
+
+    #[arg(
+        long,
+        value_name = "NAME=OFFSET",
+        help = "Meaning of a time zone abbreviation in raw log files, e.g. CST=+08:00"
+    )]
+    pub log_timezone: Option<pg_plansight_core::TimezoneResolver>,
 }
 
 #[cfg(not(feature = "llm-summary"))]
@@ -100,9 +107,10 @@ mod imp {
     use pg_plansight_core::analysis::{
         AnalysisContext, WorkloadImpactContext, engine::AnalysisEngineBuilder,
     };
+    use pg_plansight_core::checks::check_log_timezone;
     use pg_plansight_core::{
-        AnalysisExport, DateFilter, LogLinePrefix, NodeType, ParseProgress, PostgreSQLLogParser,
-        ProcessedQuery, expand_files,
+        AnalysisExport, DateFilter, LogFormat, LogLinePrefix, NodeType, ParseProgress,
+        PostgreSQLLogParser, ProcessedQuery, TimezoneResolver, expand_files,
     };
     use pg_plansight_ml_llm::{
         BpeTokenizer, GroundingVerifier, LlmModel, LoraConfig, ModelConfig, TrainingExample,
@@ -229,6 +237,7 @@ mod imp {
     fn load_queries(
         inputs: &[PathBuf],
         log_line_prefix_str: &str,
+        timezone: TimezoneResolver,
     ) -> io::Result<Vec<ProcessedQuery>> {
         for path in inputs {
             if !path.exists() {
@@ -317,16 +326,19 @@ mod imp {
         }
 
         if !raw_log_paths.is_empty() {
-            let log_line_prefix = LogLinePrefix::parse(log_line_prefix_str)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let log_format = LogFormat {
+                prefix: LogLinePrefix::parse(log_line_prefix_str)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                timezone,
+            };
             println!(
                 "Parsing {} raw PostgreSQL log file(s)...",
                 raw_log_paths.len()
             );
-            let rx = PostgreSQLLogParser::parse_multiple_files_with_prefix_async(
+            let rx = PostgreSQLLogParser::parse_multiple_files_with_format_async(
                 raw_log_paths,
                 DateFilter::new(None, None),
-                log_line_prefix,
+                log_format,
             );
             let plans = loop {
                 match rx.recv() {
@@ -452,8 +464,17 @@ mod imp {
             .unwrap_or_else(|| PathBuf::from("plansight-lora.psla"));
 
         validate_train_args(&args, &out_path)?;
+        if let Some(timezone) = &args.log_timezone {
+            for finding in check_log_timezone(timezone) {
+                eprintln!("{}: {}", finding.severity.as_str(), finding.message);
+            }
+        }
 
-        let mut queries = load_queries(&args.input, &args.log_line_prefix)?;
+        let mut queries = load_queries(
+            &args.input,
+            &args.log_line_prefix,
+            args.log_timezone.clone().unwrap_or_default(),
+        )?;
         if queries.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

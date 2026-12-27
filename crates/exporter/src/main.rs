@@ -150,10 +150,16 @@ async fn main() -> Result<()> {
             println!("  backends:      {:?}", config.metrics.backends);
             println!("  state db:      {}", config.state.database_path);
             println!("  log_line_prefix: {}", config.log_parsing.log_line_prefix);
+            if let Some(timezone) = &config.log_parsing.log_timezone {
+                println!("  log_timezone:  {timezone}");
+            }
 
             let mut findings = pg_plansight_core::checks::check_log_line_prefix(
                 &config.log_parsing.log_line_prefix,
             );
+            findings.extend(pg_plansight_core::checks::check_log_timezone(
+                &config.log_parsing.log_format()?.timezone,
+            ));
             #[cfg(feature = "postgres-source")]
             if let Some(postgres) = &config.postgres {
                 findings.extend(
@@ -510,7 +516,7 @@ async fn run_state_command(action: StateAction, state_manager: StateManager) -> 
 /// This order matters: the metrics exist only in this process, so if it fails
 /// or is killed before the collector has them, the logs must stay unread.
 fn finish_one_shot(
-    collector: &mut LogCollector,
+    collector: &LogCollector,
     metrics: &dyn pg_plansight_exporter::metrics::MetricsBackend,
 ) -> Result<()> {
     metrics.shutdown().context(
@@ -541,9 +547,9 @@ async fn run_process_command(
     process_config.log_parsing.log_paths = log_patterns;
 
     let mut collector =
-        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state();
+        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state()?;
     let result = collector.collect_metrics().await;
-    finish_one_shot(&mut collector, metrics_for_shutdown.as_ref())?;
+    finish_one_shot(&collector, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing completed successfully");
@@ -572,11 +578,11 @@ async fn run_process_rest_command(
     }
 
     let mut collector =
-        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state();
+        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state()?;
 
     // Process only the remaining content (from last checkpoint to end)
     let result = collector.collect_remaining_metrics().await;
-    finish_one_shot(&mut collector, metrics_for_shutdown.as_ref())?;
+    finish_one_shot(&collector, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing remaining content completed successfully");

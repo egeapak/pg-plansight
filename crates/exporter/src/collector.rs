@@ -1,11 +1,10 @@
 use crate::config::Config;
-use crate::metrics::MetricsBackend;
-use crate::state::{DriftModelEntry, FileState, QueryKey, StateManager};
+use crate::metrics::{DriftMetrics, MetricsBackend, QueryLabels, QueryMetrics};
+use crate::state::{DriftModelEntry, FileState, QueryKey, SeenTimestamps, StateManager};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use pg_plansight_core::{
-    DRIFT_MODEL_SERIALIZED_LEN, DriftModel, LogLinePrefix, PostgreSQLLogParser, ProcessedQuery,
-    QueryGrouper,
+    DRIFT_MODEL_SERIALIZED_LEN, DriftModel, PostgreSQLLogParser, ProcessedQuery, QueryGrouper,
 };
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -42,15 +41,6 @@ pub struct LogCollector {
     drift_models: std::collections::HashMap<QueryKey, DriftModel>,
     /// FIFO insertion order for bounded eviction of `drift_models`.
     drift_model_order: std::collections::VecDeque<QueryKey>,
-    /// State not written yet; see [`LogCollector::with_deferred_state`].
-    /// `None` in the daemon, which writes state in every cycle.
-    deferred: Option<DeferredState>,
-}
-
-#[derive(Default)]
-struct DeferredState {
-    files: std::collections::HashMap<PathBuf, FileState>,
-    drift_models: std::collections::HashMap<QueryKey, [u8; DRIFT_MODEL_SERIALIZED_LEN]>,
 }
 
 /// Per-file runtime state that does not need to survive restarts.
@@ -161,16 +151,57 @@ async fn is_compressed_file(path: &Path) -> bool {
     }
 }
 
+/// Add `executions` to the scan or join type of `node` and of every node below it.
+fn count_nodes(
+    node: &pg_plansight_core::PlanNode,
+    executions: u64,
+    scans: &mut Vec<(&'static str, u64)>,
+    joins: &mut Vec<(&'static str, u64)>,
+) {
+    use pg_plansight_core::{JoinType, NodeType, ScanType};
+
+    fn add(counts: &mut Vec<(&'static str, u64)>, label: &'static str, n: u64) {
+        match counts.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, count)) => *count += n,
+            None => counts.push((label, n)),
+        }
+    }
+
+    match &node.node_type {
+        NodeType::Scan(scan_type) => {
+            let label = match scan_type {
+                ScanType::SeqScan { .. } => "seq_scan",
+                ScanType::IndexScan { .. } => "index_scan",
+                ScanType::BitmapHeapScan { .. } => "bitmap_heap_scan",
+                ScanType::BitmapIndexScan { .. } => "bitmap_index_scan",
+                ScanType::ParallelBitmapHeapScan { .. } => "parallel_bitmap_heap_scan",
+            };
+            add(scans, label, executions);
+        }
+        NodeType::Join(join_type) => {
+            let label = match join_type {
+                JoinType::NestedLoop { .. } | JoinType::NestedLoopLeftJoin { .. } => "nested_loop",
+                JoinType::HashJoin { .. } => "hash_join",
+                JoinType::MergeJoin { .. } => "merge_join",
+            };
+            add(joins, label, executions);
+        }
+        _ => {}
+    }
+
+    for child in &node.children {
+        count_nodes(child, executions, scans, joins);
+    }
+}
+
 impl LogCollector {
     pub fn new(
         config: Config,
         state_manager: StateManager,
         metrics: Arc<dyn MetricsBackend>,
     ) -> Result<Self> {
-        let log_parser = PostgreSQLLogParser::new().with_log_line_prefix(
-            LogLinePrefix::parse(&config.log_parsing.log_line_prefix)
-                .context("invalid log_parsing.log_line_prefix")?,
-        );
+        let log_parser =
+            PostgreSQLLogParser::new().with_log_format(config.log_parsing.log_format()?);
         let grouper = QueryGrouper::new().with_max_plans(config.log_parsing.max_queries_per_file);
 
         // Compile filter patterns if provided
@@ -214,7 +245,6 @@ impl LogCollector {
             slow_thresholds,
             drift_models: std::collections::HashMap::new(),
             drift_model_order: std::collections::VecDeque::new(),
-            deferred: None,
         })
     }
 
@@ -274,10 +304,6 @@ impl LogCollector {
     }
 
     async fn get_file_state_async(&self, log_path: &Path) -> Result<Option<FileState>> {
-        // Two patterns can match one file; the second must see the first read.
-        if let Some(state) = self.deferred.as_ref().and_then(|d| d.files.get(log_path)) {
-            return Ok(Some(state.clone()));
-        }
         let sm = self.state_manager.clone();
         let path = log_path.to_path_buf();
         tokio::task::spawn_blocking(move || sm.get_file_state(&path))
@@ -285,13 +311,7 @@ impl LogCollector {
             .context("SQLite get_file_state task panicked")?
     }
 
-    async fn update_file_state_async(&mut self, state: &FileState) -> Result<()> {
-        if let Some(deferred) = &mut self.deferred {
-            deferred
-                .files
-                .insert(state.file_path.clone(), state.clone());
-            return Ok(());
-        }
+    async fn update_file_state_async(&self, state: &FileState) -> Result<()> {
         let sm = self.state_manager.clone();
         let state = state.clone();
         tokio::task::spawn_blocking(move || sm.update_file_state(&state))
@@ -323,20 +343,13 @@ impl LogCollector {
                 Ok(processed) => {
                     total_processed += processed;
                     if processed > 0 {
-                        let mut labels_map = std::collections::HashMap::new();
-                        labels_map.insert("log_path_pattern", pattern.to_string());
-                        labels_map.insert("status", "success".to_string());
-                        self.metrics
-                            .increment_logs_parsed_by(&labels_map, processed as u64);
+                        self.metrics.add_logs_parsed(&pattern, processed as u64);
                     }
                 }
                 Err(e) => {
                     total_errors += 1;
                     error!("Failed to process log file {}: {}", log_path.display(), e);
-                    let mut labels_map = std::collections::HashMap::new();
-                    labels_map.insert("log_path_pattern", pattern.to_string());
-                    labels_map.insert("error_type", "file_error".to_string());
-                    self.metrics.increment_parse_errors(&labels_map);
+                    self.metrics.increment_parse_errors(&pattern, "file_error");
                 }
             }
         }
@@ -365,9 +378,7 @@ impl LogCollector {
         crate::metrics::update_memory_usage(self.metrics.as_ref());
 
         let duration = start.elapsed().as_secs_f64();
-        let mut labels_map = std::collections::HashMap::new();
-        labels_map.insert("operation", "collect".to_string());
-        self.metrics.record_export_duration(&labels_map, duration);
+        self.metrics.record_export_duration("collect", duration);
 
         Ok(())
     }
@@ -391,11 +402,7 @@ impl LogCollector {
                     if processed > 0 {
                         files_with_remaining += 1;
                         total_processed += processed;
-                        let mut labels_map = std::collections::HashMap::new();
-                        labels_map.insert("log_path_pattern", pattern.to_string());
-                        labels_map.insert("status", "success".to_string());
-                        self.metrics
-                            .increment_logs_parsed_by(&labels_map, processed as u64);
+                        self.metrics.add_logs_parsed(&pattern, processed as u64);
                         info!(
                             "Processed {} remaining entries from {}",
                             processed,
@@ -412,10 +419,7 @@ impl LogCollector {
                         log_path.display(),
                         e
                     );
-                    let mut labels_map = std::collections::HashMap::new();
-                    labels_map.insert("log_path_pattern", pattern.to_string());
-                    labels_map.insert("error_type", "file_error".to_string());
-                    self.metrics.increment_parse_errors(&labels_map);
+                    self.metrics.increment_parse_errors(&pattern, "file_error");
                 }
             }
         }
@@ -444,36 +448,26 @@ impl LogCollector {
         crate::metrics::update_memory_usage(self.metrics.as_ref());
 
         let duration = start.elapsed().as_secs_f64();
-        let mut labels_map = std::collections::HashMap::new();
-        labels_map.insert("operation", "collect_remaining".to_string());
-        self.metrics.record_export_duration(&labels_map, duration);
+        self.metrics
+            .record_export_duration("collect_remaining", duration);
 
         Ok(())
     }
 
-    /// Keep checkpoints and drift models in memory until
-    /// [`Self::commit_deferred_state`].
+    /// Keep checkpoints, query hashes and drift models out of the state
+    /// database until [`Self::commit_deferred_state`].
     ///
     /// For one-shot commands: their metrics are delivered by the final flush.
     /// If the process fails or is killed before that, the state database must
     /// not say that the logs were read.
-    pub fn with_deferred_state(mut self) -> Self {
-        self.deferred = Some(DeferredState::default());
-        self
+    pub fn with_deferred_state(mut self) -> Result<Self> {
+        self.state_manager = self.state_manager.staged()?;
+        Ok(self)
     }
 
     /// Write the state kept by [`Self::with_deferred_state`].
-    pub fn commit_deferred_state(&mut self) -> Result<()> {
-        let Some(deferred) = self.deferred.as_mut().map(std::mem::take) else {
-            return Ok(());
-        };
-        let files: Vec<FileState> = deferred.files.into_values().collect();
-        let models: Vec<DriftModelEntry> = deferred
-            .drift_models
-            .into_iter()
-            .map(|((hash, database), blob)| (hash, database, blob))
-            .collect();
-        self.state_manager.commit_run(&files, &models)
+    pub fn commit_deferred_state(&self) -> Result<()> {
+        self.state_manager.commit_staged()
     }
 
     async fn process_log_file(&mut self, log_path: &Path, pattern: &str) -> Result<usize> {
@@ -617,10 +611,7 @@ impl LogCollector {
                     runtime.parse_failures = runtime.parse_failures.saturating_add(1);
                     runtime.parse_failures
                 };
-                let mut labels_map = std::collections::HashMap::new();
-                labels_map.insert("log_path_pattern", pattern.to_string());
-                labels_map.insert("error_type", "parse_error".to_string());
-                self.metrics.increment_parse_errors(&labels_map);
+                self.metrics.increment_parse_errors(pattern, "parse_error");
 
                 if failures >= MAX_PARSE_FAILURES {
                     error!(
@@ -747,10 +738,7 @@ impl LogCollector {
                     log_path.display(),
                     e
                 );
-                let mut labels_map = std::collections::HashMap::new();
-                labels_map.insert("log_path_pattern", pattern.to_string());
-                labels_map.insert("error_type", "parse_error".to_string());
-                self.metrics.increment_parse_errors(&labels_map);
+                self.metrics.increment_parse_errors(pattern, "parse_error");
                 return Ok(0);
             }
         };
@@ -880,12 +868,12 @@ impl LogCollector {
                 // `mem::take` left `QueryGrouper::default()` and
                 // `PostgreSQLLogParser::default()` in place. Restore both the
                 // grouper's plan cap and the parser's configured
-                // `log_line_prefix` so database attribution and caps keep
+                // log format so database attribution, time zones and caps keep
                 // working after a parse panic.
                 self.grouper
                     .set_max_plans(self.config.log_parsing.max_queries_per_file);
-                if let Ok(prefix) = LogLinePrefix::parse(&self.config.log_parsing.log_line_prefix) {
-                    self.log_parser = PostgreSQLLogParser::new().with_log_line_prefix(prefix);
+                if let Ok(format) = self.config.log_parsing.log_format() {
+                    self.log_parser = PostgreSQLLogParser::new().with_log_format(format);
                 }
                 return Err(anyhow::Error::new(join_error).context("Log parsing task panicked"));
             }
@@ -955,7 +943,7 @@ impl LogCollector {
         // `self.drift_models` after SQLite persistence succeeds. This avoids
         // both mid-batch cache eviction resetting active batch models and
         // double-stepping in-memory models when `upsert_drift_models` fails.
-        let drift_outputs: Option<Vec<(f64, f64)>> = if self.config.drift.enabled {
+        let drift_outputs: Option<Vec<DriftMetrics>> = if self.config.drift.enabled {
             let mut batch_models: std::collections::HashMap<QueryKey, DriftModel> =
                 std::collections::HashMap::with_capacity(keys.len());
             let mut missing_seen = std::collections::HashSet::new();
@@ -966,13 +954,6 @@ impl LogCollector {
                     batch_models
                         .entry(key.clone())
                         .or_insert_with(|| cached.clone());
-                } else if let Some(model) = self
-                    .deferred
-                    .as_ref()
-                    .and_then(|d| d.drift_models.get(key))
-                    .and_then(|blob| DriftModel::decode(blob).ok())
-                {
-                    batch_models.insert(key.clone(), model);
                 } else if missing_seen.insert(key.clone()) {
                     missing_keys.push(key.clone());
                 }
@@ -1016,21 +997,16 @@ impl LogCollector {
                 let mut blob = [0u8; DRIFT_MODEL_SERIALIZED_LEN];
                 model.encode(&mut blob);
                 to_upsert.push((key.0.clone(), key.1.clone(), blob));
-                outputs.push((f64::from(out.score), f64::from(out.top_feature as u8)));
+                outputs.push(DriftMetrics {
+                    score: f64::from(out.score),
+                    feature_id: f64::from(out.top_feature as u8),
+                });
             }
 
-            if let Some(deferred) = &mut self.deferred {
-                deferred.drift_models.extend(
-                    to_upsert
-                        .into_iter()
-                        .map(|(hash, database, blob)| ((hash, database), blob)),
-                );
-            } else {
-                let sm = self.state_manager.clone();
-                tokio::task::spawn_blocking(move || sm.upsert_drift_models(&to_upsert))
-                    .await
-                    .context("drift-model upsert batch task panicked")??;
-            }
+            let sm = self.state_manager.clone();
+            tokio::task::spawn_blocking(move || sm.upsert_drift_models(&to_upsert))
+                .await
+                .context("drift-model upsert batch task panicked")??;
 
             // Commit updated batch models into the bounded in-memory cache
             // only after SQLite persistence succeeded.
@@ -1052,13 +1028,11 @@ impl LogCollector {
             let drift = drift_outputs.as_ref().map(|v| v[idx]);
 
             let (hash, database) = key;
-            self.update_query_metrics(
-                hash,
-                database,
+            self.record_query(
+                QueryLabels { hash, database },
                 query,
                 grand_total_ms,
-                first_seen,
-                last_seen,
+                (first_seen, last_seen),
                 drift,
             );
         }
@@ -1069,157 +1043,61 @@ impl LogCollector {
     /// Record one query's series. Infallible and synchronous by design: it
     /// only touches in-memory counters, and the emit pass must not be able to
     /// fail partway through (see `emit_query_metrics`).
-    #[allow(clippy::too_many_arguments)]
-    fn update_query_metrics(
+    fn record_query(
         &self,
-        query_hash: &str,
-        database: &str,
+        labels: QueryLabels<'_>,
         query: &ProcessedQuery,
         grand_total_ms: f64,
-        first_seen: DateTime<Utc>,
-        last_seen: DateTime<Utc>,
-        drift: Option<(f64, f64)>,
+        (first_seen, last_seen): SeenTimestamps,
+        drift: Option<DriftMetrics>,
     ) {
-        // First/last seen gauges (F9), keyed by {hash, database}.
-        {
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("normalized_query_hash", query_hash.to_string());
-            labels_map.insert("database", database.to_string());
-            self.metrics
-                .set_query_first_seen_seconds(&labels_map, first_seen.timestamp() as f64);
-            self.metrics
-                .set_query_last_seen_seconds(&labels_map, last_seen.timestamp() as f64);
-            if let Some((score, feature_id)) = drift {
-                self.metrics.set_query_drift_score(&labels_map, score);
-                self.metrics
-                    .set_query_drift_feature_id(&labels_map, feature_id);
-            }
-        }
+        use crate::metrics::derived::{coefficient_of_variation, time_share_pct};
 
-        // Query performance metrics. Build the label maps once; the loop only
-        // records values.
-        {
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("normalized_query_hash", query_hash.to_string());
-            labels_map.insert("database", database.to_string());
-            let mut exec_labels = labels_map.clone();
-            exec_labels.insert("status", "success".to_string());
-            for execution in &query.statistics.executions {
-                let duration_secs = execution.duration_ms / 1000.0;
-                self.metrics
-                    .record_query_duration(&labels_map, duration_secs);
-                self.metrics.increment_query_executions(&exec_labels);
-            }
-        }
+        let stats = &query.statistics;
+        let durations_secs: Vec<f64> = stats
+            .executions
+            .iter()
+            .map(|e| e.duration_ms / 1000.0)
+            .collect();
+        let slow: Vec<(&str, u64)> = self
+            .slow_thresholds
+            .iter()
+            .map(|(label, threshold_ms)| {
+                let count = stats
+                    .executions
+                    .iter()
+                    .filter(|e| e.duration_ms >= *threshold_ms)
+                    .count();
+                (label.as_str(), count as u64)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect();
 
-        // Slow query tracking
-        for (threshold_str, threshold_ms) in &self.slow_thresholds {
-            let threshold_ms = *threshold_ms;
-            let slow_count = query
-                .statistics
-                .executions
-                .iter()
-                .filter(|e| e.duration_ms >= threshold_ms)
-                .count();
+        // Plan metrics are weighted by the executions they stand for. Recording
+        // them once per group made the values depend on how many cycles the
+        // same executions were spread over. The grouper keeps one plan per
+        // group (the slowest), so it represents every execution.
+        let root = &query.parsed_plan().root;
+        let mut scans = Vec::new();
+        let mut joins = Vec::new();
+        count_nodes(root, durations_secs.len() as u64, &mut scans, &mut joins);
 
-            if slow_count > 0 {
-                let mut labels_map = std::collections::HashMap::new();
-                labels_map.insert("database", database.to_string());
-                labels_map.insert("threshold", threshold_str.to_string());
-                self.metrics
-                    .increment_slow_queries_by(&labels_map, slow_count as u64);
-            }
-        }
-
-        // Plan analysis metrics, weighted by the executions they stand for.
-        // Recording them once per group made the values depend on how many
-        // cycles the same executions were spread over. The grouper keeps one
-        // plan per group (the slowest), so it represents every execution.
-        {
-            let executions = query.statistics.executions.len() as u64;
-            let parsed_plan = query.parsed_plan();
-
-            // Extract plan cost from parsed plan
-            let cost = parsed_plan.root.cost.max_total_cost;
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("normalized_query_hash", query_hash.to_string());
-            labels_map.insert("database", database.to_string());
-            for _ in 0..executions {
-                self.metrics.record_query_plan_cost(&labels_map, cost);
-            }
-
-            self.count_node_metrics(&parsed_plan.root, database, executions);
-        }
-
-        // Derived per-query metrics (F7). share-of-total is scoped to the
-        // current emit_query_metrics batch (the "exported set" boundary).
-        {
-            let stats = &query.statistics;
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("normalized_query_hash", query_hash.to_string());
-            labels_map.insert("database", database.to_string());
-
-            let cv = crate::metrics::derived::coefficient_of_variation(
-                stats.mean_duration_ms,
-                stats.std_dev_ms,
-            );
-            let share =
-                crate::metrics::derived::time_share_pct(stats.total_duration_ms, grand_total_ms);
-            self.metrics.set_query_latency_cv(&labels_map, cv);
-            self.metrics
-                .set_query_total_time_share_pct(&labels_map, share);
-            self.metrics
-                .set_query_latency_p95_ms(&labels_map, stats.percentiles.p95);
-            self.metrics
-                .set_query_latency_p99_ms(&labels_map, stats.percentiles.p99);
-            // rows_per_call: deferred — no aggregate rows source available.
-        }
-    }
-
-    /// Count the scan and join nodes under `node`, once per execution.
-    /// Infallible and synchronous, as above.
-    fn count_node_metrics(
-        &self,
-        node: &pg_plansight_core::PlanNode,
-        database: &str,
-        executions: u64,
-    ) {
-        use pg_plansight_core::{JoinType, NodeType, ScanType};
-
-        // Count scan types
-        if let NodeType::Scan(scan_type) = &node.node_type {
-            let scan_label = match scan_type {
-                ScanType::SeqScan { .. } => "seq_scan",
-                ScanType::IndexScan { .. } => "index_scan",
-                ScanType::BitmapHeapScan { .. } => "bitmap_heap_scan",
-                ScanType::BitmapIndexScan { .. } => "bitmap_index_scan",
-                ScanType::ParallelBitmapHeapScan { .. } => "parallel_bitmap_heap_scan",
-            };
-
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("scan_type", scan_label.to_string());
-            labels_map.insert("database", database.to_string());
-            self.metrics.increment_scan_type_by(&labels_map, executions);
-        }
-
-        // Count join types
-        if let NodeType::Join(join_type) = &node.node_type {
-            let join_label = match join_type {
-                JoinType::NestedLoop { .. } | JoinType::NestedLoopLeftJoin { .. } => "nested_loop",
-                JoinType::HashJoin { .. } => "hash_join",
-                JoinType::MergeJoin { .. } => "merge_join",
-            };
-
-            let mut labels_map = std::collections::HashMap::new();
-            labels_map.insert("join_type", join_label.to_string());
-            labels_map.insert("database", database.to_string());
-            self.metrics.increment_join_type_by(&labels_map, executions);
-        }
-
-        // Recursively process children
-        for child in &node.children {
-            self.count_node_metrics(child, database, executions);
-        }
+        self.metrics.record_query(&QueryMetrics {
+            labels,
+            durations_secs: &durations_secs,
+            plan_cost: root.cost.max_total_cost,
+            slow: &slow,
+            scans: &scans,
+            joins: &joins,
+            latency_cv: coefficient_of_variation(stats.mean_duration_ms, stats.std_dev_ms),
+            // Scoped to the current `emit_query_metrics` batch.
+            total_time_share_pct: time_share_pct(stats.total_duration_ms, grand_total_ms),
+            latency_p95_ms: stats.percentiles.p95,
+            latency_p99_ms: stats.percentiles.p99,
+            first_seen_secs: first_seen.timestamp() as f64,
+            last_seen_secs: last_seen.timestamp() as f64,
+            drift,
+        });
     }
 
     /// Infallible: called during the pre-emit filter pass, which must not be
@@ -1421,15 +1299,14 @@ impl LogCollector {
             );
         }
 
-        if self.config.log_parsing.log_line_prefix != new_config.log_parsing.log_line_prefix {
+        let old = &self.config.log_parsing;
+        let new = &new_config.log_parsing;
+        if (&old.log_line_prefix, &old.log_timezone) != (&new.log_line_prefix, &new.log_timezone) {
             info!(
-                "log_line_prefix updated: {:?} -> {:?}",
-                self.config.log_parsing.log_line_prefix, new_config.log_parsing.log_line_prefix
+                "Log format updated: log_line_prefix {:?} -> {:?}, log_timezone {:?} -> {:?}",
+                old.log_line_prefix, new.log_line_prefix, old.log_timezone, new.log_timezone
             );
-            self.log_parser = PostgreSQLLogParser::new().with_log_line_prefix(
-                LogLinePrefix::parse(&new_config.log_parsing.log_line_prefix)
-                    .context("invalid log_parsing.log_line_prefix")?,
-            );
+            self.log_parser = PostgreSQLLogParser::new().with_log_format(new.log_format()?);
         }
 
         // Apply new configuration
@@ -1469,43 +1346,17 @@ mod tests {
         Config, FiltersConfig, LogParsingConfig, MetricsConfig, ServerConfig, StateConfig,
     };
     use crate::metrics::MetricsBackend;
-    use std::collections::HashMap;
     use tempfile::tempdir;
 
     /// A no-op metrics backend for testing that doesn't require Prometheus.
     struct NoopMetrics;
 
     impl MetricsBackend for NoopMetrics {
-        fn record_query_duration(&self, _labels: &HashMap<&str, String>, _duration_secs: f64) {}
-        fn increment_query_executions(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_slow_queries(&self, _labels: &HashMap<&str, String>) {}
-        fn record_query_plan_cost(&self, _labels: &HashMap<&str, String>, _cost: f64) {}
-        fn record_query_rows_examined(&self, _labels: &HashMap<&str, String>, _rows: f64) {}
-        fn record_database_avg_duration(&self, _labels: &HashMap<&str, String>, _duration: f64) {}
-        fn record_database_qps(&self, _labels: &HashMap<&str, String>, _qps: f64) {}
-        fn increment_database_unique_queries(&self, _labels: &HashMap<&str, String>, _count: u64) {}
-        fn increment_plan_node_type(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_scan_type(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_join_type(&self, _labels: &HashMap<&str, String>) {}
-        fn set_exporter_up(&self, _value: i64) {}
-        fn set_memory_usage(&self, _bytes: i64) {}
-        fn set_last_successful_parse(&self, _timestamp: i64) {}
-        fn increment_logs_parsed(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_parse_errors(&self, _labels: &HashMap<&str, String>) {}
-        fn record_export_duration(&self, _labels: &HashMap<&str, String>, _duration_secs: f64) {}
-        fn set_query_latency_cv(&self, _labels: &HashMap<&str, String>, _cv: f64) {}
-        fn set_query_total_time_share_pct(&self, _labels: &HashMap<&str, String>, _pct: f64) {}
-        fn set_query_latency_p95_ms(&self, _labels: &HashMap<&str, String>, _p95_ms: f64) {}
-        fn set_query_latency_p99_ms(&self, _labels: &HashMap<&str, String>, _p99_ms: f64) {}
-        fn set_query_first_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
-        fn set_query_last_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
-        fn set_query_drift_score(&self, _labels: &HashMap<&str, String>, _score: f64) {}
-        fn set_query_drift_feature_id(&self, _labels: &HashMap<&str, String>, _feature_id: f64) {}
-        fn shutdown(&self) -> anyhow::Result<()> {
-            Ok(())
-        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+        fn shutdown(&self) -> anyhow::Result<()> {
+            Ok(())
         }
     }
 
@@ -1523,6 +1374,7 @@ mod tests {
                 max_queries_per_file: 0,
                 max_read_bytes_per_cycle: 0,
                 log_line_prefix: pg_plansight_core::DEFAULT_LOG_LINE_PREFIX.to_string(),
+                log_timezone: None,
             },
             metrics: MetricsConfig {
                 namespace: "test".to_string(),
@@ -1552,24 +1404,17 @@ mod tests {
         /// unbounded Prometheus label values if they carry a filename.
         log_labels: std::sync::Mutex<std::collections::HashSet<String>>,
         /// `(normalized_query_hash, database)` of every emitted execution.
-        execution_series: std::sync::Mutex<Vec<(String, String)>>,
-        /// `(normalized_query_hash, database, score)` of every emitted drift score.
-        drift_scores: std::sync::Mutex<Vec<(String, String, f64)>>,
-        /// `(normalized_query_hash, database, feature_id)` of every emitted drift feature id.
-        drift_feature_ids: std::sync::Mutex<Vec<(String, String, f64)>>,
+        execution_series: std::sync::Mutex<Vec<QueryKey>>,
+        /// Every emitted pair of drift gauges.
+        drift: std::sync::Mutex<Vec<(QueryKey, DriftMetrics)>>,
     }
 
     impl CountingMetrics {
-        fn note_log_labels(&self, labels: &HashMap<&str, String>) {
-            if let Some(value) = labels
-                .get("log_path_pattern")
-                .or_else(|| labels.get("file_path"))
-            {
-                self.log_labels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(value.clone());
-            }
+        fn note_log_label(&self, pattern: &str) {
+            self.log_labels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pattern.to_string());
         }
 
         fn distinct_log_labels(&self) -> usize {
@@ -1581,69 +1426,30 @@ mod tests {
     }
 
     impl MetricsBackend for CountingMetrics {
-        fn increment_query_executions(&self, labels: &HashMap<&str, String>) {
-            self.executions
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.execution_series
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    labels["normalized_query_hash"].clone(),
-                    labels["database"].clone(),
-                ));
-        }
-        fn increment_logs_parsed(&self, labels: &HashMap<&str, String>) {
-            self.note_log_labels(labels);
-        }
-        fn increment_parse_errors(&self, labels: &HashMap<&str, String>) {
-            self.note_log_labels(labels);
-        }
-        fn record_query_duration(&self, _labels: &HashMap<&str, String>, _duration_secs: f64) {}
-        fn increment_slow_queries(&self, _labels: &HashMap<&str, String>) {}
-        fn record_query_plan_cost(&self, _labels: &HashMap<&str, String>, _cost: f64) {}
-        fn record_query_rows_examined(&self, _labels: &HashMap<&str, String>, _rows: f64) {}
-        fn record_database_avg_duration(&self, _labels: &HashMap<&str, String>, _duration: f64) {}
-        fn record_database_qps(&self, _labels: &HashMap<&str, String>, _qps: f64) {}
-        fn increment_database_unique_queries(&self, _labels: &HashMap<&str, String>, _count: u64) {}
-        fn increment_plan_node_type(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_scan_type(&self, _labels: &HashMap<&str, String>) {}
-        fn increment_join_type(&self, _labels: &HashMap<&str, String>) {}
-        fn set_exporter_up(&self, _value: i64) {}
-
-        fn set_memory_usage(&self, _bytes: i64) {}
-        fn set_last_successful_parse(&self, _timestamp: i64) {}
-        fn record_export_duration(&self, _labels: &HashMap<&str, String>, _duration_secs: f64) {}
-        fn set_query_latency_cv(&self, _labels: &HashMap<&str, String>, _cv: f64) {}
-        fn set_query_total_time_share_pct(&self, _labels: &HashMap<&str, String>, _pct: f64) {}
-        fn set_query_latency_p95_ms(&self, _labels: &HashMap<&str, String>, _p95_ms: f64) {}
-        fn set_query_latency_p99_ms(&self, _labels: &HashMap<&str, String>, _p99_ms: f64) {}
-        fn set_query_first_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
-        fn set_query_last_seen_seconds(&self, _labels: &HashMap<&str, String>, _secs: f64) {}
-        fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
-            self.drift_scores
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    labels["normalized_query_hash"].clone(),
-                    labels["database"].clone(),
-                    score,
-                ));
-        }
-        fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
-            self.drift_feature_ids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    labels["normalized_query_hash"].clone(),
-                    labels["database"].clone(),
-                    feature_id,
-                ));
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
         }
         fn shutdown(&self) -> anyhow::Result<()> {
             Ok(())
         }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
+        fn record_query(&self, query: &QueryMetrics<'_>) {
+            let key = || (query.labels.hash.into(), query.labels.database.into());
+            let executions = query.durations_secs.len();
+            self.executions
+                .fetch_add(executions as u64, std::sync::atomic::Ordering::Relaxed);
+            self.execution_series
+                .lock()
+                .unwrap()
+                .extend(std::iter::repeat_with(key).take(executions));
+            if let Some(drift) = query.drift {
+                self.drift.lock().unwrap().push((key(), drift));
+            }
+        }
+        fn add_logs_parsed(&self, log_path_pattern: &str, _count: u64) {
+            self.note_log_label(log_path_pattern);
+        }
+        fn increment_parse_errors(&self, log_path_pattern: &str, _error_type: &str) {
+            self.note_log_label(log_path_pattern);
         }
     }
 
@@ -2020,6 +1826,31 @@ mod tests {
         config
     }
 
+    #[test]
+    fn log_timezone_is_used_at_the_start_and_after_a_reload() {
+        let dir = tempdir().unwrap();
+        let mut config = database_config(&dir, "%m [%p] ");
+        config.log_parsing.log_timezone = Some("CST=+08:00".to_string());
+        let (mut collector, _) = make_counting_collector(config.clone(), &dir.path().join("s.db"));
+        let log = DATABASE_LOG.replace("UTC", "CST");
+        let first_time = |collector: &mut LogCollector| {
+            let plans = collector
+                .log_parser
+                .parse_string_with_progress(&log, |_, _| {})
+                .unwrap();
+            plans[0].timestamp().to_rfc3339()
+        };
+        assert_eq!(first_time(&mut collector), "2025-01-15T02:00:00+00:00");
+
+        config.log_parsing.log_timezone = None;
+        collector.update_config(config.clone()).unwrap();
+        assert_eq!(first_time(&mut collector), "2025-01-15T16:00:00+00:00");
+
+        config.log_parsing.log_timezone = Some("CST=+08:00".to_string());
+        collector.update_config(config).unwrap();
+        assert_eq!(first_time(&mut collector), "2025-01-15T02:00:00+00:00");
+    }
+
     /// The `database` label comes from the log, and the hash is the grouping
     /// fingerprint the CLI export and the extension also use.
     #[tokio::test]
@@ -2252,7 +2083,7 @@ mod tests {
         let pattern = log.to_string_lossy().to_string();
         config.log_parsing.log_paths = vec![pattern.clone(), pattern];
         let (collector, metrics) = make_counting_collector(config, &db);
-        let mut collector = collector.with_deferred_state();
+        let mut collector = collector.with_deferred_state().unwrap();
         collector.collect_remaining_metrics().await.unwrap();
 
         let executions = metrics
@@ -2265,10 +2096,50 @@ mod tests {
         let keys = [(hash, database)];
         assert!(state.get_all_file_states().unwrap().is_empty());
         assert!(state.load_drift_models(&keys).unwrap().is_empty());
+        assert_eq!(saved_query_hashes(&state), 0);
 
         collector.commit_deferred_state().unwrap();
         assert!(state.get_all_file_states().unwrap().contains_key(&log));
         assert_eq!(state.load_drift_models(&keys).unwrap().len(), 1);
+        // The five statements differ only in a literal, so they are one query.
+        assert_eq!(saved_query_hashes(&state), 1);
+    }
+
+    fn saved_query_hashes(state: &StateManager) -> i64 {
+        state
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT count(*) FROM query_hashes", [], |r| r.get(0))?)
+            })
+            .unwrap()
+    }
+
+    /// A one-shot run steps a model that left the in-memory cache from where the
+    /// run left it, and not from the older one in the database.
+    #[tokio::test]
+    async fn deferred_drift_models_survive_eviction_from_the_cache() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut config = make_minimal_config();
+        config.metrics.max_query_cardinality = 2;
+        for name in ["a.log", "b.log"] {
+            let log = dir.path().join(name);
+            std::fs::write(&log, distinct_queries_log(5)).unwrap();
+            let pattern = log.to_string_lossy().to_string();
+            config.log_parsing.log_paths.push(pattern);
+        }
+        let (collector, metrics) = make_counting_collector(config, &db);
+        let mut collector = collector.with_deferred_state().unwrap();
+        collector.collect_metrics().await.unwrap();
+        assert_eq!(collector.drift_models.len(), 2);
+        collector.commit_deferred_state().unwrap();
+
+        let keys = metrics.execution_series.lock().unwrap().clone();
+        let state = StateManager::new(&db);
+        let models = state.load_drift_models(&keys).unwrap();
+        assert_eq!(models.len(), 5);
+        for blob in models.values() {
+            assert_eq!(DriftModel::decode(blob).unwrap().n_updates, 2);
+        }
     }
 
     /// 0 keeps the historical unbounded behaviour.
@@ -2472,18 +2343,12 @@ mod tests {
         let (mut collector, metrics) = make_counting_collector(cfg.clone(), &db_path);
         collector.collect_metrics().await.unwrap();
 
-        let scores = metrics.drift_scores.lock().unwrap().clone();
-        let feature_ids = metrics.drift_feature_ids.lock().unwrap().clone();
-        assert_eq!(scores.len(), 1, "drift score should be emitted once");
-        assert_eq!(
-            feature_ids.len(),
-            1,
-            "drift feature id should be emitted once"
-        );
+        let emitted = metrics.drift.lock().unwrap().clone();
+        assert_eq!(emitted.len(), 1, "drift gauges should be emitted once");
+        let (key, drift) = emitted[0].clone();
         // During warmup (default 32), score is 0.0.
-        assert_eq!(scores[0].2, 0.0);
+        assert_eq!(drift.score, 0.0);
 
-        let key = (scores[0].0.clone(), scores[0].1.clone());
         let persisted = collector
             .state_manager
             .load_drift_models(std::slice::from_ref(&key))
@@ -2517,7 +2382,7 @@ mod tests {
 
         let (mut collector2, metrics2) = make_counting_collector(cfg, &db_path);
         collector2.collect_metrics().await.unwrap();
-        assert_eq!(metrics2.drift_scores.lock().unwrap().len(), 1);
+        assert_eq!(metrics2.drift.lock().unwrap().len(), 1);
 
         let repaired = collector2
             .state_manager
@@ -2545,8 +2410,7 @@ mod tests {
         let (mut collector, metrics) = make_counting_collector(cfg, &db_path);
         collector.collect_metrics().await.unwrap();
 
-        assert!(metrics.drift_scores.lock().unwrap().is_empty());
-        assert!(metrics.drift_feature_ids.lock().unwrap().is_empty());
+        assert!(metrics.drift.lock().unwrap().is_empty());
         assert!(collector.drift_models.is_empty());
     }
 
@@ -2586,11 +2450,11 @@ mod tests {
         collector.collect_metrics().await.unwrap();
 
         let keys: Vec<QueryKey> = metrics
-            .drift_scores
+            .drift
             .lock()
             .unwrap()
             .iter()
-            .map(|(h, db, _)| (h.clone(), db.clone()))
+            .map(|(key, _)| key.clone())
             .collect();
         assert_eq!(
             keys.len(),
@@ -2658,9 +2522,9 @@ mod tests {
             .unwrap();
 
         let key = {
-            let scores = metrics.drift_scores.lock().unwrap();
-            assert_eq!(scores.len(), 1);
-            (scores[0].0.clone(), scores[0].1.clone())
+            let emitted = metrics.drift.lock().unwrap();
+            assert_eq!(emitted.len(), 1);
+            emitted[0].0.clone()
         };
         assert_eq!(collector.drift_models[&key].n_updates, 1);
 
@@ -2697,7 +2561,7 @@ mod tests {
             );
         }
         assert_eq!(
-            metrics.drift_scores.lock().unwrap().len(),
+            metrics.drift.lock().unwrap().len(),
             1,
             "failed upserts must not emit drift gauges"
         );
