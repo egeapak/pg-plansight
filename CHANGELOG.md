@@ -112,6 +112,9 @@ comparison link at the bottom of this file when you promote a section.
   startup costs on healthy plans. The severity of inefficient filters is correct inside loops
   and parallel workers, which can add findings. (#96, #100)
 - Error messages of the CLI include the cause. (#87)
+- The complexity score, the metadata and the Insights tab show the tables, joins and conditions
+  of `INSERT`, `UPDATE` and `DELETE`. Before, they showed 0 tables and a score of 0. The
+  summary names plans such as `Update` instead of `Unknown`. (#108)
 - **One query group per statement on PostgreSQL 16 and later.** The parser added
   the `Query Parameters:` line to the query text, so each set of parameter values
   became its own group. The new group has a different fingerprint, so it does not
