@@ -31,7 +31,7 @@ use std::sync::mpsc;
 #[cfg(all(feature = "parallel", feature = "file-io"))]
 use std::thread;
 
-use crate::grouping::{QueryGrouper, finalize_group, group_key, normalized_fingerprint};
+use crate::grouping::{GroupId, QueryGrouper, finalize_group, normalized_fingerprint};
 use crate::log_line_prefix::LogLinePrefix;
 use crate::models::{ProcessedQuery, QueryPlan};
 use crate::parsing::{LogParsingState as ParsingState, PlanEntry, QueryPlanBuilder};
@@ -118,7 +118,7 @@ pub fn probe_log_file<P: AsRef<Path>>(file_path: P) -> anyhow::Result<LogFilePro
 
 /// Where the read loop delivers each completed entry.
 ///
-/// Two implementations matter: `Vec<QueryPlan>`, which builds and keeps every
+/// Two implementations matter: `PlanCollector`, which builds and keeps every
 /// plan, and [`QueryGrouper`], which counts each entry in its group and keeps
 /// one. The parser is generic over this so both share one read loop.
 pub trait PlanSink {
@@ -137,16 +137,36 @@ pub trait PlanSink {
     fn mark_truncated(&mut self) {}
 }
 
-impl PlanSink for Vec<QueryPlan> {
+/// Builds and keeps every plan.
+#[derive(Default)]
+struct PlanCollector {
+    plans: Vec<QueryPlan>,
+    /// The first plan of each query text. A log repeats the same texts, and
+    /// normalizing one costs more than the rest of the work for a plan.
+    first_with_text: HashMap<u64, usize>,
+}
+
+impl PlanSink for PlanCollector {
     fn accept(&mut self, entry: PlanEntry) {
-        match entry.into_query_plan() {
-            Ok(plan) => self.push(plan),
+        let text_hash = xxhash_rust::xxh3::xxh3_64(entry.query_text().as_bytes());
+        let known = self
+            .first_with_text
+            .get(&text_hash)
+            .map(|&first| self.plans[first].normalized_query.clone());
+        let is_new = known.is_none();
+        match entry.build(known) {
+            Ok(plan) => {
+                if is_new {
+                    self.first_with_text.insert(text_hash, self.plans.len());
+                }
+                self.plans.push(plan);
+            }
             Err(e) => warn!(error = %e, "Dropping auto_explain entry"),
         }
     }
 
     fn accepted(&self) -> usize {
-        self.len()
+        self.plans.len()
     }
 }
 
@@ -342,8 +362,8 @@ impl PostgreSQLLogParser {
     /// Parse `reader`, delivering each completed plan to `sink`.
     ///
     /// This is the single read loop behind both the materializing path
-    /// ([`parse_with_progress`](Self::parse_with_progress), whose sink is a
-    /// `Vec<QueryPlan>`) and the streaming path
+    /// ([`parse_with_progress`](Self::parse_with_progress), whose sink
+    /// keeps every plan) and the streaming path
     /// ([`parse_into_grouper`](Self::parse_into_grouper), whose sink folds each
     /// plan into its group and drops it). Keeping one loop means the hostile-
     /// input handling — line caps, entry caps, invalid UTF-8, unparseable
@@ -574,8 +594,9 @@ impl PostgreSQLLogParser {
     where
         F: FnMut(f64, usize),
     {
-        let mut plans = Vec::with_capacity(2000);
-        self.parse_into_sink(reader, total_size, progress_callback, &mut plans)?;
+        let mut collector = PlanCollector::default();
+        self.parse_into_sink(reader, total_size, progress_callback, &mut collector)?;
+        let plans = collector.plans;
         if plans.len() >= PLAN_RETENTION_WARN_THRESHOLD {
             warn!(
                 retained_plans = plans.len(),
@@ -819,15 +840,14 @@ impl PostgreSQLLogParser {
     /// instead, which never materializes them. The two produce identical
     /// output — `streamed_grouping_matches_batched` asserts it.
     pub fn get_processed_queries(&self, plans: &[QueryPlan]) -> HashMap<String, ProcessedQuery> {
-        let mut query_groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(plans.len());
+        let mut query_groups: HashMap<GroupId, Vec<usize>> = HashMap::new();
 
         for (idx, plan) in plans.iter().enumerate() {
-            let fingerprint = format!("{:016x}", normalized_fingerprint(&plan.normalized_query));
-            let key = match &plan.database {
-                Some(database) => group_key(&fingerprint, database),
-                None => fingerprint,
+            let id = GroupId {
+                fingerprint: normalized_fingerprint(&plan.normalized_query),
+                database: plan.database.clone(),
             };
-            query_groups.entry(key).or_default().push(idx);
+            query_groups.entry(id).or_default().push(idx);
         }
 
         // Build ProcessedQuery structs using indices to avoid cloning. With the
@@ -837,12 +857,12 @@ impl PostgreSQLLogParser {
         #[cfg(feature = "parallel")]
         let processed_queries: HashMap<String, ProcessedQuery> = query_groups
             .into_par_iter()
-            .map(|(fingerprint, indices)| Self::process_query_group(fingerprint, indices, plans))
+            .map(|(id, indices)| Self::process_query_group(id, indices, plans))
             .collect();
         #[cfg(not(feature = "parallel"))]
         let processed_queries: HashMap<String, ProcessedQuery> = query_groups
             .into_iter()
-            .map(|(fingerprint, indices)| Self::process_query_group(fingerprint, indices, plans))
+            .map(|(id, indices)| Self::process_query_group(id, indices, plans))
             .collect();
 
         processed_queries
@@ -852,7 +872,7 @@ impl PostgreSQLLogParser {
     /// side-effect free so it can be driven by either a parallel or sequential
     /// iterator.
     fn process_query_group(
-        fingerprint: String,
+        id: GroupId,
         indices: Vec<usize>,
         plans: &[QueryPlan],
     ) -> (String, ProcessedQuery) {
@@ -895,7 +915,7 @@ impl PostgreSQLLogParser {
             max_timestamp,
         );
 
-        (fingerprint, processed_query)
+        (id.into_key(), processed_query)
     }
 
     /// Analyze query complexity using AST-based scoring

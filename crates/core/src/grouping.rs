@@ -124,14 +124,14 @@ pub fn group_key(fingerprint: &str, database: &str) -> String {
 
 /// What a [`QueryGrouper`] groups by: the statement and its database.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct GroupId {
-    fingerprint: u64,
-    database: Option<Arc<str>>,
+pub(crate) struct GroupId {
+    pub(crate) fingerprint: u64,
+    pub(crate) database: Option<Arc<str>>,
 }
 
 impl GroupId {
     /// The key of this group in the finished map.
-    fn into_key(self) -> String {
+    pub(crate) fn into_key(self) -> String {
         let fingerprint = format!("{:016x}", self.fingerprint);
         match self.database {
             Some(database) => group_key(&fingerprint, &database),
