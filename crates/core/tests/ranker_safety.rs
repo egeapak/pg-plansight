@@ -542,6 +542,7 @@ fn actual_loops_zero_yields_zero_time_and_rows() {
     let fv = extractor.extract(&finding);
     assert_eq!(fv[RankerFeature::LogActualLoops as usize], 0.0);
     assert_eq!(fv[RankerFeature::LogActualRows as usize], 0.0);
+    assert_eq!(fv[RankerFeature::LogQError as usize], 0.0);
     assert_eq!(fv[RankerFeature::NodeSelfTimeShare as usize], 0.0);
     assert_eq!(fv[RankerFeature::NodeInclusiveTimeShare as usize], 0.0);
 }
