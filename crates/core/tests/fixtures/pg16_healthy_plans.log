@@ -1,0 +1,137 @@
+2026-12-26 13:23:38.956 UTC [23698] LOG:  duration: 6.549 ms  plan:
+	Query Text: select count(*) from users u join orders o on o.user_id=u.id where u.id<2000;
+	Aggregate  (cost=6882.91..6882.92 rows=1 width=8) (actual time=6.544..6.545 rows=1 loops=1)
+	  ->  Nested Loop  (cost=0.58..6832.93 rows=19990 width=0) (actual time=0.027..5.844 rows=19990 loops=1)
+	        ->  Index Only Scan using users_pkey on users u  (cost=0.29..73.27 rows=1999 width=4) (actual time=0.013..0.259 rows=1999 loops=1)
+	              Index Cond: (id < 2000)
+	              Heap Fetches: 1999
+	        ->  Index Only Scan using orders_user_idx on orders o  (cost=0.29..3.28 rows=10 width=4) (actual time=0.001..0.002 rows=10 loops=1999)
+	              Index Cond: (user_id = u.id)
+	              Heap Fetches: 19990
+2026-12-26 13:23:38.971 UTC [23698] LOG:  duration: 14.489 ms  plan:
+	Query Text: select o.* from users u join orders o on o.user_id=u.id where u.id<2000;
+	Nested Loop  (cost=40.62..10292.17 rows=19990 width=15) (actual time=0.051..10.524 rows=19990 loops=1)
+	  ->  Bitmap Heap Scan on users u  (cost=39.78..173.77 rows=1999 width=4) (actual time=0.043..0.172 rows=1999 loops=1)
+	        Recheck Cond: (id < 2000)
+	        Heap Blocks: exact=11
+	        ->  Bitmap Index Scan on users_pkey  (cost=0.00..39.28 rows=1999 width=0) (actual time=0.037..0.037 rows=1999 loops=1)
+	              Index Cond: (id < 2000)
+	  ->  Bitmap Heap Scan on orders o  (cost=0.84..4.96 rows=10 width=15) (actual time=0.002..0.004 rows=10 loops=1999)
+	        Recheck Cond: (u.id = user_id)
+	        Heap Blocks: exact=19990
+	        ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..0.83 rows=10 width=0) (actual time=0.001..0.001 rows=10 loops=1999)
+	              Index Cond: (user_id = u.id)
+2026-12-26 13:23:38.983 UTC [23698] LOG:  duration: 0.034 ms  plan:
+	Query Text: select * from users u join orders o on o.user_id=u.id where u.id=5;
+	Nested Loop  (cost=4.66..50.13 rows=10 width=25) (actual time=0.017..0.027 rows=10 loops=1)
+	  ->  Index Scan using users_pkey on users u  (cost=0.29..8.30 rows=1 width=10) (actual time=0.006..0.006 rows=1 loops=1)
+	        Index Cond: (id = 5)
+	  ->  Bitmap Heap Scan on orders o  (cost=4.37..41.73 rows=10 width=15) (actual time=0.008..0.016 rows=10 loops=1)
+	        Recheck Cond: (user_id = 5)
+	        Heap Blocks: exact=10
+	        ->  Bitmap Index Scan on orders_user_idx  (cost=0.00..4.37 rows=10 width=0) (actual time=0.005..0.005 rows=10 loops=1)
+	              Index Cond: (user_id = 5)
+2026-12-26 13:23:39.054 UTC [23698] LOG:  duration: 70.858 ms  plan:
+	Query Text: select user_id, sum(total) s from orders group by user_id order by s;
+	Sort  (cost=5849.40..5899.31 rows=19963 width=36) (actual time=65.353..67.245 rows=20000 loops=1)
+	  Sort Key: (sum(total))
+	  Sort Method: quicksort  Memory: 1550kB
+	  ->  HashAggregate  (cost=4174.00..4423.54 rows=19963 width=36) (actual time=54.052..60.479 rows=20000 loops=1)
+	        Group Key: user_id
+	        Batches: 5  Memory Usage: 8241kB  Disk Usage: 224kB
+	        ->  Seq Scan on orders  (cost=0.00..3174.00 rows=200000 width=11) (actual time=0.004..12.514 rows=200000 loops=1)
+2026-12-26 13:23:39.064 UTC [23698] LOG:  duration: 0.042 ms  plan:
+	Query Text: select user_id, sum(total) s from orders group by user_id order by user_id limit 5;
+	Limit  (cost=0.29..2.76 rows=5 width=36) (actual time=0.022..0.038 rows=5 loops=1)
+	  ->  GroupAggregate  (cost=0.29..9838.56 rows=19963 width=36) (actual time=0.022..0.037 rows=5 loops=1)
+	        Group Key: user_id
+	        ->  Index Scan using orders_user_idx on orders  (cost=0.29..8589.02 rows=200000 width=11) (actual time=0.008..0.024 rows=51 loops=1)
+2026-12-26 13:23:39.146 UTC [23698] LOG:  duration: 82.350 ms  plan:
+	Query Text: select * from orders order by total desc limit 5;
+	Limit  (cost=6495.93..6495.94 rows=5 width=15) (actual time=82.338..82.340 rows=5 loops=1)
+	  ->  Sort  (cost=6495.93..6995.93 rows=200000 width=15) (actual time=82.337..82.338 rows=5 loops=1)
+	        Sort Key: total DESC
+	        Sort Method: top-N heapsort  Memory: 25kB
+	        ->  Seq Scan on orders  (cost=0.00..3174.00 rows=200000 width=15) (actual time=0.003..12.714 rows=200000 loops=1)
+2026-12-26 13:23:39.184 UTC [23698] LOG:  duration: 37.156 ms  plan:
+	Query Text: select count(*) from small a, small b;
+	Aggregate  (cost=3767.25..3767.26 rows=1 width=8) (actual time=37.147..37.149 rows=1 loops=1)
+	  ->  Nested Loop  (cost=0.00..3142.25 rows=250000 width=0) (actual time=0.012..27.149 rows=250000 loops=1)
+	        ->  Seq Scan on small a  (cost=0.00..8.00 rows=500 width=0) (actual time=0.006..0.053 rows=500 loops=1)
+	        ->  Materialize  (cost=0.00..10.50 rows=500 width=0) (actual time=0.000..0.019 rows=500 loops=500)
+	              ->  Seq Scan on small b  (cost=0.00..8.00 rows=500 width=0) (actual time=0.003..0.032 rows=500 loops=1)
+2026-12-26 13:23:39.184 UTC [23698] LOG:  duration: 0.023 ms  plan:
+	{
+	  "Query Text": "select * from users u join orders o on o.user_id=u.id where u.id<2000 limit 7;",
+	  "Plan": {
+	    "Node Type": "Limit",
+	    "Parallel Aware": false,
+	    "Async Capable": false,
+	    "Startup Cost": 0.29,
+	    "Total Cost": 2.79,
+	    "Plan Rows": 7,
+	    "Plan Width": 25,
+	    "Actual Startup Time": 0.010,
+	    "Actual Total Time": 0.017,
+	    "Actual Rows": 7,
+	    "Actual Loops": 1,
+	    "Plans": [
+	      {
+	        "Node Type": "Nested Loop",
+	        "Parent Relationship": "Outer",
+	        "Parallel Aware": false,
+	        "Async Capable": false,
+	        "Join Type": "Inner",
+	        "Startup Cost": 0.29,
+	        "Total Cost": 7118.66,
+	        "Plan Rows": 19990,
+	        "Plan Width": 25,
+	        "Actual Startup Time": 0.010,
+	        "Actual Total Time": 0.016,
+	        "Actual Rows": 7,
+	        "Actual Loops": 1,
+	        "Inner Unique": false,
+	        "Plans": [
+	          {
+	            "Node Type": "Seq Scan",
+	            "Parent Relationship": "Outer",
+	            "Parallel Aware": false,
+	            "Async Capable": false,
+	            "Relation Name": "users",
+	            "Alias": "u",
+	            "Startup Cost": 0.00,
+	            "Total Cost": 359.00,
+	            "Plan Rows": 1999,
+	            "Plan Width": 10,
+	            "Actual Startup Time": 0.005,
+	            "Actual Total Time": 0.005,
+	            "Actual Rows": 1,
+	            "Actual Loops": 1,
+	            "Filter": "(id < 2000)",
+	            "Rows Removed by Filter": 0
+	          },
+	          {
+	            "Node Type": "Index Scan",
+	            "Parent Relationship": "Inner",
+	            "Parallel Aware": false,
+	            "Async Capable": false,
+	            "Scan Direction": "Forward",
+	            "Index Name": "orders_user_idx",
+	            "Relation Name": "orders",
+	            "Alias": "o",
+	            "Startup Cost": 0.29,
+	            "Total Cost": 3.28,
+	            "Plan Rows": 10,
+	            "Plan Width": 15,
+	            "Actual Startup Time": 0.003,
+	            "Actual Total Time": 0.008,
+	            "Actual Rows": 7,
+	            "Actual Loops": 1,
+	            "Index Cond": "(user_id = u.id)",
+	            "Rows Removed by Index Recheck": 0
+	          }
+	        ]
+	      }
+	    ]
+	  }
+	}

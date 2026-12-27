@@ -26,11 +26,12 @@ use pg_plansight_core::models::PlanSourceFormat;
 use pg_plansight_core::parsing::{
     JsonPlanParser, ParseMetadata, PlanFactory, PlanParserCore, TextPlanBuilder,
 };
+use pg_plansight_core::sql_analysis::{QueryMetadata, redact_metadata, redact_sql};
 use pg_plansight_core::{
     AnalysisExport, AnalysisPeriod, ExecutionRecord, ExportedPlanFormat, HourlyMetrics,
     LATENCY_BUCKET_COUNT, NodeType, ParsedPlan, PerformancePercentiles, PlanCost, PlanNode,
     PlanProperties, PlanSource, ProcessedQuery, QueryGroupStatistics, QueryPlan, format_sql_query,
-    grouping::group_key, latency_bucket_index, looks_parameterised,
+    grouping::group_key, latency_bucket_index,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -124,6 +125,9 @@ pub struct StatementRecord {
     pub metadata_json: Option<String>,
     pub plan_analysis_json: Option<String>,
     pub regression_analysis_json: Option<String>,
+    /// When the execution that `plan` belongs to ran. `None` for rows pulled from
+    /// PostgreSQL and for bundles written before this column existed.
+    pub plan_timestamp: Option<DateTime<Utc>>,
 }
 
 /// One row of `histograms.parquet`.
@@ -246,15 +250,7 @@ impl StatementRecord {
             plan,
             plan_format,
             plan_analysis_json,
-        ) = if redact {
-            let norm = pq.normalized_query();
-            let safe_norm = if looks_parameterised(norm) {
-                Some(norm.to_string())
-            } else {
-                None
-            };
-            (None, safe_norm, None, None, None, None)
-        } else {
+        ) = {
             let raw_plan = pq.raw_plan();
             let plan_opt = if raw_plan.is_empty() {
                 None
@@ -275,7 +271,7 @@ impl StatementRecord {
             )
         };
 
-        Self {
+        let mut record = Self {
             fingerprint,
             database,
             query_id: None,
@@ -317,7 +313,28 @@ impl StatementRecord {
             metadata_json,
             plan_analysis_json,
             regression_analysis_json,
+            plan_timestamp: Some(pq.representative_plan.timestamp),
+        };
+        if redact {
+            record.redact();
         }
+        record
+    }
+
+    /// Remove everything that can carry literal values. The fingerprint, the
+    /// statistics and the normalized query without its literals stay.
+    pub fn redact(&mut self) {
+        self.original_query = None;
+        self.formatted_query = None;
+        self.plan = None;
+        self.plan_format = None;
+        self.plan_analysis_json = None;
+        self.normalized_query = self.normalized_query.as_deref().and_then(redact_sql);
+        self.metadata_json = self.metadata_json.take().and_then(|json| {
+            let mut metadata: QueryMetadata = serde_json::from_str(&json).ok()?;
+            redact_metadata(&mut metadata);
+            serde_json::to_string(&metadata).ok()
+        });
     }
 
     /// Reconstruct a [`ProcessedQuery`] from this statement record plus its
@@ -348,10 +365,12 @@ impl StatementRecord {
             _ => pg_plansight_core::parsing::format_detection::looks_like_json_start(&raw_plan),
         };
 
+        let plan_timestamp = self.plan_timestamp.unwrap_or(self.max_timestamp);
+
         let representative_plan = if raw_plan.trim().is_empty() {
             minimal_query_plan(
                 self.database.as_deref(),
-                self.max_timestamp,
+                plan_timestamp,
                 self.max_duration_ms,
                 original_query,
                 normalized_query,
@@ -364,14 +383,14 @@ impl StatementRecord {
         } else {
             let parse_result = if is_json {
                 let metadata = ParseMetadata::new(
-                    self.max_timestamp,
+                    plan_timestamp,
                     self.max_duration_ms,
                     original_query.clone(),
                 );
                 PlanParserCore::parse(&JsonPlanParser::new(), &raw_plan, metadata).and_then(
                     |parsed| {
                         PlanFactory::create_query_plan_from_parsed(
-                            self.max_timestamp,
+                            plan_timestamp,
                             self.max_duration_ms,
                             original_query.clone(),
                             raw_plan.clone(),
@@ -381,7 +400,7 @@ impl StatementRecord {
                 )
             } else {
                 TextPlanBuilder {
-                    timestamp: self.max_timestamp,
+                    timestamp: plan_timestamp,
                     duration_ms: self.max_duration_ms,
                     query_text: original_query.clone(),
                     content_lines: raw_plan.lines().map(str::to_string).collect(),
@@ -406,7 +425,7 @@ impl StatementRecord {
                     warn!(error = %e, fingerprint = %self.fingerprint, "Failed to parse plan from Parquet bundle, creating minimal plan");
                     minimal_query_plan(
                         self.database.as_deref(),
-                        self.max_timestamp,
+                        plan_timestamp,
                         self.max_duration_ms,
                         original_query,
                         normalized_query,
@@ -487,6 +506,13 @@ impl StatementRecord {
             metadata,
             regression_analysis,
             plan_analysis,
+            // Redaction always clears the original text.
+            imported_fingerprint: self
+                .original_query
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+                .then(|| self.fingerprint.clone()),
         }
     }
 }
@@ -662,16 +688,7 @@ impl BundleWriter {
                 s.database = None;
             }
             if options.redact {
-                s.original_query = None;
-                s.formatted_query = None;
-                s.plan = None;
-                s.plan_format = None;
-                s.plan_analysis_json = None;
-                if let Some(norm) = &s.normalized_query
-                    && !looks_parameterised(norm)
-                {
-                    s.normalized_query = None;
-                }
+                s.redact();
             }
         }
         for h in &mut histograms {
@@ -920,6 +937,9 @@ impl BundleReader {
             );
         }
 
+        // Bundles are shared between people, so the manifest is untrusted.
+        manifest.tables.check_file_names()?;
+
         Ok(Self { dir, manifest })
     }
 
@@ -964,7 +984,7 @@ impl BundleReader {
     /// Read all rows from `statements.parquet` along with their `(row_group, row_offset)`
     /// locators for index building.
     pub fn read_statements_with_locators(&self) -> Result<Vec<(StatementRecord, usize, usize)>> {
-        let mut out = Vec::with_capacity(self.manifest.tables.statements.rows as usize);
+        let mut out = Vec::with_capacity(initial_capacity(&self.manifest.tables.statements));
         for rel in &self.manifest.tables.statements.files {
             let path = self.dir.join(rel);
             let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
@@ -1038,7 +1058,7 @@ impl BundleReader {
 
     /// Read all rows from `histograms.parquet`.
     pub fn read_histograms(&self) -> Result<Vec<HistogramRecord>> {
-        let mut out = Vec::with_capacity(self.manifest.tables.histograms.rows as usize);
+        let mut out = Vec::with_capacity(initial_capacity(&self.manifest.tables.histograms));
         for rel in &self.manifest.tables.histograms.files {
             let path = self.dir.join(rel);
             let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
@@ -1312,6 +1332,7 @@ fn build_statements_batch(
     let mut metadata_json = StringBuilder::new();
     let mut plan_analysis_json = StringBuilder::new();
     let mut regression_analysis_json = StringBuilder::new();
+    let mut plan_timestamp = TimestampMicrosecondBuilder::with_capacity(n).with_timezone("UTC");
 
     for r in rows {
         fingerprint.append_value(&r.fingerprint);
@@ -1368,6 +1389,7 @@ fn build_statements_batch(
         metadata_json.append_option(r.metadata_json.as_deref());
         plan_analysis_json.append_option(r.plan_analysis_json.as_deref());
         regression_analysis_json.append_option(r.regression_analysis_json.as_deref());
+        plan_timestamp.append_option(r.plan_timestamp.map(|t| t.timestamp_micros()));
     }
 
     let columns: Vec<ArrayRef> = vec![
@@ -1412,6 +1434,7 @@ fn build_statements_batch(
         Arc::new(metadata_json.finish()),
         Arc::new(plan_analysis_json.finish()),
         Arc::new(regression_analysis_json.finish()),
+        Arc::new(plan_timestamp.finish()),
     ];
 
     Ok(RecordBatch::try_new(schema, columns)?)
@@ -1682,13 +1705,16 @@ fn opt_bool_col(batch: &RecordBatch, name: &str, row: usize) -> Option<bool> {
 }
 
 fn ts_col(batch: &RecordBatch, name: &str, row: usize) -> DateTime<Utc> {
-    batch
-        .column_by_name(name)
-        .and_then(|c| {
-            let micros = c.as_primitive::<TimestampMicrosecondType>().value(row);
-            Utc.timestamp_micros(micros).single()
-        })
-        .unwrap_or_else(Utc::now)
+    opt_ts_col(batch, name, row).unwrap_or_else(Utc::now)
+}
+
+fn opt_ts_col(batch: &RecordBatch, name: &str, row: usize) -> Option<DateTime<Utc>> {
+    let col = batch.column_by_name(name)?;
+    if col.is_null(row) {
+        return None;
+    }
+    let micros = col.as_primitive::<TimestampMicrosecondType>().value(row);
+    Utc.timestamp_micros(micros).single()
 }
 
 fn opt_latency_buckets_col(
@@ -1766,6 +1792,7 @@ fn decode_statement_row(batch: &RecordBatch, row: usize) -> Result<StatementReco
         metadata_json: opt_str_col(batch, "metadata_json", row),
         plan_analysis_json: opt_str_col(batch, "plan_analysis_json", row),
         regression_analysis_json: opt_str_col(batch, "regression_analysis_json", row),
+        plan_timestamp: opt_ts_col(batch, "plan_timestamp", row),
     })
 }
 
@@ -1785,6 +1812,11 @@ fn decode_histograms_batch(batch: &RecordBatch) -> Result<Vec<HistogramRecord>> 
         });
     }
     Ok(out)
+}
+
+/// `rows` comes from the manifest and may be wrong, so it is only a hint.
+fn initial_capacity(table: &TableManifest) -> usize {
+    table.rows.min(64 * 1024) as usize
 }
 
 fn file_xxh3_hex(path: &Path) -> Result<String> {

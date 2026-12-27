@@ -102,7 +102,7 @@ pub fn record_successful_parse(backend: &dyn MetricsBackend) {
 }
 
 /// Backend names this build actually supports.
-fn available_backend_names() -> Vec<&'static str> {
+pub(crate) fn available_backend_names() -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut names: Vec<&'static str> = Vec::new();
     #[cfg(feature = "prometheus")]
@@ -114,6 +114,37 @@ fn available_backend_names() -> Vec<&'static str> {
         names.push("opentelemetry");
     }
     names
+}
+
+/// Refuse a one-shot command (`process`, `process-rest`) that would lose its data.
+///
+/// The Prometheus backend only holds values in memory for a scrape of the
+/// running process. A one-shot command serves no `/metrics` and exits, so its
+/// values disappear, while its file checkpoints stay in the state database and
+/// make the daemon skip the same content. Call this before the first checkpoint
+/// is written.
+pub fn ensure_one_shot_export(
+    cfg: &crate::config::MetricsConfig,
+    command: &str,
+) -> anyhow::Result<()> {
+    let is_prometheus = |name: &String| name == "prometheus";
+    if cfg.backends.iter().all(is_prometheus) {
+        anyhow::bail!(
+            "`{command}` needs the \"opentelemetry\" backend, but metrics.backends is {:?}. \
+             Prometheus metrics exist only while the daemon runs, so `{command}` would discard \
+             them and mark the logs as read. No log was read. To export old logs with \
+             Prometheus, add their paths to log_parsing.log_paths and run `daemon`: it reads \
+             every matching file from the start the first time it sees it.",
+            cfg.backends
+        );
+    }
+    if cfg.backends.iter().any(is_prometheus) {
+        tracing::warn!(
+            "`{command}` sends metrics to the opentelemetry backend only; the Prometheus \
+             /metrics endpoint of the daemon will not include these logs"
+        );
+    }
+    Ok(())
 }
 
 /// Build the configured metrics backend(s) from `metrics.backends`.

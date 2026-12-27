@@ -68,6 +68,10 @@ const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 /// Upper bound on one accumulated log entry (query text + plan lines).
 const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 
+/// How much of a file [`probe_log_file`] reads before it gives up.
+#[cfg(feature = "file-io")]
+const PROBE_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
+
 /// Retained-plan count at which [`PostgreSQLLogParser::parse_with_progress`]
 /// warns.
 ///
@@ -85,6 +89,44 @@ const PLAN_RETENTION_WARN_THRESHOLD: usize = 500_000;
 fn with_database(mut plan: QueryPlan, database: &Option<Arc<str>>) -> QueryPlan {
     plan.database.clone_from(database);
     plan
+}
+
+/// What the start of a file looks like, as reported by [`probe_log_file`].
+#[cfg(feature = "file-io")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFileProbe {
+    /// The file has no lines.
+    Empty,
+    /// No line starts with a timestamp that the parser recognizes.
+    NoLogLines,
+    /// At least one line has the shape of a PostgreSQL log line.
+    LogLines,
+}
+
+/// Check whether `file_path` has lines in the expected PostgreSQL log format.
+///
+/// Callers use this to explain a parse that found no plans. It stops at the
+/// first match and reads at most [`PROBE_BYTES`] of (decompressed) content.
+#[cfg(feature = "file-io")]
+pub fn probe_log_file<P: AsRef<Path>>(file_path: P) -> anyhow::Result<LogFileProbe> {
+    let (reader, _) = PostgreSQLLogParser::create_reader(file_path)?;
+    let mut reader = reader.take(PROBE_BYTES);
+    let patterns = RegexPatterns::default();
+    let mut line = Vec::new();
+    let mut probe = LogFileProbe::Empty;
+    while reader
+        .read_until(b'\n', &mut line)
+        .context("Failed to read line from log file")?
+        > 0
+    {
+        let text = String::from_utf8_lossy(&line);
+        if split_log_line(text.trim_end(), &patterns.log_line_regex).is_some() {
+            return Ok(LogFileProbe::LogLines);
+        }
+        probe = LogFileProbe::NoLogLines;
+        line.clear();
+    }
+    Ok(probe)
 }
 
 pub trait PlanSink {
@@ -521,8 +563,9 @@ impl PostgreSQLLogParser {
             );
         }
 
-        // Final progress update
-        progress_callback(1.0, 0);
+        // Final progress update. It carries the plans accepted since the last
+        // periodic update, so the deltas add up to the number of plans.
+        progress_callback(1.0, sink.accepted().saturating_sub(plans_processed));
 
         Ok(())
     }
@@ -753,7 +796,9 @@ impl PostgreSQLLogParser {
                             let _ = tx.send(ParseProgress::Error {
                                 file_index,
                                 file_path: file_path.clone(),
-                                error: format!("Parse error: {}", e),
+                                // `{:#}` keeps the cause: the context alone
+                                // reads "Failed to read line from log file".
+                                error: format!("{e:#}"),
                             });
                             // A failed file contributes nothing; an empty
                             // grouper is the reduction's identity, so the
@@ -958,6 +1003,21 @@ impl Default for PostgreSQLLogParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_deltas_add_up_to_the_number_of_plans() {
+        let entry = "2025-06-15 10:00:01.000 UTC [1] LOG:  duration: 5.0 ms  plan:\n\
+                     \tQuery Text: SELECT 1\n\
+                     \tResult  (cost=0.00..0.01 rows=1 width=4)\n";
+        // Past the 10,000-line update, and not a multiple of it.
+        let log = entry.repeat(3500);
+        let mut reported = 0;
+        let plans = PostgreSQLLogParser::new()
+            .parse_string_with_progress(&log, |_, delta| reported += delta)
+            .unwrap();
+        assert_eq!(plans.len(), 3500);
+        assert_eq!(reported, 3500);
+    }
 
     #[test]
     fn with_byte_limits_truncates_long_line() {

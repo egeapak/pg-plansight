@@ -14,8 +14,9 @@ A Cargo workspace (edition 2024) with the following members:
 - Groups similar queries and calculates aggregate statistics
 - Provides interactive TUI for browsing results
 - Supports compressed log files (gzip, bzip2)
-- Export/import analysis results as JSON for archiving and sharing
-- In-database capture via a pgrx PostgreSQL extension (PG 12–18)
+- Export/import analysis results as JSON or Parquet bundles (`.plansight`)
+- Search, compare, pull and archive bundles with subcommands (`query`, `diff`, `index`, `pull`, `archive`)
+- In-database capture via a pgrx PostgreSQL extension (PG 12–19)
 
 ## Key Files
 - `crates/tui/src/main.rs` - CLI entry point (the `pg-plansight` binary)
@@ -25,9 +26,14 @@ A Cargo workspace (edition 2024) with the following members:
 - `crates/core/src/export.rs` - Export/import functionality for analysis results
 - `crates/core/src/analysis/` - Modular query analyzers
 - `crates/tui/src/ui/` - TUI implementation with state management
+- `crates/storage/` - Parquet bundles and the SQLite search index
+- `crates/pg-client/` - Shared PostgreSQL client
+- `crates/ml-llm/` - Local root-cause summaries and LoRA training
 - `crates/exporter/` - Prometheus/OpenTelemetry exporter daemon
+- `crates/bench-harness/` - Docker-based benchmarks and the real-PostgreSQL parser test
 - `crates/pg_extension/` - pgrx PostgreSQL extension (independent workspace)
 - `crates/core/examples/` - Runnable library examples
+- `docs/CLI.md` - Command-line reference
 - `docs/EXPORT_IMPORT.md` - Export/import feature documentation
 
 ## Build & Run

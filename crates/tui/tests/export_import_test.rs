@@ -68,6 +68,7 @@ fn create_test_processed_query(
         metadata: None,
         regression_analysis: None,
         plan_analysis: None,
+        imported_fingerprint: None,
     }
 }
 

@@ -13,6 +13,12 @@ use pg_plansight_core::{
 };
 use std::collections::HashMap;
 
+thread_local! {
+    /// Kept for the life of the process: building one compiles several regexes
+    /// (about 0.85 ms), and synchronous mode needs one for every capture.
+    static CAPTURE_PARSER: PostgreSQLLogParser = PostgreSQLLogParser::new();
+}
+
 /// One captured execution from the in-process hook (Phase 2b).
 pub struct Capture {
     pub timestamp: chrono::DateTime<chrono::Utc>,
@@ -161,7 +167,6 @@ pub fn aggregate_log(
 /// Reduce a batch of in-process captures (Phase 2b) to one [`StatRow`] per
 /// distinct fingerprint, using the same grouping/analysis as [`aggregate_log`].
 pub fn aggregate_captures(captures: Vec<Capture>, slo_threshold_ms: f64) -> Vec<StatRow> {
-    let parser = PostgreSQLLogParser::new();
     // Map normalized query → core queryId (any non-zero in the group). Keying on
     // the normalized form (shared by all executions of a fingerprint) means the
     // representative row gets the group's id even if its own execution recorded
@@ -190,19 +195,21 @@ pub fn aggregate_captures(captures: Vec<Capture>, slo_threshold_ms: f64) -> Vec<
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()
         .build();
-    processed
-        .into_values()
-        .map(|pq| {
-            build_stat_row(
-                &parser,
-                &engine,
-                pq,
-                &qid_by_norm,
-                slo_threshold_ms,
-                batch_total_duration_ms,
-            )
-        })
-        .collect()
+    CAPTURE_PARSER.with(|parser| {
+        processed
+            .into_values()
+            .map(|pq| {
+                build_stat_row(
+                    parser,
+                    &engine,
+                    pq,
+                    &qid_by_norm,
+                    slo_threshold_ms,
+                    batch_total_duration_ms,
+                )
+            })
+            .collect()
+    })
 }
 
 /// Sum finite positive `total_duration_ms` across all groups in a batch so each

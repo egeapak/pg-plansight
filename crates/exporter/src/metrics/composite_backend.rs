@@ -89,9 +89,21 @@ impl MetricsBackend for CompositeBackend {
         }
     }
 
+    fn increment_scan_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
+        for backend in &self.backends {
+            backend.increment_scan_type_by(labels, count);
+        }
+    }
+
     fn increment_join_type(&self, labels: &HashMap<&str, String>) {
         for backend in &self.backends {
             backend.increment_join_type(labels);
+        }
+    }
+
+    fn increment_join_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
+        for backend in &self.backends {
+            backend.increment_join_type_by(labels, count);
         }
     }
 
@@ -186,10 +198,12 @@ impl MetricsBackend for CompositeBackend {
     }
 
     fn shutdown(&self) -> Result<()> {
+        // Shut down every backend, then report the first failure.
+        let mut result = Ok(());
         for backend in &self.backends {
-            backend.shutdown()?;
+            result = result.and(backend.shutdown());
         }
-        Ok(())
+        result
     }
 }
 

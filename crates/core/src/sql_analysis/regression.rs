@@ -65,7 +65,8 @@ pub struct MetricRegression {
     pub baseline_value: f64,
     /// Percentage change
     pub percentage_change: f64,
-    /// Statistical significance
+    /// Two-sided p-value of the difference between baseline and current
+    /// executions (lower = less likely to be chance)
     pub statistical_significance: f64,
     /// Time when regression started
     pub regression_start: Option<DateTime<Utc>>,
@@ -374,6 +375,108 @@ pub struct PerformanceDataPoint {
     pub cache_hit_ratio: Option<f64>,
 }
 
+/// Significance level for the engines that carry no `RegressionDetectionConfig`.
+const DEFAULT_SIGNIFICANCE_LEVEL: f64 = 0.05;
+
+/// Shortest duration used on the log scale. PostgreSQL logs durations with
+/// microsecond resolution, so `0.000 ms` means "below this".
+const MIN_LOGGED_DURATION_MS: f64 = 0.001;
+
+/// Two-sided p-value of a Mann-Whitney U test between two samples.
+///
+/// Query latencies are heavily skewed, so a test on means reacts to a few slow
+/// executions. This test uses only the order of the values. It uses the normal
+/// approximation with tie and continuity corrections; below eight values in
+/// total (4 + 4), two distinct samples cannot reach p < 0.05.
+fn mann_whitney_p_value(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 1.0;
+    }
+
+    let mut pooled: Vec<(f64, bool)> = a
+        .iter()
+        .map(|&v| (v, true))
+        .chain(b.iter().map(|&v| (v, false)))
+        .collect();
+    pooled.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    // Sum the ranks of `a`, giving tied values their average rank.
+    let mut rank_sum_a = 0.0;
+    let mut tie_term = 0.0;
+    let mut ranked = 0usize;
+    for group in pooled.chunk_by(|x, y| x.0 == y.0) {
+        let ties = group.len() as f64;
+        let average_rank = ranked as f64 + (ties + 1.0) / 2.0;
+        rank_sum_a += average_rank * group.iter().filter(|(_, in_a)| *in_a).count() as f64;
+        tie_term += ties.powi(3) - ties;
+        ranked += group.len();
+    }
+
+    let (n_a, n_b) = (a.len() as f64, b.len() as f64);
+    let n = n_a + n_b;
+    let u = rank_sum_a - n_a * (n_a + 1.0) / 2.0;
+    let variance = n_a * n_b / 12.0 * (n + 1.0 - tie_term / (n * (n - 1.0)));
+    if variance <= 0.0 {
+        return 1.0; // All values are equal.
+    }
+    let z = ((u - n_a * n_b / 2.0).abs() - 0.5).max(0.0) / variance.sqrt();
+    erfc(z / std::f64::consts::SQRT_2).min(1.0)
+}
+
+/// Complementary error function for `x >= 0` (Chebyshev fit from Numerical
+/// Recipes, relative error below 1.2e-7). Kept local because `statrs` is
+/// optional and the basic engine must work without it.
+fn erfc(x: f64) -> f64 {
+    const COEFFICIENTS: [f64; 10] = [
+        0.17087277,
+        -0.82215223,
+        1.48851587,
+        -1.13520398,
+        0.27886807,
+        -0.18628806,
+        0.09678418,
+        0.37409196,
+        1.00002368,
+        -1.26551223,
+    ];
+    let t = 1.0 / (1.0 + 0.5 * x);
+    let polynomial = COEFFICIENTS.iter().fold(0.0, |acc, c| acc * t + c);
+    t * (polynomial - x * x).exp()
+}
+
+fn mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// Relative slowdown of a typical execution (0.5 = 50% slower).
+///
+/// This is the smaller of the change in the mean and the change in the
+/// geometric mean. A few very slow executions move the mean a lot but the
+/// geometric mean only a little, so they cannot inflate the severity. Returns
+/// 0.0 when the baseline is zero, because a ratio against it is undefined.
+fn typical_change(baseline: &[f64], current: &[f64]) -> f64 {
+    let baseline_mean = mean(baseline);
+    if baseline_mean <= 0.0 || !baseline_mean.is_finite() {
+        return 0.0;
+    }
+    let mean_change = (mean(current) - baseline_mean) / baseline_mean;
+
+    let mean_log = |values: &[f64]| {
+        values
+            .iter()
+            .map(|v| v.max(MIN_LOGGED_DURATION_MS).ln())
+            .sum::<f64>()
+            / values.len().max(1) as f64
+    };
+    let geometric_change = (mean_log(current) - mean_log(baseline)).exp() - 1.0;
+
+    let change = mean_change.min(geometric_change);
+    if change.is_finite() { change } else { 0.0 }
+}
+
 /// Performance regression detector
 #[cfg(feature = "regression-analysis")]
 pub struct RegressionDetector {
@@ -516,6 +619,13 @@ impl RegressionDetector {
             return TrendDirection::Volatile;
         }
 
+        // A direction needs more than a difference between two sample means.
+        let values = Self::execution_times(data);
+        let (first_half, second_half) = values.split_at(mid_point);
+        if mann_whitney_p_value(first_half, second_half) >= self.config.significance_level {
+            return TrendDirection::Stable;
+        }
+
         match change_ratio {
             r if r > 0.05 => TrendDirection::Degrading,
             r if r < -0.05 => TrendDirection::Improving,
@@ -634,37 +744,55 @@ impl RegressionDetector {
 
     /// Detect change points in performance
     fn detect_change_points(&self, data: &[PerformanceDataPoint]) -> Result<Vec<ChangePoint>> {
-        let mut change_points = Vec::new();
         let window_size = (data.len() / 10).clamp(5, 50); // Adaptive window size
+        let values = Self::execution_times(data);
+        let windows = |i: usize| (&values[i - window_size..i], &values[i..i + window_size]);
 
-        for i in window_size..data.len().saturating_sub(window_size) {
-            let before = &data[(i - window_size)..i];
-            let after = &data[i..(i + window_size)];
+        // Sliding windows see one step at several neighbouring positions. Keep
+        // only the position with the largest change from each unbroken run.
+        let mut peaks: Vec<(usize, f64)> = Vec::new();
+        let mut previous: Option<(usize, bool)> = None;
+        for i in window_size..values.len().saturating_sub(window_size) {
+            let (before, after) = windows(i);
+            let before_avg = mean(before);
+            if before_avg <= 0.0 {
+                continue; // The relative change is undefined.
+            }
+            let change = (mean(after) - before_avg) / before_avg;
+            if change.abs() <= 0.2 {
+                continue; // 20% change threshold
+            }
 
-            let before_avg = self.calculate_average_execution_time(before);
-            let after_avg = self.calculate_average_execution_time(after);
+            let slower = change > 0.0;
+            match peaks.last_mut() {
+                Some(peak) if previous == Some((i - 1, slower)) => {
+                    if change.abs() > peak.1.abs() {
+                        *peak = (i, change);
+                    }
+                }
+                _ => peaks.push((i, change)),
+            }
+            previous = Some((i, slower));
+        }
 
-            let change_magnitude = (after_avg - before_avg) / before_avg;
-
-            if change_magnitude.abs() > 0.2 {
-                // 20% change threshold
-                let change_type = if change_magnitude > 0.0 {
+        Ok(peaks
+            .into_iter()
+            .filter(|&(i, _)| {
+                let (before, after) = windows(i);
+                mann_whitney_p_value(before, after) < self.config.significance_level
+            })
+            .map(|(i, change)| ChangePoint {
+                timestamp: data[i].timestamp,
+                change_type: if change > 0.0 {
                     ChangeType::Degradation
                 } else {
                     ChangeType::Improvement
-                };
-
-                change_points.push(ChangePoint {
-                    timestamp: data[i].timestamp,
-                    change_type,
-                    magnitude: change_magnitude.abs(),
-                    confidence: 0.8, // Simplified confidence calculation
-                    possible_causes: self.infer_possible_causes(change_magnitude),
-                });
-            }
-        }
-
-        Ok(change_points)
+                },
+                magnitude: change.abs(),
+                confidence: 0.8, // Simplified confidence calculation
+                possible_causes: self.infer_possible_causes(change),
+            })
+            .collect())
     }
 
     /// Infer possible causes of performance changes
@@ -890,31 +1018,30 @@ impl RegressionDetector {
 
         // Split data into baseline and current periods
         let split_point = data.len() * 3 / 4; // Use last 25% as current period
-        let baseline_data = &data[..split_point];
-        let current_data = &data[split_point..];
+        let values = Self::execution_times(data);
+        let (baseline, current) = values.split_at(split_point);
 
-        // Analyze execution time regression
-        let baseline_avg = self.calculate_average_execution_time(baseline_data);
-        let current_avg = self.calculate_average_execution_time(current_data);
+        let baseline_avg = mean(baseline);
+        let current_avg = mean(current);
         if baseline_avg <= 0.0 {
             return Ok(regressions);
         }
-        let percentage_change = (current_avg - baseline_avg) / baseline_avg;
 
         // Only slower-than-baseline counts as a regression; a large negative
         // change is an improvement and must not be reported as Critical.
-        if percentage_change > self.config.regression_thresholds.minor_threshold {
-            let severity = self.classify_regression_severity(percentage_change);
-            let significance = self.calculate_statistical_significance(baseline_data, current_data);
-
+        let change = typical_change(baseline, current);
+        let p_value = mann_whitney_p_value(baseline, current);
+        if change > self.config.regression_thresholds.minor_threshold
+            && p_value < self.config.significance_level
+        {
             regressions.push(MetricRegression {
                 metric: PerformanceMetric::AvgExecutionTime,
-                severity,
+                severity: self.classify_regression_severity(change),
                 current_value: current_avg,
                 baseline_value: baseline_avg,
-                percentage_change: percentage_change * 100.0,
-                statistical_significance: significance,
-                regression_start: Some(current_data.first().unwrap().timestamp),
+                percentage_change: (current_avg - baseline_avg) / baseline_avg * 100.0,
+                statistical_significance: p_value,
+                regression_start: Some(data[split_point].timestamp),
             });
         }
 
@@ -934,23 +1061,8 @@ impl RegressionDetector {
         }
     }
 
-    /// Calculate statistical significance using proper Welch's t-test
-    fn calculate_statistical_significance(
-        &self,
-        baseline: &[PerformanceDataPoint],
-        current: &[PerformanceDataPoint],
-    ) -> f64 {
-        let baseline_values: Vec<f64> = baseline.iter().map(|p| p.execution_time_ms).collect();
-        let current_values: Vec<f64> = current.iter().map(|p| p.execution_time_ms).collect();
-
-        // Use proper Welch's t-test
-        match self
-            .stats_calc
-            .welch_t_test(&baseline_values, &current_values)
-        {
-            Ok(result) => result.p_value,
-            Err(_) => 1.0, // No significant difference if test fails
-        }
+    fn execution_times(data: &[PerformanceDataPoint]) -> Vec<f64> {
+        data.iter().map(|p| p.execution_time_ms).collect()
     }
 
     /// Calculate average execution time
@@ -1192,12 +1304,36 @@ pub trait RegressionEngine {
     fn analyze(&self, data: &[PerformanceDataPoint]) -> Option<RegressionAnalysis>;
 }
 
-/// Heuristic regression analysis for small datasets (3-9 executions).
+/// The split into earlier and later executions with the strongest evidence of a
+/// change, and its p-value.
 ///
-/// Ported verbatim from the former `log_parser::create_basic_regression_analysis`,
-/// reading `PerformanceDataPoint.timestamp` / `.execution_time_ms` instead of
-/// `QueryPlan.timestamp` / `.duration_ms`. The cutoffs are fixed constants (matching
-/// the original behavior); `thresholds` is accepted for interface symmetry.
+/// One split at the middle dilutes a slowdown that starts late: most of the
+/// second half is still fast. So this also tries the last quarter (at least
+/// three executions). The p-value is not corrected for the second try. For a
+/// slowdown, the two tries together give about 4% false alarms at p < 0.05.
+fn strongest_split(durations: &[f64]) -> (usize, f64) {
+    let n = durations.len();
+    let p_value_at = |split: usize| {
+        let (earlier, later) = durations.split_at(split);
+        mann_whitney_p_value(earlier, later)
+    };
+    let middle = (n / 2, p_value_at(n / 2));
+    let late_split = (n * 3 / 4).min(n.saturating_sub(3));
+    if late_split <= n / 2 {
+        return middle;
+    }
+    let late = (late_split, p_value_at(late_split));
+    if late.1 < middle.1 { late } else { middle }
+}
+
+/// Regression analysis for small datasets, and for builds without `statrs`.
+///
+/// Compares later executions with earlier ones at two split points, see
+/// [`strongest_split`]. A change counts only when it is statistically
+/// significant, so fewer than eight executions report no regression in
+/// practice: the evidence cannot rule out chance.
+/// The cutoffs are fixed constants; `thresholds` is accepted for interface
+/// symmetry.
 pub fn basic_regression(
     data: &[PerformanceDataPoint],
     _thresholds: &RegressionThresholds,
@@ -1214,28 +1350,20 @@ pub fn basic_regression(
     let durations: Vec<f64> = sorted_points.iter().map(|p| p.execution_time_ms).collect();
     let avg_duration = durations.iter().sum::<f64>() / durations.len() as f64;
 
-    // Simple trend analysis: compare first half vs second half
-    let mid_point = durations.len() / 2;
-    let (first_half_avg, second_half_avg) = if mid_point == 0 {
-        (avg_duration, avg_duration)
+    let (split_point, p_value) = strongest_split(&durations);
+    let (baseline, current) = durations.split_at(split_point);
+    let baseline_avg = if baseline.is_empty() {
+        avg_duration
     } else {
-        (
-            durations[..mid_point].iter().sum::<f64>() / mid_point as f64,
-            durations[mid_point..].iter().sum::<f64>() / (durations.len() - mid_point) as f64,
-        )
+        mean(baseline)
     };
+    let current_avg = mean(current);
 
-    // A zero baseline yields ±inf, which then classifies as a Critical
-    // regression with maximum "confidence" (f64::min propagates the non-NaN
-    // operand, so the trend-strength clamp returns 1.0 for garbage). This is
-    // not hypothetical: staging commonly runs
-    // `auto_explain.log_min_duration = 0`, so `duration: 0.000 ms` entries are
-    // routine and a first half of all zeros is easy to hit. The statistical
-    // path already guards this; the basic path did not. A ratio against a zero
-    // baseline is undefined, not infinite, so report no change.
-    let percentage_change = if first_half_avg > 0.0 && first_half_avg.is_finite() {
-        let change = ((second_half_avg - first_half_avg) / first_half_avg) * 100.0;
-        if change.is_finite() { change } else { 0.0 }
+    // Report no change when the difference can be chance. A zero baseline also
+    // gives no change: with `auto_explain.log_min_duration = 0`, a baseline
+    // of `0.000 ms` entries is routine and the ratio against it is undefined.
+    let percentage_change = if p_value < DEFAULT_SIGNIFICANCE_LEVEL {
+        typical_change(baseline, current) * 100.0
     } else {
         0.0
     };
@@ -1265,11 +1393,11 @@ pub fn basic_regression(
             } else {
                 RegressionSeverity::High
             },
-            current_value: second_half_avg,
-            baseline_value: first_half_avg,
-            percentage_change,
-            statistical_significance: 0.7, // Lower confidence for small datasets
-            regression_start: sorted_points.get(mid_point).map(|p| p.timestamp),
+            current_value: current_avg,
+            baseline_value: baseline_avg,
+            percentage_change: (current_avg - baseline_avg) / baseline_avg * 100.0,
+            statistical_significance: p_value,
+            regression_start: sorted_points.get(split_point).map(|p| p.timestamp),
         }]
     } else {
         vec![]
@@ -1353,7 +1481,7 @@ pub fn basic_regression(
             distribution: DistributionAnalysis {
                 distribution_type: DistributionType::Normal,
                 mean: avg_duration,
-                std_dev: (second_half_avg - first_half_avg).abs().max(1.0), // Simple approximation
+                std_dev: (current_avg - baseline_avg).abs().max(1.0), // Simple approximation
                 skewness: 0.0,           // Not calculated for basic analysis
                 kurtosis: 0.0,           // Not calculated for basic analysis
                 outlier_percentage: 0.0, // Not calculated for basic analysis
@@ -1720,17 +1848,175 @@ mod tests {
     #[test]
     fn test_basic_regression_upward_trend_degrading() {
         let engine = BasicRegressionEngine::default();
-        // Clear upward trend across >= 3 points: second half avg >> first half avg.
-        let data = vec![
-            basic_point(0, 100.0),
-            basic_point(1, 100.0),
-            basic_point(2, 300.0),
-            basic_point(3, 300.0),
-        ];
+        // Every execution in the second half is slower than all in the first.
+        let data: Vec<_> = [100.0, 104.0, 98.0, 101.0, 300.0, 310.0, 295.0, 305.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ms)| basic_point(i as i64, ms))
+            .collect();
         let analysis = engine.analyze(&data).expect("should produce analysis");
         assert_eq!(analysis.temporal_analysis.trend, TrendDirection::Degrading);
         assert_ne!(analysis.status, RegressionStatus::None);
         assert!(!analysis.metric_regressions.is_empty());
+    }
+
+    /// Deterministic log-normal latencies: median 10 ms, sigma 0.8. The last
+    /// quarter is multiplied by `slowdown`.
+    fn log_normal_data(seed: u64, count: usize, slowdown: f64) -> Vec<PerformanceDataPoint> {
+        let mut state = seed;
+        let mut uniform = || {
+            // SplitMix64
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        (0..count)
+            .map(|i| {
+                let radius = (-2.0 * (1.0 - uniform()).ln()).sqrt();
+                let normal = radius * (std::f64::consts::TAU * uniform()).cos();
+                let factor = if i < count * 3 / 4 { 1.0 } else { slowdown };
+                basic_point(i as i64, 10.0 * (0.8 * normal).exp() * factor)
+            })
+            .collect()
+    }
+
+    /// Share of 1,000 generated series that the engine reports as regressed.
+    fn regression_rate(engine: &dyn RegressionEngine, count: usize, slowdown: f64) -> f64 {
+        const TRIALS: u64 = 1_000;
+        let flagged = (0..TRIALS)
+            .filter(|trial| {
+                // Spread the seeds so that the SplitMix64 streams do not overlap.
+                let seed = trial.wrapping_mul(0xD134_2543_DE82_EF95);
+                let analysis = engine
+                    .analyze(&log_normal_data(seed, count, slowdown))
+                    .expect("enough data");
+                assert_eq!(
+                    analysis.metric_regressions.is_empty(),
+                    analysis.status == RegressionStatus::None
+                );
+                analysis.status != RegressionStatus::None
+            })
+            .count();
+        flagged as f64 / TRIALS as f64
+    }
+
+    #[test]
+    fn test_stationary_data_is_rarely_a_regression() {
+        let engines: [Box<dyn RegressionEngine>; 2] = [
+            default_regression_engine(),
+            Box::new(BasicRegressionEngine::default()),
+        ];
+        for engine in &engines {
+            for count in [4, 8, 10, 15, 20, 29, 40, 100, 400] {
+                let rate = regression_rate(engine.as_ref(), count, 1.0);
+                // About 4% expected with two splits; the rest is sampling noise.
+                assert!(rate <= 0.06, "{count} executions: {rate} flagged");
+            }
+        }
+    }
+
+    #[test]
+    fn test_late_slowdown_is_detected_in_small_groups() {
+        // The slowdown starts in the last quarter, so half of the second half
+        // is still fast.
+        for (count, slowdown, minimum) in [(10, 5.0, 0.5), (20, 2.5, 0.45), (29, 2.5, 0.65)] {
+            for engine in [
+                default_regression_engine(),
+                Box::new(BasicRegressionEngine::default()),
+            ] {
+                let rate = regression_rate(engine.as_ref(), count, slowdown);
+                assert!(
+                    rate >= minimum,
+                    "{count} executions, {slowdown}x: {rate} detected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_late_slowdown_with_little_noise_is_always_detected() {
+        for count in 10..30 {
+            let start = count * 3 / 4;
+            let data: Vec<_> = (0..count)
+                .map(|i| {
+                    let base = if i < start { 100.0 } else { 250.0 };
+                    basic_point(i as i64, base + (i * 7 % 11) as f64)
+                })
+                .collect();
+            let analysis = basic_regression(&data, &RegressionThresholds::default());
+            assert_eq!(analysis.status, RegressionStatus::Critical, "{count}");
+            assert_eq!(
+                analysis.metric_regressions[0].regression_start,
+                Some(data[start].timestamp)
+            );
+        }
+    }
+
+    #[test]
+    fn test_real_slowdown_is_still_detected_in_noisy_data() {
+        let engine = default_regression_engine();
+        for (count, minimum) in [(40, 0.75), (100, 0.9), (400, 0.99)] {
+            let rate = regression_rate(engine.as_ref(), count, 2.5);
+            assert!(rate >= minimum, "{count} executions: {rate} detected");
+        }
+    }
+
+    #[test]
+    fn test_one_slow_execution_is_not_a_regression() {
+        // The mean of the last quarter is about 16x the baseline mean.
+        let mut data: Vec<_> = (0..40)
+            .map(|i| basic_point(i, 100.0 + (i % 7) as f64))
+            .collect();
+        data[35].execution_time_ms = 15_000.0;
+        let analysis = default_regression_engine().analyze(&data).unwrap();
+        assert_eq!(analysis.status, RegressionStatus::None);
+        assert!(analysis.metric_regressions.is_empty());
+    }
+
+    #[test]
+    fn test_mann_whitney_p_value() {
+        // Reference value computed separately with `math.erfc` in Python.
+        let a: Vec<f64> = (1..=10).map(f64::from).collect();
+        let b: Vec<f64> = (6..=15).map(f64::from).collect();
+        let p = mann_whitney_p_value(&a, &b);
+        assert!((p - mann_whitney_p_value(&b, &a)).abs() < 1e-12);
+        assert!((p - 0.005_075_392).abs() < 1e-5, "p = {p}");
+
+        assert_eq!(mann_whitney_p_value(&[5.0; 6], &[5.0; 6]), 1.0);
+        assert_eq!(mann_whitney_p_value(&[], &a), 1.0);
+        // Complete separation of 3 + 3 values is not enough evidence.
+        assert!(mann_whitney_p_value(&[1.0, 2.0, 3.0], &[7.0, 8.0, 9.0]) > 0.05);
+        assert!(mann_whitney_p_value(&[1.0, 2.0, 3.0, 4.0], &[6.0, 7.0, 8.0, 9.0]) < 0.05);
+    }
+
+    #[cfg(feature = "regression-analysis")]
+    #[test]
+    fn test_one_step_gives_one_change_point() {
+        let data: Vec<_> = (0..100)
+            .map(|i| {
+                let base = if i < 50 { 100.0 } else { 200.0 };
+                basic_point(i, base + (i % 5) as f64)
+            })
+            .collect();
+        let result = RegressionDetector::new().analyze(&data).unwrap();
+        let change_points = &result.temporal_analysis.change_points;
+        assert_eq!(change_points.len(), 1, "{change_points:?}");
+        assert_eq!(change_points[0].timestamp, data[50].timestamp);
+        assert_eq!(change_points[0].change_type, ChangeType::Degradation);
+    }
+
+    #[cfg(feature = "regression-analysis")]
+    #[test]
+    fn test_change_points_with_zero_baseline_are_finite() {
+        let data: Vec<_> = (0..100)
+            .map(|i| basic_point(i, if i < 50 { 0.0 } else { 20.0 }))
+            .collect();
+        let result = RegressionDetector::new().analyze(&data).unwrap();
+        for change_point in &result.temporal_analysis.change_points {
+            assert!(change_point.magnitude.is_finite());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::metrics::MetricsBackend;
-use crate::state::{FileState, QueryKey, StateManager};
+use crate::state::{DriftModelEntry, FileState, QueryKey, StateManager};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use pg_plansight_core::{
@@ -42,6 +42,15 @@ pub struct LogCollector {
     drift_models: std::collections::HashMap<QueryKey, DriftModel>,
     /// FIFO insertion order for bounded eviction of `drift_models`.
     drift_model_order: std::collections::VecDeque<QueryKey>,
+    /// State not written yet; see [`LogCollector::with_deferred_state`].
+    /// `None` in the daemon, which writes state in every cycle.
+    deferred: Option<DeferredState>,
+}
+
+#[derive(Default)]
+struct DeferredState {
+    files: std::collections::HashMap<PathBuf, FileState>,
+    drift_models: std::collections::HashMap<QueryKey, [u8; DRIFT_MODEL_SERIALIZED_LEN]>,
 }
 
 /// Per-file runtime state that does not need to survive restarts.
@@ -205,6 +214,7 @@ impl LogCollector {
             slow_thresholds,
             drift_models: std::collections::HashMap::new(),
             drift_model_order: std::collections::VecDeque::new(),
+            deferred: None,
         })
     }
 
@@ -264,6 +274,10 @@ impl LogCollector {
     }
 
     async fn get_file_state_async(&self, log_path: &Path) -> Result<Option<FileState>> {
+        // Two patterns can match one file; the second must see the first read.
+        if let Some(state) = self.deferred.as_ref().and_then(|d| d.files.get(log_path)) {
+            return Ok(Some(state.clone()));
+        }
         let sm = self.state_manager.clone();
         let path = log_path.to_path_buf();
         tokio::task::spawn_blocking(move || sm.get_file_state(&path))
@@ -271,7 +285,13 @@ impl LogCollector {
             .context("SQLite get_file_state task panicked")?
     }
 
-    async fn update_file_state_async(&self, state: &FileState) -> Result<()> {
+    async fn update_file_state_async(&mut self, state: &FileState) -> Result<()> {
+        if let Some(deferred) = &mut self.deferred {
+            deferred
+                .files
+                .insert(state.file_path.clone(), state.clone());
+            return Ok(());
+        }
         let sm = self.state_manager.clone();
         let state = state.clone();
         tokio::task::spawn_blocking(move || sm.update_file_state(&state))
@@ -429,6 +449,31 @@ impl LogCollector {
         self.metrics.record_export_duration(&labels_map, duration);
 
         Ok(())
+    }
+
+    /// Keep checkpoints and drift models in memory until
+    /// [`Self::commit_deferred_state`].
+    ///
+    /// For one-shot commands: their metrics are delivered by the final flush.
+    /// If the process fails or is killed before that, the state database must
+    /// not say that the logs were read.
+    pub fn with_deferred_state(mut self) -> Self {
+        self.deferred = Some(DeferredState::default());
+        self
+    }
+
+    /// Write the state kept by [`Self::with_deferred_state`].
+    pub fn commit_deferred_state(&mut self) -> Result<()> {
+        let Some(deferred) = self.deferred.as_mut().map(std::mem::take) else {
+            return Ok(());
+        };
+        let files: Vec<FileState> = deferred.files.into_values().collect();
+        let models: Vec<DriftModelEntry> = deferred
+            .drift_models
+            .into_iter()
+            .map(|((hash, database), blob)| (hash, database, blob))
+            .collect();
+        self.state_manager.commit_run(&files, &models)
     }
 
     async fn process_log_file(&mut self, log_path: &Path, pattern: &str) -> Result<usize> {
@@ -921,6 +966,13 @@ impl LogCollector {
                     batch_models
                         .entry(key.clone())
                         .or_insert_with(|| cached.clone());
+                } else if let Some(model) = self
+                    .deferred
+                    .as_ref()
+                    .and_then(|d| d.drift_models.get(key))
+                    .and_then(|blob| DriftModel::decode(blob).ok())
+                {
+                    batch_models.insert(key.clone(), model);
                 } else if missing_seen.insert(key.clone()) {
                     missing_keys.push(key.clone());
                 }
@@ -951,8 +1003,7 @@ impl LogCollector {
             }
 
             let drift_cfg = self.config.drift.to_drift_config();
-            let mut to_upsert: Vec<(String, String, [u8; DRIFT_MODEL_SERIALIZED_LEN])> =
-                Vec::with_capacity(keys.len());
+            let mut to_upsert: Vec<DriftModelEntry> = Vec::with_capacity(keys.len());
             let mut outputs = Vec::with_capacity(keys.len());
 
             for (key, query) in keys.iter().zip(included.iter()) {
@@ -968,10 +1019,18 @@ impl LogCollector {
                 outputs.push((f64::from(out.score), f64::from(out.top_feature as u8)));
             }
 
-            let sm = self.state_manager.clone();
-            tokio::task::spawn_blocking(move || sm.upsert_drift_models(&to_upsert))
-                .await
-                .context("drift-model upsert batch task panicked")??;
+            if let Some(deferred) = &mut self.deferred {
+                deferred.drift_models.extend(
+                    to_upsert
+                        .into_iter()
+                        .map(|(hash, database, blob)| ((hash, database), blob)),
+                );
+            } else {
+                let sm = self.state_manager.clone();
+                tokio::task::spawn_blocking(move || sm.upsert_drift_models(&to_upsert))
+                    .await
+                    .context("drift-model upsert batch task panicked")??;
+            }
 
             // Commit updated batch models into the bounded in-memory cache
             // only after SQLite persistence succeeded.
@@ -1072,8 +1131,12 @@ impl LogCollector {
             }
         }
 
-        // Plan analysis metrics using parsed plan
+        // Plan analysis metrics, weighted by the executions they stand for.
+        // Recording them once per group made the values depend on how many
+        // cycles the same executions were spread over. The grouper keeps one
+        // plan per group (the slowest), so it represents every execution.
         {
+            let executions = query.statistics.executions.len() as u64;
             let parsed_plan = query.parsed_plan();
 
             // Extract plan cost from parsed plan
@@ -1081,10 +1144,11 @@ impl LogCollector {
             let mut labels_map = std::collections::HashMap::new();
             labels_map.insert("normalized_query_hash", query_hash.to_string());
             labels_map.insert("database", database.to_string());
-            self.metrics.record_query_plan_cost(&labels_map, cost);
+            for _ in 0..executions {
+                self.metrics.record_query_plan_cost(&labels_map, cost);
+            }
 
-            // Count plan node types using proper parsing
-            self.update_plan_metrics(database, parsed_plan);
+            self.count_node_metrics(&parsed_plan.root, database, executions);
         }
 
         // Derived per-query metrics (F7). share-of-total is scoped to the
@@ -1112,13 +1176,14 @@ impl LogCollector {
         }
     }
 
-    /// Count plan node types. Infallible and synchronous, as above.
-    fn update_plan_metrics(&self, database: &str, parsed_plan: &pg_plansight_core::ParsedPlan) {
-        // Recursively walk the plan tree and count node types
-        self.count_node_metrics(&parsed_plan.root, database);
-    }
-
-    fn count_node_metrics(&self, node: &pg_plansight_core::PlanNode, database: &str) {
+    /// Count the scan and join nodes under `node`, once per execution.
+    /// Infallible and synchronous, as above.
+    fn count_node_metrics(
+        &self,
+        node: &pg_plansight_core::PlanNode,
+        database: &str,
+        executions: u64,
+    ) {
         use pg_plansight_core::{JoinType, NodeType, ScanType};
 
         // Count scan types
@@ -1134,7 +1199,7 @@ impl LogCollector {
             let mut labels_map = std::collections::HashMap::new();
             labels_map.insert("scan_type", scan_label.to_string());
             labels_map.insert("database", database.to_string());
-            self.metrics.increment_scan_type(&labels_map);
+            self.metrics.increment_scan_type_by(&labels_map, executions);
         }
 
         // Count join types
@@ -1148,12 +1213,12 @@ impl LogCollector {
             let mut labels_map = std::collections::HashMap::new();
             labels_map.insert("join_type", join_label.to_string());
             labels_map.insert("database", database.to_string());
-            self.metrics.increment_join_type(&labels_map);
+            self.metrics.increment_join_type_by(&labels_map, executions);
         }
 
         // Recursively process children
         for child in &node.children {
-            self.count_node_metrics(child, database);
+            self.count_node_metrics(child, database, executions);
         }
     }
 
@@ -2111,6 +2176,99 @@ mod tests {
             total, 1,
             "an entry larger than the budget must eventually be read, exactly once"
         );
+    }
+
+    /// The plan metrics of a log must not depend on how many cycles read it.
+    #[cfg(feature = "prometheus")]
+    #[tokio::test]
+    async fn plan_metrics_count_executions_not_cycles() {
+        use crate::metrics::PrometheusBackend;
+
+        // `(scan count, join count, plan cost observations)` after `cycles`
+        // collection cycles that each see an equal share of 12 executions.
+        async fn totals(cycles: usize) -> (f64, f64, u64) {
+            use std::io::Write as _;
+
+            const EXECUTIONS: usize = 12;
+            let entry = "2025-01-15 10:00:00.000 UTC [1] LOG:  duration: 10.0 ms  plan:\n\
+                \tQuery Text: SELECT * FROM a JOIN b ON a.id = b.id\n\
+                \tHash Join  (cost=1.00..9.00 rows=1 width=4)\n\
+                \t  Hash Cond: (a.id = b.id)\n\
+                \t  ->  Seq Scan on a  (cost=0.00..4.00 rows=1 width=4)\n\
+                \t  ->  Hash  (cost=1.00..1.00 rows=1 width=4)\n\
+                \t        ->  Seq Scan on b  (cost=0.00..1.00 rows=1 width=4)\n";
+
+            let dir = tempdir().unwrap();
+            let log = dir.path().join("pg.log");
+            let state_manager = crate::state::StateManager::new(dir.path().join("state.db"));
+            state_manager.initialize().unwrap();
+            let backend = Arc::new(PrometheusBackend::new("t", vec![1.0], 0).unwrap());
+            let mut config = make_minimal_config();
+            config.log_parsing.log_paths = vec![log.to_string_lossy().to_string()];
+            let mut collector = LogCollector::new(config, state_manager, backend.clone()).unwrap();
+
+            for _ in 0..cycles {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                    .unwrap();
+                file.write_all(entry.repeat(EXECUTIONS / cycles).as_bytes())
+                    .unwrap();
+                file.write_all(BARRIER.as_bytes()).unwrap();
+                collector.collect_metrics().await.unwrap();
+            }
+
+            let (mut scans, mut joins, mut costs) = (0.0, 0.0, 0);
+            for family in backend.registry.gather() {
+                for metric in family.get_metric() {
+                    match family.name() {
+                        "t_query_scan_types_total" => scans += metric.get_counter().value(),
+                        "t_query_join_types_total" => joins += metric.get_counter().value(),
+                        "t_query_plan_cost" => {
+                            costs += metric.get_histogram().get_sample_count();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (scans, joins, costs)
+        }
+
+        assert_eq!(totals(1).await, (24.0, 12.0, 12));
+        assert_eq!(totals(4).await, (24.0, 12.0, 12));
+    }
+
+    /// Deferred state is invisible in the database until it is committed, but
+    /// the same run sees it: a file matched by two patterns is read once.
+    #[tokio::test]
+    async fn deferred_state_is_written_only_by_the_commit() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("pg.log");
+        std::fs::write(&log, multi_entry_log(5)).unwrap();
+        let db = dir.path().join("state.db");
+
+        let mut config = make_minimal_config();
+        let pattern = log.to_string_lossy().to_string();
+        config.log_parsing.log_paths = vec![pattern.clone(), pattern];
+        let (collector, metrics) = make_counting_collector(config, &db);
+        let mut collector = collector.with_deferred_state();
+        collector.collect_remaining_metrics().await.unwrap();
+
+        let executions = metrics
+            .executions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(executions, 5, "the second pattern must not read it again");
+
+        let state = crate::state::StateManager::new(&db);
+        let (hash, database) = metrics.execution_series.lock().unwrap()[0].clone();
+        let keys = [(hash, database)];
+        assert!(state.get_all_file_states().unwrap().is_empty());
+        assert!(state.load_drift_models(&keys).unwrap().is_empty());
+
+        collector.commit_deferred_state().unwrap();
+        assert!(state.get_all_file_states().unwrap().contains_key(&log));
+        assert_eq!(state.load_drift_models(&keys).unwrap().len(), 1);
     }
 
     /// 0 keeps the historical unbounded behaviour.

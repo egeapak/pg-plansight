@@ -4,6 +4,7 @@ use super::super::{
     AnalysisContext, AnalysisReport, Analyzer, ConfigurableAnalyzer, Finding, FindingType,
     NodePath, Severity,
 };
+use super::plan_structure::{join_input_indices, refers_to_outer_relation};
 use crate::{ParsedPlan, PlanNode};
 
 /// Analyzer for row estimation accuracy and excessive row processing
@@ -168,16 +169,26 @@ impl<'a> RowEstimationVisitor<'a> {
             let estimated_rows = node.cost.estimated_rows;
 
             if !has_join_filter && estimated_rows > 10000 {
-                let left_rows = node
-                    .children
-                    .first()
-                    .map(|c| c.cost.estimated_rows)
-                    .unwrap_or(1);
-                let right_rows = node
-                    .children
-                    .get(1)
-                    .map(|c| c.cost.estimated_rows)
-                    .unwrap_or(1);
+                let Some((outer, inner)) = join_input_indices(node) else {
+                    return;
+                };
+                let (outer, inner) = (&node.children[outer], &node.children[inner]);
+                let left_rows = outer.cost.estimated_rows;
+                let right_rows = inner.cost.estimated_rows;
+
+                // A single row on one side cannot multiply the other side. The
+                // planner also drops the join condition when a constant fixes
+                // both keys (`u.id = 5 AND o.user_id = u.id`).
+                if left_rows <= 1 || right_rows <= 1 {
+                    return;
+                }
+                // With a parameterized inner side, the join condition is in the
+                // inner scan and the inner row estimate is per loop, so
+                // `rows = left x right` holds for a normal join too.
+                if refers_to_outer_relation(inner) {
+                    return;
+                }
+
                 // Saturate: suspected cartesian plans are exactly where the
                 // child estimates are enormous, and the product can exceed
                 // u64 (panic in debug, silent wrap in release).

@@ -90,10 +90,20 @@ impl StartupCostVisitor {
             self.max_startup_cost = startup_cost;
         }
 
+        // A node inherits the startup cost of its input. Report a cost only at
+        // the node that adds most of it, not again at each ancestor.
+        let inherited_startup = node
+            .children
+            .iter()
+            .map(|child| child.cost.startup_cost)
+            .fold(0.0, f64::max);
+        let adds_startup_cost = startup_cost - inherited_startup > startup_cost * 0.5;
+
         // High startup cost (absolute threshold - costs > 10000 are typically significant)
         if startup_cost > 10000.0 {
             self.high_startup_nodes += 1;
-
+        }
+        if startup_cost > 10000.0 && adds_startup_cost {
             let severity = if startup_cost > 100000.0 {
                 Severity::Critical
             } else if startup_cost > 50000.0 {
@@ -122,7 +132,11 @@ impl StartupCostVisitor {
         }
 
         // Startup cost dominates total cost (> 90%)
-        if total_cost > 0.0 && startup_cost / total_cost > 0.9 && startup_cost > 1000.0 {
+        if total_cost > 0.0
+            && startup_cost / total_cost > 0.9
+            && startup_cost > 1000.0
+            && adds_startup_cost
+        {
             let finding = Finding::new(
                 FindingType::Custom("StartupCostDominant".to_string()),
                 Severity::Medium,
@@ -299,5 +313,53 @@ mod tests {
 
         // Should not flag low startup cost operations
         assert_eq!(report.findings.len(), 0);
+    }
+
+    fn node_with_cost(text: &str, startup: f64, total: f64) -> PlanNode {
+        PlanNode::new(
+            NodeType::Unknown(text.to_string()),
+            PlanCost {
+                startup_cost: startup,
+                min_total_cost: startup,
+                max_total_cost: total,
+                estimated_rows: 1000,
+                estimated_width: 50,
+            },
+            text.to_string(),
+        )
+    }
+
+    fn analyze(node: PlanNode) -> AnalysisReport {
+        StartupCostAnalyzer::new().analyze(&ParsedPlan::new(node), &AnalysisContext::new())
+    }
+
+    #[test]
+    fn test_inherited_startup_cost_is_reported_once() {
+        let mut aggregate = node_with_cost("Aggregate", 20_000.0, 20_010.0);
+        aggregate.add_child(node_with_cost("Seq Scan", 0.0, 19_000.0));
+        let mut sort = node_with_cost("Sort", 20_020.0, 20_030.0);
+        sort.add_child(aggregate);
+        let mut limit = node_with_cost("Limit", 20_020.0, 20_021.0);
+        limit.add_child(sort);
+
+        let report = analyze(limit);
+        // One HighStartupCost and one StartupCostDominant, both at the aggregate.
+        assert_eq!(report.findings.len(), 2, "{:#?}", report.findings);
+        for finding in &report.findings {
+            assert_eq!(finding.affected_nodes[0].path, vec![0, 0]);
+        }
+    }
+
+    #[test]
+    fn test_large_sort_above_a_small_one_is_still_reported() {
+        let mut large = node_with_cost("Sort", 50_000.0, 50_500.0);
+        large.add_child(node_with_cost("Sort", 2_000.0, 2_100.0));
+        let report = analyze(large);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.affected_nodes[0].path.is_empty())
+        );
     }
 }

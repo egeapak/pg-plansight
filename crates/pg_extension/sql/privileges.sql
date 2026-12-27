@@ -6,14 +6,19 @@
 --   * plansight_ingest(text)   -- inject arbitrary "log" text into the stats
 --   * plansight_pgss_view()    -- (re)create the pg_stat_statements join view
 --   * plansight_reset_stats()  -- wipe the self-overhead accumulator
+--   * plansight_format(text), plansight_fingerprint(text)
+--                              -- run the SQL parser on arbitrary input inside
+--                                 the server process
 -- Emitted with `finalize` (see lib.rs) so this runs AFTER pgrx has created the
 -- functions; the read-only observability functions (plansight_capture_stats,
--- plansight_check, plansight_format, plansight_fingerprint,
--- plansight_capture_timings) are intentionally left executable. Grant EXECUTE back to specific roles as needed.
+-- plansight_check, plansight_capture_timings) are intentionally left executable.
+-- Grant EXECUTE back to specific roles as needed.
 REVOKE ALL ON FUNCTION plansight_reset() FROM PUBLIC;
 REVOKE ALL ON FUNCTION plansight_ingest(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION plansight_pgss_view() FROM PUBLIC;
 REVOKE ALL ON FUNCTION plansight_reset_stats() FROM PUBLIC;
+REVOKE ALL ON FUNCTION plansight_format(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION plansight_fingerprint(text) FROM PUBLIC;
 
 -- Metrics over plansight_capture_stats(); here because it needs the function.
 CREATE VIEW plansight.metrics_capture AS
@@ -27,26 +32,19 @@ GRANT SELECT ON plansight.metrics, plansight.metrics_latency_buckets,
     TO pg_read_all_stats;
 
 -- Install-time configuration check (CREATE EXTENSION and ALTER EXTENSION UPDATE):
--- warnings and info reach the client as WARNING / NOTICE, and an error-level
--- finding (capture is enabled but cannot work) aborts the statement. The same
--- findings are available later from plansight_check().
+-- findings reach the client as WARNING or NOTICE. They never fail the statement: a
+-- setting can be fixed afterwards, but a failed CREATE EXTENSION breaks a restore
+-- into another database. The same findings are available from plansight_check().
 DO $plansight_check$
 DECLARE
     finding record;
-    problems text := '';
 BEGIN
     FOR finding IN SELECT severity, category, message FROM plansight_check() LOOP
-        IF finding.severity = 'error' THEN
-            problems := problems || E'\n  - ' || finding.category || ': ' || finding.message;
-        ELSIF finding.severity = 'warning' THEN
+        IF finding.severity IN ('error', 'warning') THEN
             RAISE WARNING 'pg_plansight: %: %', finding.category, finding.message;
         ELSIF finding.severity = 'info' THEN
             RAISE NOTICE 'pg_plansight: %: %', finding.category, finding.message;
         END IF;
     END LOOP;
-    IF problems <> '' THEN
-        RAISE EXCEPTION 'pg_plansight: configuration errors:%', problems
-            USING HINT = 'Fix the settings above (see plansight_check()) and retry.';
-    END IF;
 END
 $plansight_check$;

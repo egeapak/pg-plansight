@@ -1,7 +1,5 @@
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use regex::Regex;
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 // Removed unused std::borrow::Cow import
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -12,6 +10,7 @@ use std::path::PathBuf;
 
 use crate::PlanLine;
 use crate::models::{HourlyMetrics, PerformancePercentiles};
+use crate::sql_analysis::guarded_parse::parse_statements;
 
 #[derive(Debug)]
 pub struct RegexPatterns {
@@ -452,9 +451,7 @@ pub fn format_plan_lines(plan_lines: &[PlanLine]) -> String {
 }
 
 pub fn format_sql_query(sql: &str) -> String {
-    let dialect = PostgreSqlDialect {};
-
-    match Parser::parse_sql(&dialect, sql) {
+    match parse_statements(sql) {
         Ok(statements) => {
             let mut formatted = String::new();
             for (i, statement) in statements.iter().enumerate() {

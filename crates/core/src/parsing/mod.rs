@@ -10,6 +10,7 @@ pub mod json_parser;
 pub mod log_entry_parser;
 pub mod parser_trait;
 pub mod plan_builders;
+mod sql_scanner;
 pub mod text_parser;
 
 pub use errors::{ParseError, ParseResult};

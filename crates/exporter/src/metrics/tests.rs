@@ -394,3 +394,26 @@ mod tests {
         }
     }
 }
+
+mod one_shot_export {
+    use crate::config::Config;
+    use crate::metrics::ensure_one_shot_export;
+
+    fn check(backends: &[&str]) -> anyhow::Result<()> {
+        let mut metrics = Config::default().metrics;
+        metrics.backends = backends.iter().map(|b| b.to_string()).collect();
+        ensure_one_shot_export(&metrics, "process")
+    }
+
+    #[test]
+    fn prometheus_alone_is_refused() {
+        let err = check(&["prometheus"]).unwrap_err().to_string();
+        assert!(err.contains("log_parsing.log_paths"), "{err}");
+    }
+
+    #[test]
+    fn a_push_backend_is_accepted() {
+        check(&["opentelemetry"]).unwrap();
+        check(&["prometheus", "opentelemetry"]).unwrap();
+    }
+}

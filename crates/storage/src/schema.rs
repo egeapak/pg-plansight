@@ -67,6 +67,7 @@ pub fn statements_schema() -> SchemaRef {
         Field::new("metadata_json", DataType::Utf8, true),
         Field::new("plan_analysis_json", DataType::Utf8, true),
         Field::new("regression_analysis_json", DataType::Utf8, true),
+        Field::new("plan_timestamp", ts_utc(), true),
     ]))
 }
 

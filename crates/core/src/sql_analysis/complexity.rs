@@ -3,14 +3,13 @@
 //! This module provides sophisticated analysis of SQL query complexity,
 //! including join complexity, subquery depth, function usage, and more.
 
+use super::guarded_parse::parse_statements;
 use crate::analysis::consolidated_config::ComplexityAnalysisConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     Expr, Function, InTarget, JoinOperator, Query, Select, SelectItem, SetExpr, Statement,
 };
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 use std::collections::BTreeSet;
 
 /// Overall complexity score and breakdown
@@ -162,8 +161,7 @@ impl ComplexityAnalyzer {
 
     /// Analyze the complexity of a SQL query
     pub fn analyze(&self, sql: &str) -> Result<ComplexityScore> {
-        let dialect = PostgreSqlDialect {};
-        let statements = Parser::parse_sql(&dialect, sql)
+        let statements = parse_statements(sql)
             .with_context(|| format!("Failed to parse SQL for complexity analysis: {}", sql))?;
 
         if statements.is_empty() {

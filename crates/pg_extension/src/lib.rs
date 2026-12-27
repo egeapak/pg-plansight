@@ -74,6 +74,12 @@ pub(crate) static GUC_DATABASE: StringGuc = string_guc(Some(c"postgres"));
 pub(crate) static GUC_FLUSH_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(10);
 /// Minutes of per-minute history kept in `plansight.metrics_window`.
 pub(crate) static GUC_METRICS_WINDOW_MINUTES: GucSetting<i32> = GucSetting::<i32>::new(15);
+/// Most rows the worker keeps in `plansight.statements`; the least recently seen
+/// ones are removed first. 0 = no limit.
+pub(crate) static GUC_MAX_STATEMENTS: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// Days of hourly history the worker keeps in `plansight.query_histogram`.
+/// 0 = no limit.
+pub(crate) static GUC_HISTOGRAM_RETENTION_DAYS: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// In `hook` mode, skip capturing executions faster than this (milliseconds).
 ///
 /// Defaults to 1 ms rather than 0. At 0 every statement is captured, including
@@ -222,6 +228,28 @@ pub extern "C-unwind" fn _PG_init() {
         &GUC_METRICS_WINDOW_MINUTES,
         1,
         1440,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    compat::define_int_guc(
+        c"plansight.max_statements",
+        c"Most rows the background worker keeps in plansight.statements; 0 = no limit.",
+        c"The least recently seen statements are removed first, with their histogram \
+          and drift rows. Checked about once a minute, so the table can be larger \
+          for a short time.",
+        &GUC_MAX_STATEMENTS,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    compat::define_int_guc(
+        c"plansight.histogram_retention_days",
+        c"Days of hourly history the worker keeps in plansight.query_histogram; 0 = no limit.",
+        c"Checked about once a minute while statistics are being stored.",
+        &GUC_HISTOGRAM_RETENTION_DAYS,
+        0,
+        36_500,
         GucContext::Sighup,
         GucFlags::default(),
     );
@@ -660,6 +688,56 @@ pub(crate) fn persist_rows_with_drift_cache(
     Ok(written)
 }
 
+/// Most statements that one [`enforce_retention`] call removes.
+pub(crate) const RETENTION_BATCH: usize = 10_000;
+
+/// Apply `plansight.max_statements` and `plansight.histogram_retention_days`.
+/// Returns how many statements and histogram rows were removed. Call it again
+/// while it removes [`RETENTION_BATCH`] statements.
+pub(crate) fn enforce_retention(
+    client: &mut pgrx::spi::SpiClient<'_>,
+    max_statements: i32,
+    histogram_days: i32,
+) -> Result<(usize, usize), spi::Error> {
+    let mut removed = (0, 0);
+    // Count first: that needs no sort, and most runs have nothing to remove.
+    let excess = if max_statements > 0 {
+        client
+            .select("SELECT count(*) FROM plansight.statements", Some(1), &[])?
+            .first()
+            .get::<i64>(1)?
+            .unwrap_or(0)
+            - i64::from(max_statements)
+    } else {
+        0
+    };
+    if excess > 0 {
+        // The histogram and drift rows go with it (ON DELETE CASCADE).
+        removed.0 = client
+            .update(
+                "DELETE FROM plansight.statements s USING ( \
+                     SELECT fingerprint, database FROM plansight.statements \
+                     ORDER BY last_seen, fingerprint, database LIMIT $1 \
+                 ) old \
+                 WHERE s.fingerprint = old.fingerprint AND s.database = old.database",
+                None,
+                &[excess.min(RETENTION_BATCH as i64).into()],
+            )?
+            .len();
+    }
+    if histogram_days > 0 {
+        removed.1 = client
+            .update(
+                "DELETE FROM plansight.query_histogram \
+                 WHERE bucket < now() - make_interval(days => $1)",
+                None,
+                &[histogram_days.into()],
+            )?
+            .len();
+    }
+    Ok(removed)
+}
+
 /// Pretty-print a SQL statement using the same formatter the analyzer/TUI uses.
 /// We store only the raw `representative_sql`; callers format on demand, e.g.
 /// `SELECT plansight_format(representative_sql) FROM plansight.statements`.
@@ -693,7 +771,8 @@ fn plansight_reset() {
 /// render + ring push / sync persist, *excluding* per-node execution
 /// instrumentation). `overhead_calls` is how many captures ran; the µs columns
 /// show how cheap (or not) capture is. `dropped_total` rising means the ring
-/// overflows between worker drains. The overhead counters reset with
+/// overflows between worker drains. `foreign_total` counts captures from
+/// databases other than `plansight.database`, which are discarded. The overhead counters reset with
 /// `plansight_reset_stats()`.
 /// Raise a clean PostgreSQL error when the shared-memory ring is unavailable
 /// (library not in shared_preload_libraries). Without this, touching the ring
@@ -727,6 +806,7 @@ fn plansight_capture_stats() -> TableIterator<
         name!(overhead_min_us, f64),
         name!(overhead_max_us, f64),
         name!(overhead_stddev_us, f64),
+        name!(foreign_total, i64),
     ),
 > {
     require_preloaded();
@@ -765,6 +845,7 @@ fn plansight_capture_stats() -> TableIterator<
         min_us,
         max_us,
         stddev_us,
+        ring::foreign_total() as i64,
     ))
 }
 
@@ -776,6 +857,14 @@ fn plansight_capture_stats() -> TableIterator<
 fn plansight_reset_stats() {
     require_preloaded();
     ring::reset_overhead();
+}
+
+/// First column of the first row, `None` on NULL, no row or an `spi::Error`.
+/// Unlike `Spi::get_one` this runs read-only, so it also works on a standby.
+fn read_one<T: FromDatum + IntoDatum>(sql: &str) -> Option<T> {
+    Spi::connect(|client| client.select(sql, Some(1), &[])?.first().get::<T>(1))
+        .ok()
+        .flatten()
 }
 
 /// Configuration doctor: report inconsistencies between the `plansight.*`
@@ -808,9 +897,7 @@ fn plansight_check() -> TableIterator<
     }
     // Read a (possibly foreign / possibly unset) GUC; None if it doesn't exist.
     let get = |name: &str| -> Option<String> {
-        Spi::get_one::<String>(&format!("SELECT current_setting('{name}', true)"))
-            .ok()
-            .flatten()
+        read_one::<String>(&format!("SELECT current_setting('{name}', true)"))
             .filter(|s| !s.is_empty())
     };
     let our_guc = |g: &StringGuc| -> String {
@@ -854,10 +941,7 @@ fn plansight_check() -> TableIterator<
     let want_db = our_guc(&GUC_DATABASE);
     // current_database() is of SQL type `name`; cast to text so get_one::<String>
     // doesn't silently fail (which would falsely look like a DB mismatch).
-    let cur_db = Spi::get_one::<String>("SELECT current_database()::text")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let cur_db = read_one::<String>("SELECT current_database()::text").unwrap_or_default();
     if !want_db.is_empty() && want_db != cur_db {
         // An error, not a warning, whenever capture is actually enabled: the
         // worker filters drained records to its own database and *discards* the
@@ -887,6 +971,13 @@ fn plansight_check() -> TableIterator<
         );
     }
 
+    // A parameter set in postgresql.conf exists even when the library that owns
+    // it is not loaded. pg_settings lists only parameters that a library defined.
+    let auto_explain_loaded = read_one::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'auto_explain.log_min_duration')",
+    )
+    .unwrap_or(false);
+
     match mode {
         CaptureMode::Log => {
             if our_guc(&GUC_LOG_PATH).trim().is_empty() {
@@ -897,7 +988,7 @@ fn plansight_check() -> TableIterator<
                     "capture_mode=log but plansight.log_path is empty — nothing is tailed."
                 );
             }
-            if get("auto_explain.log_min_duration").is_none() {
+            if !auto_explain_loaded {
                 add!(
                     "error",
                     "log.auto_explain_missing",
@@ -941,15 +1032,36 @@ fn plansight_check() -> TableIterator<
                     "sample_rate=0 — hook mode captures nothing."
                 );
             }
+            if GUC_SAMPLE_RATE.get() > 0.0 && GUC_SAMPLE_RATE.get() < 1.0 {
+                add!(
+                    "info",
+                    "hook.sampled",
+                    "hook",
+                    format!(
+                        "sample_rate={}: calls, total times and histograms count only the \
+                         sampled executions and are not scaled up. Set sample_rate = 1 for \
+                         full counts.",
+                        GUC_SAMPLE_RATE.get()
+                    )
+                );
+            }
+            if unsafe { pg_sys::RecoveryInProgress() } {
+                add!(
+                    "warning",
+                    "hook.standby",
+                    "hook",
+                    "this server is a standby: hook mode captures nothing here until it \
+                     is promoted."
+                );
+            }
             // Co-loading auto_explain ahead of pg_plansight silently disables
             // hook capture: auto_explain's ExecutorStart allocates
             // queryDesc->totaltime first, so we never take ownership of the
             // instrumentation and never record a sample. There is no error and
             // no warning at runtime — capture just returns nothing — so surface
             // it here. Preload order is what matters, not mere co-existence.
-            if get("auto_explain.log_min_duration")
-                .map(|v| v.trim() != "-1")
-                .unwrap_or(false)
+            if auto_explain_loaded
+                && get("auto_explain.log_min_duration").is_some_and(|v| v.trim() != "-1")
             {
                 let position_of = |needle: &str| {
                     preload_list
@@ -1060,6 +1172,25 @@ fn plansight_check() -> TableIterator<
         );
     }
 
+    let foreign = if ring::is_available() {
+        ring::foreign_total()
+    } else {
+        0
+    };
+    if foreign > 0 {
+        add!(
+            "warning",
+            "ring.foreign_captures",
+            "ring",
+            format!(
+                "{foreign} capture(s) from other databases were discarded since the server \
+                 started: hook mode stores only '{want_db}' (plansight.database). Set \
+                 plansight.database to the database whose queries you want, and create the \
+                 extension there."
+            )
+        );
+    }
+
     if out.is_empty() {
         add!(
             "ok",
@@ -1150,6 +1281,23 @@ mod tests {
          2025-06-25 00:03:52.601 UTC [1] LOG:  duration: 20.5 ms  plan:\n\
          Query Text: SELECT * FROM orders WHERE id = 2\n\
          Seq Scan on orders  (cost=0.00..1.10 rows=10 width=4)\n";
+
+    #[pg_test]
+    fn failed_store_takes_the_parse_marker_back() {
+        use crate::bgworker::{load_offset, mark_attempt, unmarked, StoredOffset};
+        let marked = StoredOffset {
+            byte_offset: 100,
+            attempt_end: Some(800),
+            attempt_entry_end: Some(200),
+        };
+        Spi::connect_mut(|client| {
+            for position in [marked, unmarked(100)] {
+                mark_attempt(client, "/marker-test.log", position).unwrap();
+                let stored = load_offset(client, "/marker-test.log", true).unwrap();
+                assert_eq!(stored, position);
+            }
+        });
+    }
 
     #[pg_test]
     fn ingest_then_query_summary() {
@@ -1357,6 +1505,124 @@ mod tests {
     }
 
     #[pg_test]
+    fn check_ignores_auto_explain_settings_without_the_library() {
+        Spi::run("SET LOCAL plansight.capture_mode = 'hook'").unwrap();
+        Spi::run("SET LOCAL plansight.sample_rate = 0.5").unwrap();
+        // A placeholder, as left by a line in postgresql.conf.
+        Spi::run("SET LOCAL auto_explain.log_min_duration = 0").unwrap();
+        let codes = Spi::get_one::<String>(
+            "SELECT string_agg(code, ',') FROM plansight_check() WHERE category = 'hook'",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!codes.contains("auto_explain"), "not loaded, got {codes}");
+        assert!(codes.contains("hook.sampled"), "got {codes}");
+    }
+
+    /// A cancel during capture must reach the user's statement.
+    #[pg_test(error = "canceling statement due to user request")]
+    fn cancel_during_capture_is_not_swallowed() {
+        for setting in [
+            "capture_mode = 'hook'",
+            "sample_rate = 1.0",
+            "min_duration_ms = 0",
+            "synchronous = off",
+            "track_nested = on",
+        ] {
+            Spi::run(&format!("SET LOCAL plansight.{setting}")).unwrap();
+        }
+        // Set the flags that the signal handler sets, right before the CLOSE
+        // that runs ExecutorEnd and with it the capture.
+        Spi::run("DECLARE cancel_probe CURSOR FOR SELECT count(*) FROM pg_class").unwrap();
+        Spi::run("FETCH ALL FROM cancel_probe").unwrap();
+        unsafe {
+            pg_sys::QueryCancelPending = 1;
+            pg_sys::InterruptPending = 1;
+        }
+        Spi::run("CLOSE cancel_probe").unwrap();
+        Spi::run("SELECT 1").unwrap();
+    }
+
+    #[pg_test]
+    fn retention_removes_the_oldest_statements_and_buckets() {
+        Spi::run("TRUNCATE plansight.statements CASCADE").unwrap();
+        // q1 is the most recently seen. Each has one bucket per day of its age.
+        Spi::run(
+            "INSERT INTO plansight.statements \
+                 (fingerprint, normalized_query, representative_sql, representative_plan, \
+                  min_time_ms, max_time_ms, database, last_seen) \
+             SELECT 'q' || i, '', '', '', 1, 1, 'db', now() - make_interval(days => i) \
+             FROM generate_series(1, 5) i; \
+             INSERT INTO plansight.query_histogram \
+             SELECT fingerprint, last_seen, 1, 1, 1, 1, database FROM plansight.statements",
+        )
+        .unwrap();
+        let retain = |max, days| {
+            Spi::connect_mut(|client| crate::enforce_retention(client, max, days)).unwrap()
+        };
+        let kept = |table: &str| {
+            Spi::get_one::<String>(&format!(
+                "SELECT string_agg(fingerprint, ',' ORDER BY fingerprint) FROM plansight.{table}"
+            ))
+            .unwrap()
+            .unwrap_or_default()
+        };
+
+        assert_eq!(retain(0, 0), (0, 0), "0 means no limit");
+        assert_eq!(retain(5, 90), (0, 0), "nothing is over the limits");
+        assert_eq!(retain(3, 0), (2, 0));
+        assert_eq!(kept("statements"), "q1,q2,q3");
+        assert_eq!(kept("query_histogram"), "q1,q2,q3", "removed by cascade");
+        assert_eq!(retain(0, 2), (0, 1), "a bucket at the cutoff is kept");
+        assert_eq!(kept("query_histogram"), "q1,q2");
+        assert_eq!(kept("statements"), "q1,q2,q3");
+    }
+
+    #[pg_test]
+    fn full_ring_drops_are_counted_without_instrumenting() {
+        use std::time::Instant;
+        Spi::run("SET plansight.capture_mode = 'off'").unwrap();
+        let _ = crate::ring::drain();
+        let my_db = unsafe { pg_sys::MyDatabaseId };
+        while !crate::ring::is_full() {
+            crate::ring::push(1.0, 5.0, 1, my_db, b"select 1", b"", Instant::now());
+        }
+        let dropped = || crate::ring::stats().2;
+        Spi::run("SET plansight.sample_rate = 1.0").unwrap();
+        Spi::run("SET plansight.synchronous = off").unwrap();
+        Spi::run("SET plansight.track_nested = on").unwrap();
+
+        // Below the duration gate: would never have been captured, so no drop.
+        Spi::run("SET plansight.min_duration_ms = 60000").unwrap();
+        Spi::run("SET plansight.capture_mode = 'hook'").unwrap();
+        let before = dropped();
+        Spi::run("SELECT count(*) FROM pg_class").unwrap();
+        assert_eq!(dropped(), before);
+
+        Spi::run("SET plansight.min_duration_ms = 0").unwrap();
+        let before = dropped();
+        Spi::run("SELECT count(*) FROM pg_class").unwrap();
+        Spi::run("SET plansight.capture_mode = 'off'").unwrap();
+        assert!(dropped() > before, "the skipped capture must be counted");
+
+        let (captures, _, _) = crate::ring::drain();
+        assert_eq!(captures.len(), crate::ring::capacity());
+        assert!(!crate::ring::is_full(), "a drain makes room again");
+        Spi::run("SET plansight.track_nested = off").unwrap();
+    }
+
+    #[pg_test]
+    fn public_cannot_run_the_parser_functions() {
+        for signature in ["plansight_format(text)", "plansight_fingerprint(text)"] {
+            let allowed = Spi::get_one::<bool>(&format!(
+                "SELECT has_function_privilege('pg_monitor', '{signature}', 'EXECUTE')"
+            ))
+            .unwrap();
+            assert_eq!(allowed, Some(false), "{signature} must not be public");
+        }
+    }
+
+    #[pg_test]
     fn pgss_view_is_an_extension_member() {
         Spi::run("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").unwrap();
         assert!(crate::plansight_pgss_view());
@@ -1403,6 +1669,64 @@ mod tests {
         Spi::run("SET plansight.capture_mode = 'off'").unwrap();
         Spi::run("SET plansight.track_nested = off").unwrap();
         assert!(captured >= 1, "hook mode should capture the executed query");
+    }
+
+    /// Parallel workers must not make their own capture decision.
+    ///
+    /// A worker that adds instrumentation the leader did not ask for looks up
+    /// shared-memory entries the leader never allocated, and the user's query
+    /// fails with "could not find key N in shm TOC". The probe runs nested, so
+    /// with `track_nested = off` the leader never samples it, while a worker is
+    /// always at nesting level 0: the two disagree on every run, not at random.
+    #[pg_test]
+    fn parallel_workers_do_not_instrument_on_their_own() {
+        Spi::run("CREATE TABLE parallel_probe AS SELECT g AS id FROM generate_series(1, 20000) g")
+            .unwrap();
+        Spi::run("ANALYZE parallel_probe").unwrap();
+        for setting in [
+            "parallel_setup_cost = 0",
+            "parallel_tuple_cost = 0",
+            "min_parallel_table_scan_size = 0",
+            "max_parallel_workers_per_gather = 2",
+            "enable_mergejoin = off",
+            "enable_nestloop = off",
+            "plansight.min_duration_ms = 0",
+            "plansight.sample_rate = 1.0",
+            "plansight.track_nested = off",
+            "plansight.capture_mode = 'hook'",
+        ] {
+            Spi::run(&format!("SET LOCAL {setting}")).unwrap();
+        }
+        const PROBE: &str =
+            "SELECT count(*) FROM parallel_probe a JOIN parallel_probe b USING (id)";
+
+        // No row limit on either statement: PostgreSQL runs a limited execution
+        // (which is what `Spi::get_one` asks for) without parallel workers.
+        let plan = Spi::connect(|client| {
+            client
+                .select(&format!("EXPLAIN (ANALYZE, COSTS OFF) {PROBE}"), None, &[])
+                .unwrap()
+                .filter_map(|row| row.get::<String>(1).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        assert!(
+            plan.contains("Hash")
+                && plan.contains("Workers Launched: ")
+                && !plan.contains("Workers Launched: 0"),
+            "the probe must be a hash join that gets parallel workers, got:\n{plan}"
+        );
+        for _ in 0..5 {
+            let count = Spi::connect(|client| {
+                client
+                    .select(PROBE, None, &[])
+                    .expect("parallel query failed")
+                    .first()
+                    .get::<i64>(1)
+                    .unwrap()
+            });
+            assert_eq!(count, Some(20000));
+        }
     }
 
     #[pg_test]
@@ -1684,6 +2008,17 @@ mod tests {
             captures[0].query_id, 101,
             "and it must be the current-database record, not the foreign one"
         );
+        assert!(
+            Spi::get_one::<i64>("SELECT foreign_total FROM plansight_capture_stats()")
+                .unwrap()
+                .unwrap()
+                >= 1
+        );
+        let reported = Spi::get_one::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM plansight_check() WHERE code = 'ring.foreign_captures')",
+        )
+        .unwrap();
+        assert_eq!(reported, Some(true));
         assert_eq!(
             foreign, 1,
             "the other-database record must be counted as foreign and dropped"

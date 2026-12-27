@@ -2,6 +2,9 @@
  *
  * Adds online multivariate drift detection: `plansight.query_drift` table,
  * `query_drift_score_idx` index, and `plansight.drifting_queries` view.
+ * Adds the parse markers to `plansight.ingest_offset`, and stops PUBLIC from
+ * calling `plansight_format` and `plansight_fingerprint`.
+ * Adds `foreign_total` to `plansight_capture_stats()` and `plansight.metrics_capture`.
  * Runs the install-time configuration check, as every update does.
  */
 
@@ -52,27 +55,58 @@ JOIN plansight.query_drift d
   ON d.fingerprint = s.fingerprint AND d.database = s.database
 ORDER BY d.drift_score DESC;
 
+-- Set while the worker parses, cleared with the result. A worker that starts
+-- and finds them knows that the previous one died there.
+ALTER TABLE plansight.ingest_offset
+    ADD COLUMN attempt_end       bigint,
+    ADD COLUMN attempt_entry_end bigint;
+
+-- These run the SQL parser on arbitrary input inside the server process.
+REVOKE ALL ON FUNCTION plansight_format(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION plansight_fingerprint(text) FROM PUBLIC;
+
+-- plansight_capture_stats() gains foreign_total. The result type of a function
+-- cannot change in place, and plansight.metrics_capture depends on it.
+DROP VIEW plansight.metrics_capture;
+DROP FUNCTION plansight_capture_stats();
+CREATE FUNCTION plansight_capture_stats() RETURNS TABLE (
+    capture_mode       text,
+    sample_rate        double precision,
+    min_duration_ms    double precision,
+    synchronous        boolean,
+    ring_capacity      bigint,
+    ring_pending       bigint,
+    captured_total     bigint,
+    dropped_total      bigint,
+    last_drain_epoch   double precision,
+    overhead_calls     bigint,
+    overhead_mean_us   double precision,
+    overhead_min_us    double precision,
+    overhead_max_us    double precision,
+    overhead_stddev_us double precision,
+    foreign_total      bigint
+)
+STRICT
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'plansight_capture_stats_wrapper';
+CREATE VIEW plansight.metrics_capture AS
+SELECT * FROM plansight_capture_stats();
+GRANT SELECT ON plansight.metrics_capture TO pg_read_all_stats;
+
 -- Install-time configuration check (CREATE EXTENSION and ALTER EXTENSION UPDATE):
--- warnings and info reach the client as WARNING / NOTICE, and an error-level
--- finding (capture is enabled but cannot work) aborts the statement. The same
--- findings are available later from plansight_check().
+-- findings reach the client as WARNING or NOTICE. They never fail the statement: a
+-- setting can be fixed afterwards, but a failed CREATE EXTENSION breaks a restore
+-- into another database. The same findings are available from plansight_check().
 DO $plansight_check$
 DECLARE
     finding record;
-    problems text := '';
 BEGIN
     FOR finding IN SELECT severity, category, message FROM plansight_check() LOOP
-        IF finding.severity = 'error' THEN
-            problems := problems || E'\n  - ' || finding.category || ': ' || finding.message;
-        ELSIF finding.severity = 'warning' THEN
+        IF finding.severity IN ('error', 'warning') THEN
             RAISE WARNING 'pg_plansight: %: %', finding.category, finding.message;
         ELSIF finding.severity = 'info' THEN
             RAISE NOTICE 'pg_plansight: %: %', finding.category, finding.message;
         END IF;
     END LOOP;
-    IF problems <> '' THEN
-        RAISE EXCEPTION 'pg_plansight: configuration errors:%', problems
-            USING HINT = 'Fix the settings above (see plansight_check()) and retry.';
-    END IF;
 END
 $plansight_check$;
