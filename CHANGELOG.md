@@ -71,6 +71,8 @@ comparison link at the bottom of this file when you promote a section.
 - `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
   in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. In
   bundles, the plan hash of such plans changes once. (#111)
+- The regression analysis of a query with many executions is much faster: 30,000 executions
+  take 14 ms, before 3.9 s. The results are the same. (#110)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
