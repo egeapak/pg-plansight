@@ -51,6 +51,7 @@ log_paths = ["/var/log/postgresql/*.log", "/var/log/postgresql/*.log.gz"]
 poll_interval = "30s"
 max_read_bytes_per_cycle = 67108864     # 64 MiB per file per cycle (0 = unlimited)
 log_line_prefix = "%m [%p] %q%u@%d "   # the server's setting; %d labels metrics by database
+# log_timezone = "CST=+08:00"           # if a time zone abbreviation in the log has another meaning
 
 [metrics]
 namespace = "pg_plansight"

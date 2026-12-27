@@ -4,8 +4,7 @@ use crate::state::{DriftModelEntry, FileState, QueryKey, SeenTimestamps, StateMa
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use pg_plansight_core::{
-    DRIFT_MODEL_SERIALIZED_LEN, DriftModel, LogLinePrefix, PostgreSQLLogParser, ProcessedQuery,
-    QueryGrouper,
+    DRIFT_MODEL_SERIALIZED_LEN, DriftModel, PostgreSQLLogParser, ProcessedQuery, QueryGrouper,
 };
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -201,10 +200,8 @@ impl LogCollector {
         state_manager: StateManager,
         metrics: Arc<dyn MetricsBackend>,
     ) -> Result<Self> {
-        let log_parser = PostgreSQLLogParser::new().with_log_line_prefix(
-            LogLinePrefix::parse(&config.log_parsing.log_line_prefix)
-                .context("invalid log_parsing.log_line_prefix")?,
-        );
+        let log_parser =
+            PostgreSQLLogParser::new().with_log_format(config.log_parsing.log_format()?);
         let grouper = QueryGrouper::new().with_max_plans(config.log_parsing.max_queries_per_file);
 
         // Compile filter patterns if provided
@@ -871,12 +868,12 @@ impl LogCollector {
                 // `mem::take` left `QueryGrouper::default()` and
                 // `PostgreSQLLogParser::default()` in place. Restore both the
                 // grouper's plan cap and the parser's configured
-                // `log_line_prefix` so database attribution and caps keep
+                // log format so database attribution, time zones and caps keep
                 // working after a parse panic.
                 self.grouper
                     .set_max_plans(self.config.log_parsing.max_queries_per_file);
-                if let Ok(prefix) = LogLinePrefix::parse(&self.config.log_parsing.log_line_prefix) {
-                    self.log_parser = PostgreSQLLogParser::new().with_log_line_prefix(prefix);
+                if let Ok(format) = self.config.log_parsing.log_format() {
+                    self.log_parser = PostgreSQLLogParser::new().with_log_format(format);
                 }
                 return Err(anyhow::Error::new(join_error).context("Log parsing task panicked"));
             }
@@ -1302,15 +1299,14 @@ impl LogCollector {
             );
         }
 
-        if self.config.log_parsing.log_line_prefix != new_config.log_parsing.log_line_prefix {
+        let old = &self.config.log_parsing;
+        let new = &new_config.log_parsing;
+        if (&old.log_line_prefix, &old.log_timezone) != (&new.log_line_prefix, &new.log_timezone) {
             info!(
-                "log_line_prefix updated: {:?} -> {:?}",
-                self.config.log_parsing.log_line_prefix, new_config.log_parsing.log_line_prefix
+                "Log format updated: log_line_prefix {:?} -> {:?}, log_timezone {:?} -> {:?}",
+                old.log_line_prefix, new.log_line_prefix, old.log_timezone, new.log_timezone
             );
-            self.log_parser = PostgreSQLLogParser::new().with_log_line_prefix(
-                LogLinePrefix::parse(&new_config.log_parsing.log_line_prefix)
-                    .context("invalid log_parsing.log_line_prefix")?,
-            );
+            self.log_parser = PostgreSQLLogParser::new().with_log_format(new.log_format()?);
         }
 
         // Apply new configuration
@@ -1378,6 +1374,7 @@ mod tests {
                 max_queries_per_file: 0,
                 max_read_bytes_per_cycle: 0,
                 log_line_prefix: pg_plansight_core::DEFAULT_LOG_LINE_PREFIX.to_string(),
+                log_timezone: None,
             },
             metrics: MetricsConfig {
                 namespace: "test".to_string(),
@@ -1827,6 +1824,31 @@ mod tests {
         config.log_parsing.log_paths = vec![format!("{}/*.log", dir.path().display())];
         config.log_parsing.log_line_prefix = prefix.to_string();
         config
+    }
+
+    #[test]
+    fn log_timezone_is_used_at_the_start_and_after_a_reload() {
+        let dir = tempdir().unwrap();
+        let mut config = database_config(&dir, "%m [%p] ");
+        config.log_parsing.log_timezone = Some("CST=+08:00".to_string());
+        let (mut collector, _) = make_counting_collector(config.clone(), &dir.path().join("s.db"));
+        let log = DATABASE_LOG.replace("UTC", "CST");
+        let first_time = |collector: &mut LogCollector| {
+            let plans = collector
+                .log_parser
+                .parse_string_with_progress(&log, |_, _| {})
+                .unwrap();
+            plans[0].timestamp().to_rfc3339()
+        };
+        assert_eq!(first_time(&mut collector), "2025-01-15T02:00:00+00:00");
+
+        config.log_parsing.log_timezone = None;
+        collector.update_config(config.clone()).unwrap();
+        assert_eq!(first_time(&mut collector), "2025-01-15T16:00:00+00:00");
+
+        config.log_parsing.log_timezone = Some("CST=+08:00".to_string());
+        collector.update_config(config).unwrap();
+        assert_eq!(first_time(&mut collector), "2025-01-15T02:00:00+00:00");
     }
 
     /// The `database` label comes from the log, and the hash is the grouping
