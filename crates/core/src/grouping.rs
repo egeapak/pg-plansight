@@ -208,7 +208,7 @@ impl GroupAccumulator {
     }
 
     fn finish(self) -> Option<ProcessedQuery> {
-        match self.representative.build(self.normalized_query) {
+        match self.representative.build(self.normalized_query, None) {
             Ok(plan) => Some(finalize_group(
                 plan,
                 self.executions,
