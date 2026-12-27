@@ -1359,6 +1359,9 @@ mod tests {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+        fn shutdown(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 
     fn make_minimal_config() -> Config {
@@ -1428,6 +1431,9 @@ mod tests {
     impl MetricsBackend for CountingMetrics {
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+        fn shutdown(&self) -> anyhow::Result<()> {
+            Ok(())
         }
         fn record_query(&self, query: &QueryMetrics<'_>) {
             let key = || (query.labels.hash.into(), query.labels.database.into());

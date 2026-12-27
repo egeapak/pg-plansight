@@ -101,6 +101,42 @@ mod tests {
         }
     }
 
+    /// One-shot commands mark logs as read when `shutdown` returns `Ok`.
+    #[test]
+    fn shutdown_reaches_every_backend_and_reports_a_failure() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct Flush {
+            delivered: bool,
+            calls: AtomicU32,
+        }
+        impl MetricsBackend for Flush {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn shutdown(&self) -> Result<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                anyhow::ensure!(self.delivered, "not delivered");
+                Ok(())
+            }
+        }
+
+        for delivered in [[true, true], [true, false], [false, true]] {
+            let backends = delivered.map(|delivered| {
+                Arc::new(Flush {
+                    delivered,
+                    calls: AtomicU32::new(0),
+                })
+            });
+            let composite =
+                CompositeBackend::new(backends.iter().map(|b| b.clone() as Arc<_>).collect());
+            assert_eq!(composite.shutdown().is_ok(), delivered == [true, true]);
+            for backend in &backends {
+                assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
     #[test]
     fn test_composite_backend_empty() {
         let composite = CompositeBackend::new(vec![]);

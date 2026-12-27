@@ -184,15 +184,26 @@ If an earlier version of `process` marked your logs as read, stop the daemon, ru
 
 ### Delivery guarantees
 
-`process` and `process-rest` deliver each log entry **at least once**. The collector can
-count an entry twice in these cases:
+`process-rest` reads each file to its end. `process` can leave a part of a file unread:
+
+- It does not read the last entry of an uncompressed file, because PostgreSQL may still be
+  writing that entry.
+- It reads at most `log_parsing.max_read_bytes_per_cycle` (64 MiB by default) of each
+  uncompressed file.
+
+To send what `process` left unread, run `process-rest`.
+
+`process` and `process-rest` deliver each entry that they mark as read **at least once**.
+The collector can count an entry twice in these cases:
 
 - The command is stopped after the collector accepted some metrics and before the logs are
   marked as read. A long run sends metrics several times before it ends.
 - The collector accepts the metrics, but its answer does not arrive. The command then
   fails, although the metrics were delivered.
+- The collector accepts the metrics, but the command cannot save the state, for example
+  because another process locks the state database for more than 5 seconds.
 
-In both cases, the next run reads the same entries and sends them again. The exporter
+In these cases, the next run reads the same entries and sends them again. The exporter
 cannot detect this. If exact counts matter, then check the collector before you run a
 failed command again.
 

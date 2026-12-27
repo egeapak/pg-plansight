@@ -67,7 +67,8 @@ pub trait MetricsBackend: Send + Sync {
     fn set_last_successful_parse(&self, _timestamp: i64) {}
 
     /// Export what is still buffered. An error means that metrics were lost.
-    fn shutdown(&self) -> Result<()> {
-        Ok(())
-    }
+    ///
+    /// Required, unlike the recording methods: one-shot commands mark logs as
+    /// read when this returns `Ok`, so a backend that ignores it loses data.
+    fn shutdown(&self) -> Result<()>;
 }
