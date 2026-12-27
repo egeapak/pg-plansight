@@ -201,7 +201,7 @@ impl PlanSink for PlanCollector {
             .get(&text_hash)
             .map(|&first| self.plans[first].normalized_query.clone());
         let is_new = known.is_none();
-        match entry.build(known) {
+        match entry.build(known, None) {
             Ok(plan) => {
                 if is_new {
                     self.first_with_text.insert(text_hash, self.plans.len());
