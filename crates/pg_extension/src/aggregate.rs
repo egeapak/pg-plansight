@@ -4,7 +4,7 @@
 
 use pg_plansight_core::analysis::{
     engine::{AnalysisEngine, AnalysisEngineBuilder},
-    AnalysisContext, WorkloadImpactContext,
+    total_db_time_ms,
 };
 use pg_plansight_core::ml::FeatureVector;
 use pg_plansight_core::{
@@ -142,7 +142,7 @@ pub fn aggregate_log(
     // Log mode carries no core queryId, so the side table is empty.
     let qid_by_fingerprint = HashMap::new();
     let processed = grouper.finish();
-    let batch_total_duration_ms = batch_total_duration(processed.values());
+    let batch_total_duration_ms = total_db_time_ms(processed.values());
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()
         .build();
@@ -192,7 +192,7 @@ pub fn aggregate_captures(captures: Vec<Capture>, slo_threshold_ms: f64) -> Vec<
         return Vec::new();
     }
     let processed = grouper.finish();
-    let batch_total_duration_ms = batch_total_duration(processed.values());
+    let batch_total_duration_ms = total_db_time_ms(processed.values());
     let engine = AnalysisEngineBuilder::new()
         .with_default_analyzers()
         .build();
@@ -211,16 +211,6 @@ pub fn aggregate_captures(captures: Vec<Capture>, slo_threshold_ms: f64) -> Vec<
             })
             .collect()
     })
-}
-
-/// Sum finite positive `total_duration_ms` across all groups in a batch so each
-/// group can compute its `total_time_share`.
-fn batch_total_duration<'a>(queries: impl IntoIterator<Item = &'a ProcessedQuery>) -> f64 {
-    queries
-        .into_iter()
-        .map(|pq| pq.statistics.total_duration_ms)
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .sum()
 }
 
 /// Build the cumulative-stats row for one fingerprint group. Shared by the log
@@ -254,20 +244,6 @@ fn build_stat_row(
     // (capture_plan=off) carry no plan, so there is nothing to analyze: store
     // NULL rather than an empty analysis, and skip the analyzer work entirely.
     let has_plan = !pq.representative_plan.raw_plan().trim().is_empty();
-    let total_time_share = if batch_total_duration_ms > 0.0
-        && stats.total_duration_ms.is_finite()
-        && stats.total_duration_ms > 0.0
-    {
-        (stats.total_duration_ms / batch_total_duration_ms).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let workload = WorkloadImpactContext {
-        execution_count: stats.count as u64,
-        mean_duration_ms: stats.mean_duration_ms,
-        p95_duration_ms: stats.percentiles.p95,
-        total_time_share,
-    };
     let (complexity, metadata, plan_analysis) = if has_plan {
         (
             parser
@@ -276,7 +252,13 @@ fn build_stat_row(
             parser
                 .extract_metadata(&pq.representative_plan)
                 .and_then(|m| serde_json::to_value(m).ok()),
-            run_plan_analysis(engine, &pq.representative_plan, workload),
+            // EngineResult isn't Serialize, but its combined findings are.
+            serde_json::to_value(
+                engine
+                    .analyze_query(&pq, batch_total_duration_ms)
+                    .combined_result,
+            )
+            .ok(),
         )
     } else {
         (None, None, None)
@@ -353,21 +335,6 @@ fn build_stat_row(
         window,
         drift_features,
     }
-}
-
-/// Run the plan analysis engine (the same analyzer set the TUI uses) over a
-/// representative plan and serialize the combined findings.
-fn run_plan_analysis(
-    engine: &AnalysisEngine,
-    plan: &pg_plansight_core::QueryPlan,
-    workload: WorkloadImpactContext,
-) -> Option<serde_json::Value> {
-    let context = AnalysisContext::new()
-        .with_query_duration(plan.duration_ms)
-        .with_workload_context(workload);
-    let result = engine.analyze(&plan.parsed, &context);
-    // EngineResult isn't Serialize, but its combined findings are.
-    serde_json::to_value(result.combined_result).ok()
 }
 
 fn epoch_secs(ts: chrono::DateTime<chrono::Utc>) -> f64 {

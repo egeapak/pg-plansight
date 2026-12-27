@@ -41,6 +41,9 @@ comparison link at the bottom of this file when you promote a section.
   the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
   Time and `IST` always India, so times from other zones were wrong by hours. An offset other
   than `+00:00` for `UTC` or `GMT` gives a warning. (#107, #114, #115)
+- Library: `AnalysisEngine::analyze_query`, `AnalysisContext::for_query`,
+  `WorkloadImpactContext::for_query` and `total_db_time_ms` analyze the plan of a query group
+  with its workload statistics. (#122)
 
 ### Changed
 
