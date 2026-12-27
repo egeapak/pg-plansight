@@ -202,9 +202,9 @@ struct Before<'a> {
 /// words as a name (`JOIN on`, `JOIN t AS on`, `a = b AND on`), and those must not
 /// close a join.
 ///
-/// A condition starts after a complete table or a complete expression. In doubt the
-/// answer is no: the join then counts as open, which matters only together with
-/// [`MAX_OPEN_JOINS`] others.
+/// A condition starts after a complete table or a complete expression. Most keywords
+/// can be a name, so only the words that need an operand or a name behind them mean no.
+/// A wrong yes is safe: [`MAX_JOINS`] protects the stack.
 fn starts_condition(before: Before) -> bool {
     match before.last {
         Some(Token::RParen) => !before.operator,
@@ -217,52 +217,52 @@ fn starts_condition(before: Before) -> bool {
             | Token::EscapedStringLiteral(_),
         ) => true,
         Some(Token::Word(word)) => match word.keyword {
-            // The last word of an expression, or no keyword at all.
-            Keyword::NoKeyword
-            | Keyword::NULL
-            | Keyword::TRUE
-            | Keyword::FALSE
-            | Keyword::END
-            | Keyword::NOTNULL
-            | Keyword::UNKNOWN
-            | Keyword::JSON
-            | Keyword::CURRENT_DATE
-            | Keyword::CURRENT_TIME
-            | Keyword::CURRENT_TIMESTAMP
-            | Keyword::LOCALTIME
-            | Keyword::LOCALTIMESTAMP
-            | Keyword::CURRENT_USER
-            | Keyword::SESSION_USER
-            | Keyword::USER
-            // `double precision`, `character varying`
-            | Keyword::PRECISION
-            | Keyword::VARYING
-            // Common column names.
-            | Keyword::NAME
-            | Keyword::VALUE
-            | Keyword::TYPE
-            | Keyword::STATUS
-            | Keyword::KEY
-            | Keyword::DATE
-            | Keyword::TIME
-            | Keyword::TIMESTAMP
-            | Keyword::YEAR
-            | Keyword::MONTH
-            | Keyword::DAY
-            | Keyword::VERSION => true,
+            Keyword::NoKeyword => true,
             // `t.type`, `x::date`
             _ if matches!(before.second_last, Some(Token::Period | Token::DoubleColon)) => true,
-            // Many keywords can name a table: `JOIN zone ON ...`.
-            Keyword::AS
+            // An operand or a name must follow these.
+            Keyword::ALL
+            | Keyword::AND
+            | Keyword::ANY
+            | Keyword::AS
+            | Keyword::BETWEEN
+            | Keyword::CASE
+            | Keyword::COLLATE
+            | Keyword::DISTINCT
+            | Keyword::DIV
+            | Keyword::ELSE
+            | Keyword::FROM
+            | Keyword::ILIKE
+            | Keyword::IN
+            | Keyword::INTERVAL
+            | Keyword::IS
             | Keyword::JOIN
-            | Keyword::ONLY
             | Keyword::LATERAL
-            | Keyword::OF
-            | Keyword::ON
+            | Keyword::LIKE
+            | Keyword::MATCH
+            | Keyword::MEMBER
             | Keyword::NOT
+            | Keyword::OF
             | Keyword::OFFSET
-            | Keyword::TABLESAMPLE => false,
-            _ => before.in_table && keyword(before.second_last) != Some(Keyword::TABLESAMPLE),
+            | Keyword::ON
+            | Keyword::ONLY
+            | Keyword::OR
+            | Keyword::OVERLAPS
+            | Keyword::REGEXP
+            | Keyword::RLIKE
+            | Keyword::SOME
+            | Keyword::TABLESAMPLE
+            | Keyword::THEN
+            | Keyword::TO
+            | Keyword::USING
+            | Keyword::WHEN
+            | Keyword::XOR => false,
+            // Also a table: `JOIN zone ON ...`.
+            Keyword::ZONE => before.in_table,
+            // `t SAMPLE on`, `t TABLESAMPLE BERNOULLI on`
+            Keyword::SAMPLE if before.in_table => false,
+            // Any other keyword can name a table or a column, or end an expression.
+            _ => keyword(before.second_last) != Some(Keyword::TABLESAMPLE),
         },
         _ => false,
     }
@@ -384,6 +384,10 @@ mod tests {
             "t TABLESAMPLE BERNOULLI on",
             "t TABLESAMPLE NOT on",
             "UNNEST(a) WITH OFFSET on",
+            "t AS a SAMPLE on",
+            "t x SAMPLE on",
+            "AND on",
+            "LIKE on",
         ] {
             let sql = format!("SELECT * FROM t{}", format!(" JOIN {table}").repeat(40));
             assert!(parse_statements(&sql).is_err(), "must be refused: {table}");
@@ -391,7 +395,7 @@ mod tests {
         // Every keyword that the parser takes as an operator. At a stray `END` the
         // parser stops, so it never reads the joins behind it.
         for word in sqlparser::keywords::ALL_KEYWORDS {
-            if !matches!(*word, "ON" | "USING" | "END") {
+            if !matches!(*word, "ON" | "USING" | "END" | "END-EXEC") {
                 let sql = format!("SELECT * FROM t{}", block(&format!("{word} on")).repeat(2));
                 assert!(parse_statements(&sql).is_err(), "must be refused: {word}");
             }
@@ -424,6 +428,15 @@ mod tests {
             "value",
             "b::double precision",
             "b::character varying",
+            "id",
+            "text",
+            "level",
+            "count",
+            "position",
+            "start",
+            "a - INTERVAL '1' HOUR",
+            "b::interval day to second",
+            "CURRENT_SCHEMA",
         ] {
             let sql = format!(
                 "SELECT * FROM t{}",

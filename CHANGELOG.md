@@ -222,6 +222,9 @@ comparison link at the bottom of this file when you promote a section.
 - `--redact` leaves out the normalized SQL of a query in which a backslash before a quote
   allows two readings. With `standard_conforming_strings = off`, a part of such a string
   could stay in the output. (#109, #116)
+- `--redact` leaves out the normalized SQL of a query in which PostgreSQL finds a string or a
+  comment where the parser reads names. Before, a comment directly after an operator
+  (`a ||-- text`) or a string directly after `&>` could stay in the output.
 - **Bundles from other people are checked.** A `manifest.json` can no longer name a
   file outside the bundle, or abort the CLI with a wrong row count. (#91)
 - A bundle with a column of the wrong type gives an error instead of a crash. (#109)
