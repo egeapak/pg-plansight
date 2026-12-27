@@ -38,7 +38,7 @@ Options that you can add to `--export`:
 | `--since`, `--until` | Use only a part of the log, for example `--since 2h` |
 | `--log-line-prefix <FORMAT>` | The server's `log_line_prefix`. Include `%d` to keep queries from different databases apart |
 | `--log-timezone <NAME=OFFSET>` | Meaning of a time zone abbreviation in the log, for example `CST=+08:00` for China |
-| `--redact` | Leave out the original SQL, the plan text and host details. Statistics, fingerprints and the normalized SQL stay. In that SQL, `$1`, `'?'` or `0` replaces each value and each column number. SQL that cannot be parsed is left out |
+| `--redact` | Leave out the original SQL, the plan text and host details. Statistics, fingerprints and the normalized SQL stay. In that SQL, `$1`, `'?'` or `0` replaces each value and each column number. SQL that cannot be parsed is left out. Databases are renamed, see [Sensitive data](#sensitive-data) |
 | `--no-executions` | Bundle only: leave out `executions.parquet`, for a smaller bundle |
 | `--include-plan-nodes` | Bundle only: add `plan_nodes.parquet`, with one row per plan node |
 
@@ -256,6 +256,18 @@ Without `--redact`, both formats contain:
 - the original SQL, including literal values such as email addresses and tokens
 - the plans, with table names, column names and filter values
 - the host name, the user name and the paths of the log files
+- the database names, if `log_line_prefix` has `%d`
+
+`--redact` renames the databases to `database_1`, `database_2` and so on, in the order of
+the length of their names and then of the names. `unknown` stays. Each file has its own
+numbers. `diff` compares redacted files correctly only when both contain the same databases.
+
+A redacted file still contains the names of tables, columns and functions, in the
+normalized SQL.
+
+A string with a backslash before a quote, such as `'a\'`, ends at a different place when the
+server runs with `standard_conforming_strings = off`. Pg-plansight does not know the setting,
+so `--redact` leaves out the normalized SQL of such a query.
 
 Use `--redact` when an export leaves your environment. Keep exports out of version
 control, for example with these lines in `.gitignore`:

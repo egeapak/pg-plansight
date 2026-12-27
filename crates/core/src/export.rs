@@ -224,18 +224,32 @@ impl AnalysisExport {
     /// finds every literal in an arbitrary plan, and a redaction that is 95%
     /// effective is worse than none because it invites trust.
     ///
-    /// Environment metadata (host, user, source file paths, tags) is cleared too.
+    /// Environment metadata (host, user, source file paths, tags) is cleared too, and
+    /// each database gets a neutral name (see
+    /// [`database_aliases`](crate::sql_analysis::database_aliases)).
     pub fn redact(&mut self) {
+        let aliases = crate::sql_analysis::database_aliases(
+            self.queries.iter().filter_map(|q| q.database.as_deref()),
+        );
         for query in &mut self.queries {
+            if let Some(database) = &mut query.database
+                && let Some(alias) = aliases.get(database)
+            {
+                database.clone_from(alias);
+            }
+
+            // The normaliser can leave literals behind, or return the raw
+            // statement when it does not parse.
+            query.normalized_query = crate::sql_analysis::redact_normalized_sql(
+                &query.normalized_query,
+                &query.original_query,
+            )
+            .unwrap_or_default();
+
             query.original_query = String::new();
             query.formatted_query = String::new();
             query.plan = String::new();
             query.plan_format = None;
-
-            // The normaliser can leave literals behind, or return the raw
-            // statement when it does not parse.
-            query.normalized_query =
-                crate::sql_analysis::redact_sql(&query.normalized_query).unwrap_or_default();
         }
 
         self.metadata.hostname = None;
@@ -1060,6 +1074,26 @@ mod tests {
                 "redacted: {redacted}"
             );
         }
+    }
+
+    #[test]
+    fn redact_renames_databases_and_keeps_them_apart() {
+        let mut export = export_with("SELECT 1", "SELECT $1", "");
+        let mut other = export.queries[0].clone();
+        export.queries[0].database = Some("acme_corp".to_string());
+        other.database = Some("globex".to_string());
+        let mut unknown = other.clone();
+        unknown.database = Some(crate::UNKNOWN_DATABASE.to_string());
+        export.queries.extend([other, unknown]);
+
+        export.redact();
+        let json = serde_json::to_string(&export).unwrap();
+        assert!(!json.contains("acme") && !json.contains("globex"), "{json}");
+        assert_eq!(export.to_processed_queries().len(), 3);
+        assert_eq!(export.queries[2].database.as_deref(), Some("unknown"));
+
+        export.redact();
+        assert_eq!(serde_json::to_string(&export).unwrap(), json);
     }
 
     #[test]

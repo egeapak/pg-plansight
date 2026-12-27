@@ -1,6 +1,6 @@
 //! The part of an auto_explain entry between `Query Text:` and the plan.
 
-use pg_plansight_core::{PostgreSQLLogParser, calculate_query_fingerprint};
+use pg_plansight_core::{PostgreSQLLogParser, TimezoneResolver, calculate_query_fingerprint};
 
 const HEADER: &str = "2025-06-15 10:00:00.000 UTC [1] app@shop LOG:  duration: 5.000 ms  plan:\n";
 const PLAN: &str = "\tSeq Scan on t  (cost=0.00..1.00 rows=10 width=8)\n\t  Filter: (a = 1)\n";
@@ -191,4 +191,17 @@ fn only_the_tab_of_the_log_format_is_removed() {
             "SELECT '\n  {\"a\":\n    1}'",
         ]
     );
+}
+
+#[test]
+fn the_parser_uses_the_given_time_zone() {
+    let timezone: TimezoneResolver = "CST=+08:00".parse().unwrap();
+    let log = format!("{HEADER}\tQuery Text: SELECT * FROM t WHERE a = 1\n{PLAN}")
+        .replace(" UTC ", " CST ");
+    let plans = PostgreSQLLogParser::new()
+        .with_timezone_override(timezone)
+        .parse_string_with_progress(&log, |_, _| {})
+        .expect("log parses");
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].timestamp.to_rfc3339(), "2025-06-15T02:00:00+00:00");
 }
