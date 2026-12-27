@@ -182,8 +182,8 @@ impl AnalysisEngine {
 
     /// Analyze the representative plan of a query group.
     ///
-    /// The CLI, the TUI and the extension build the context in this one place,
-    /// so the analyzers and the ranker see the same numbers for the same group.
+    /// The context comes from [`AnalysisContext::for_query`], so the CLI, the TUI
+    /// and the extension report the same findings for the same group.
     pub fn analyze_query(&self, query: &ProcessedQuery, total_db_time_ms: f64) -> EngineResult {
         self.analyze(
             &query.representative_plan.parsed,

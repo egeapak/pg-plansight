@@ -480,7 +480,7 @@ mod imp {
             ));
         }
 
-        let total_db_time_ms = total_db_time_ms(&queries);
+        let workload_ms = total_db_time_ms(&queries);
 
         if let Some(max_q) = args.max_queries {
             queries.truncate(max_q);
@@ -496,7 +496,7 @@ mod imp {
         let mut skipped_ungrounded = 0usize;
 
         for query in &queries {
-            let engine_result = engine.analyze_query(query, total_db_time_ms);
+            let engine_result = engine.analyze_query(query, workload_ms);
 
             let prompt = serialize_plan_prompt(
                 &query.representative_plan.parsed,

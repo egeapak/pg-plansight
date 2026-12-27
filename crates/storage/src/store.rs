@@ -15,7 +15,7 @@ use crate::index::{build_fts5_match, ensure_index, parse_severity_rank, severity
 use crate::plan_shape::extract_plan_facets;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
-use pg_plansight_core::{AnalysisExport, ProcessedQuery};
+use pg_plansight_core::{AnalysisExport, ProcessedQuery, total_db_time_ms};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -301,16 +301,12 @@ impl InMemoryQueryStore {
         let mut keys = Vec::with_capacity(queries.len());
         let mut dbs: BTreeSet<String> = BTreeSet::new();
         let mut total_execs = 0u64;
-        let mut total_time_ms = 0.0f64;
+        let total_time_ms = total_db_time_ms(queries.values());
         let mut min_ts = date_range_start;
         let mut max_ts = date_range_end;
 
         for (k, pq) in queries {
             total_execs += pq.statistics.count as u64;
-            let t = pq.statistics.total_duration_ms;
-            if t.is_finite() && t > 0.0 {
-                total_time_ms += t;
-            }
             if min_ts.is_none_or(|t| pq.statistics.min_timestamp < t) {
                 min_ts = Some(pq.statistics.min_timestamp);
             }
