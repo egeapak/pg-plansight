@@ -580,11 +580,8 @@ impl LogParsingState {
             }
 
             // Compute total DB time across all query groups for workload_time_share
-            let total_db_time_ms: f64 = processed_queries
-                .values()
-                .map(|q| q.statistics.total_duration_ms)
-                .filter(|t| t.is_finite() && *t > 0.0)
-                .sum();
+            let total_db_time_ms =
+                pg_plansight_core::analysis::total_db_time_ms(processed_queries.values());
 
             // The canonical analyzer set lives in core so the TUI and
             // the pg extension report identical findings.
@@ -596,32 +593,7 @@ impl LogParsingState {
             processed_queries
                 .par_iter_mut()
                 .for_each(|(_, processed_query)| {
-                    use pg_plansight_core::analysis::{AnalysisContext, WorkloadImpactContext};
-
-                    let query_total = processed_query.statistics.total_duration_ms;
-                    let workload_time_share = if total_db_time_ms.is_finite()
-                        && total_db_time_ms > 0.0
-                        && query_total.is_finite()
-                    {
-                        (query_total / total_db_time_ms).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let workload_ctx = WorkloadImpactContext {
-                        execution_count: processed_query.statistics.count as u64,
-                        mean_duration_ms: processed_query.statistics.mean_duration_ms,
-                        p95_duration_ms: processed_query.statistics.percentiles.p95,
-                        total_time_share: workload_time_share,
-                    };
-
-                    // Create analysis context with workload impact statistics
-                    let context = AnalysisContext::new()
-                        .with_query_duration(processed_query.representative_plan.duration_ms)
-                        .with_workload_context(workload_ctx);
-
-                    // Run analysis on the representative plan
-                    let result = analysis_engine
-                        .analyze(&processed_query.representative_plan.parsed, &context);
+                    let result = analysis_engine.analyze_query(processed_query, total_db_time_ms);
                     processed_query.plan_analysis = Some(result);
                 });
 

@@ -1,4 +1,4 @@
-use crate::ParsedPlan;
+use crate::{ParsedPlan, ProcessedQuery};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -23,6 +23,36 @@ pub struct WorkloadImpactContext {
     pub p95_duration_ms: f64,
     /// Fraction of total workload time spent in this query `[0.0, 1.0]` (0.0 if unknown).
     pub total_time_share: f64,
+}
+
+impl WorkloadImpactContext {
+    /// The statistics of one query group, in a workload that spent
+    /// `total_db_time_ms` in all its groups (see [`total_db_time_ms`]).
+    pub fn for_query(query: &ProcessedQuery, total_db_time_ms: f64) -> Self {
+        let stats = &query.statistics;
+        let share = stats.total_duration_ms / total_db_time_ms;
+        Self {
+            execution_count: stats.count as u64,
+            mean_duration_ms: stats.mean_duration_ms,
+            p95_duration_ms: stats.percentiles.p95,
+            // An unknown total (zero, negative or not finite) gives no share.
+            total_time_share: if total_db_time_ms > 0.0 && share.is_finite() {
+                share.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Time spent in all query groups of a workload, the base of
+/// [`WorkloadImpactContext::total_time_share`].
+pub fn total_db_time_ms<'a>(queries: impl IntoIterator<Item = &'a ProcessedQuery>) -> f64 {
+    queries
+        .into_iter()
+        .map(|query| query.statistics.total_duration_ms)
+        .filter(|total| total.is_finite() && *total > 0.0)
+        .sum()
 }
 
 /// Severity levels for analysis findings
@@ -262,6 +292,13 @@ impl Default for AnalysisContext {
 impl AnalysisContext {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The context for the representative plan of a query group.
+    pub fn for_query(query: &ProcessedQuery, total_db_time_ms: f64) -> Self {
+        Self::new()
+            .with_query_duration(query.representative_plan.duration_ms)
+            .with_workload_context(WorkloadImpactContext::for_query(query, total_db_time_ms))
     }
 
     pub fn with_work_mem_kb(mut self, work_mem_kb: usize) -> Self {

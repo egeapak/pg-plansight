@@ -104,9 +104,7 @@ pub fn run_train(args: TrainArgs) -> io::Result<()> {
 mod imp {
     use super::TrainArgs;
     use crate::ui::LlmConfig;
-    use pg_plansight_core::analysis::{
-        AnalysisContext, WorkloadImpactContext, engine::AnalysisEngineBuilder,
-    };
+    use pg_plansight_core::analysis::{engine::AnalysisEngineBuilder, total_db_time_ms};
     use pg_plansight_core::checks::check_log_timezone;
     use pg_plansight_core::{
         AnalysisExport, DateFilter, LogFormat, LogLinePrefix, NodeType, ParseProgress,
@@ -482,11 +480,7 @@ mod imp {
             ));
         }
 
-        let total_db_time_ms: f64 = queries
-            .iter()
-            .map(|q| q.statistics.total_duration_ms)
-            .filter(|t| t.is_finite() && *t > 0.0)
-            .sum();
+        let total_db_time_ms = total_db_time_ms(&queries);
 
         if let Some(max_q) = args.max_queries {
             queries.truncate(max_q);
@@ -502,25 +496,7 @@ mod imp {
         let mut skipped_ungrounded = 0usize;
 
         for query in &queries {
-            let query_total = query.statistics.total_duration_ms;
-            let total_time_share = if total_db_time_ms.is_finite()
-                && total_db_time_ms > 0.0
-                && query_total.is_finite()
-            {
-                (query_total / total_db_time_ms).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let workload_ctx = WorkloadImpactContext {
-                execution_count: query.statistics.count as u64,
-                mean_duration_ms: query.statistics.mean_duration_ms,
-                p95_duration_ms: query.statistics.percentiles.p95,
-                total_time_share,
-            };
-            let context = AnalysisContext::new()
-                .with_query_duration(query.representative_plan.duration_ms)
-                .with_workload_context(workload_ctx);
-            let engine_result = engine.analyze(&query.representative_plan.parsed, &context);
+            let engine_result = engine.analyze_query(query, total_db_time_ms);
 
             let prompt = serialize_plan_prompt(
                 &query.representative_plan.parsed,

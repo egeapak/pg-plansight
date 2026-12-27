@@ -1,7 +1,7 @@
 use super::{
     AnalysisContext, AnalysisReport, Analyzer, CombinedAnalysisResult, ConfigurableAnalyzer,
 };
-use crate::ParsedPlan;
+use crate::{ParsedPlan, ProcessedQuery};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -178,6 +178,17 @@ impl AnalysisEngine {
             total_duration,
             context: context.clone(),
         }
+    }
+
+    /// Analyze the representative plan of a query group.
+    ///
+    /// The CLI, the TUI and the extension build the context in this one place,
+    /// so the analyzers and the ranker see the same numbers for the same group.
+    pub fn analyze_query(&self, query: &ProcessedQuery, total_db_time_ms: f64) -> EngineResult {
+        self.analyze(
+            &query.representative_plan.parsed,
+            &AnalysisContext::for_query(query, total_db_time_ms),
+        )
     }
 
     /// Run a specific analyzer by name

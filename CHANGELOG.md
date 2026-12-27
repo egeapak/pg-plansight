@@ -87,6 +87,9 @@ comparison link at the bottom of this file when you promote a section.
   `normalized_query` of the plan. Before, they normalized `query_text` again. A plan whose
   `normalized_query` you changed goes into another group than before.
   `QueryGrouper::fold_and_identify` also returns the fingerprint. (#112)
+- Library: `AnalysisEngine::analyze_query`, `AnalysisContext::for_query`,
+  `WorkloadImpactContext::for_query` and `total_db_time_ms` analyze the plan of a query group
+  with its workload statistics.
 - Library: `ParsedPlan::from_text_plan` and `from_json_plan` parse a plan, and
   `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. Use
   `PlanEntry::build` if you already have the normalized and formatted query, and
