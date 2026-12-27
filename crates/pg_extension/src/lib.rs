@@ -76,10 +76,10 @@ pub(crate) static GUC_FLUSH_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(1
 pub(crate) static GUC_METRICS_WINDOW_MINUTES: GucSetting<i32> = GucSetting::<i32>::new(15);
 /// Most rows the worker keeps in `plansight.statements`; the least recently seen
 /// ones are removed first. 0 = no limit.
-pub(crate) static GUC_MAX_STATEMENTS: GucSetting<i32> = GucSetting::<i32>::new(0);
+pub(crate) static GUC_MAX_STATEMENTS: GucSetting<i32> = GucSetting::<i32>::new(10_000);
 /// Days of hourly history the worker keeps in `plansight.query_histogram`.
 /// 0 = no limit.
-pub(crate) static GUC_HISTOGRAM_RETENTION_DAYS: GucSetting<i32> = GucSetting::<i32>::new(0);
+pub(crate) static GUC_HISTOGRAM_RETENTION_DAYS: GucSetting<i32> = GucSetting::<i32>::new(90);
 /// In `hook` mode, skip capturing executions faster than this (milliseconds).
 ///
 /// Defaults to 1 ms rather than 0. At 0 every statement is captured, including

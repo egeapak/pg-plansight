@@ -4,6 +4,7 @@
 //! findings capped at [`Severity::Warn`], so a foreign problem never blocks it.
 
 use crate::log_line_prefix::LogLinePrefix;
+use crate::parser_utils::TimezoneResolver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -81,6 +82,28 @@ pub fn check_log_line_prefix(format: &str) -> Vec<Finding> {
     }
 }
 
+/// Another offset for `UTC` or `GMT` is usually a mistake. It stays a warning
+/// because a server with the POSIX zone `log_timezone = 'UTC+3'` really writes
+/// local time marked `UTC`.
+pub fn check_log_timezone(timezone: &TimezoneResolver) -> Vec<Finding> {
+    timezone
+        .shifted_utc_names()
+        .into_iter()
+        .map(|name| {
+            Finding::new(
+                Severity::Warn,
+                "log_timezone.shifted_utc",
+                "log_timezone",
+                format!(
+                    "the log time zone option gives {name} an offset other than +00:00, so times \
+                     marked {name} in the log are shifted. This is only right if the server's \
+                     log_timezone is a setting such as '{name}+3'."
+                ),
+            )
+        })
+        .collect()
+}
+
 /// The `auto_explain` settings plansight depends on when reading plans from the log.
 #[derive(Debug, Clone, Default)]
 pub struct AutoExplainSettings {
@@ -136,6 +159,18 @@ mod tests {
         assert_eq!(finding.severity, Severity::Warn);
         let low = Finding::new(Severity::Info, "x", "c", "m").capped(Severity::Warn);
         assert_eq!(low.severity, Severity::Info);
+    }
+
+    #[test]
+    fn shifted_utc_warns() {
+        let check = |value: &str| check_log_timezone(&value.parse().unwrap());
+        assert!(check("GMT=+00:00,IST=+01:00").is_empty());
+        assert!(check("CST=+08:00").is_empty());
+        let findings = check("utc=-03:00,CST=+08:00,GMT=+02:00");
+        assert_eq!(findings.len(), 2);
+        assert_eq!(highest(&findings), Some(Severity::Warn));
+        assert!(findings[0].message.contains("GMT"));
+        assert!(findings[1].message.contains("UTC"));
     }
 
     #[test]

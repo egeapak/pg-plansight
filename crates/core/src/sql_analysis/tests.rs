@@ -25,6 +25,50 @@ mod complexity_tests {
     }
 
     #[test]
+    fn test_data_modification_counts_tables_joins_and_conditions() {
+        // (SQL, tables, joins, WHERE conditions, subqueries)
+        let cases = [
+            ("UPDATE t SET a = a + 1 WHERE id = 1", 1, 0, 1, 0),
+            (
+                "UPDATE t SET a = u.a FROM u JOIN v ON v.id = u.id WHERE t.id = u.id",
+                3,
+                1,
+                1,
+                0,
+            ),
+            ("DELETE FROM t USING u WHERE t.id = u.id", 2, 0, 1, 0),
+            ("INSERT INTO t VALUES (1)", 1, 0, 0, 0),
+            (
+                "INSERT INTO t SELECT * FROM u JOIN v ON v.id = u.id WHERE u.a = 1",
+                3,
+                1,
+                1,
+                0,
+            ),
+            (
+                "WITH c AS (SELECT id FROM u) DELETE FROM t USING c WHERE t.id = c.id",
+                3,
+                0,
+                1,
+                1,
+            ),
+        ];
+        for (sql, tables, joins, conditions, subqueries) in cases {
+            let breakdown = ComplexityAnalyzer::new().analyze(sql).unwrap().breakdown;
+            assert_eq!(breakdown.table_count, tables, "{sql}");
+            assert_eq!(breakdown.join_info.total_joins, joins, "{sql}");
+            assert_eq!(
+                breakdown.condition_info.where_conditions, conditions,
+                "{sql}"
+            );
+            assert_eq!(
+                breakdown.subquery_info.total_subqueries, subqueries,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn test_moderate_complexity_query() {
         let analyzer = ComplexityAnalyzer::new();
         let sql = r#"

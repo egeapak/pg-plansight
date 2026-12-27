@@ -29,12 +29,18 @@ comparison link at the bottom of this file when you promote a section.
   the pane to scroll in the detail view. Copying works over SSH in terminals that support
   OSC 52. (#87)
 - Extension settings `plansight.max_statements` and `plansight.histogram_retention_days` limit
-  the stored statistics. Both are `0` by default, which means no limit. (#98)
+  the stored statistics. The defaults are 10,000 statements and 90 days of hourly history,
+  and `0` means no limit. An upgrade deletes existing data above the limits: see
+  "Upgrading the extension" below. (#98, #104)
 - `plansight_capture_stats()` and `plansight.metrics_capture` have a new counter,
   `foreign_total`: captures from databases other than `plansight.database`, which are
   discarded. `plansight_check()` reports them, and also reports a standby server and
   sampled totals. (#101)
 - `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
+- `--log-timezone CST=+08:00` in the CLI, and `log_parsing.log_timezone` in the exporter, set
+  the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
+  Time and `IST` always India, so times from other zones were wrong by hours. An offset other
+  than `+00:00` for `UTC` or `GMT` gives a warning. (#107, #114)
 
 ### Changed
 
@@ -46,6 +52,11 @@ comparison link at the bottom of this file when you promote a section.
 - Exporter `process` and `process-rest` fail and leave the logs unread when the
   OpenTelemetry collector does not accept the metrics. A run that is killed after it sent a
   part of the metrics sends that part again the next time. (#93)
+- Exporter `process` and `process-rest` leave the state database unchanged when they fail, and
+  need much less memory for logs with many distinct queries. The README describes when log
+  entries can be counted twice or lost. (#105)
+- Library: the exporter's `MetricsBackend` trait takes one typed call per query group.
+  `StateManager::commit_run` is replaced by `staged` and `commit_staged`. (#105)
 - Exporter `check-config` rejects a backend that the build does not include, and an
   `opentelemetry` backend without its section. `daemon` without `--config` logs the
   defaults in use. (#84)
@@ -58,6 +69,16 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- **Drift detection sees a switch to another table or index as a plan change** (`plan_flip`).
+  Before, only the node types and the tree shape counted. Stored drift models keep their
+  training after the upgrade and learn the usual plan again from the next execution. An
+  older version cannot read a model that this version saved, and starts that model again.
+  A query that reads another partition on each run can report plan changes more often. (#111)
+- `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
+  in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. In
+  bundles, the plan hash of such plans changes once. (#111)
+- The regression analysis of a query with many executions is much faster: 30,000 executions
+  take 14 ms, before 3.9 s. The results are the same. (#110)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
@@ -78,6 +99,10 @@ comparison link at the bottom of this file when you promote a section.
   data is not converted. (#97)
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
+- Opening one query of a large `.plansight` bundle reads only the part of the file that holds
+  its executions, not all of it. This also works for existing bundles. (#106)
+- Library: `parse_multiple_files_with_prefix_async` is now
+  `parse_multiple_files_with_format_async` and takes a `LogFormat`. (#107)
 - Library: `LiteralInfo.position` is the number of the placeholder, not the count of
   literals. (#97)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
@@ -103,6 +128,9 @@ comparison link at the bottom of this file when you promote a section.
   startup costs on healthy plans. The severity of inefficient filters is correct inside loops
   and parallel workers, which can add findings. (#96, #100)
 - Error messages of the CLI include the cause. (#87)
+- The complexity score, the metadata and the Insights tab show the tables, joins and conditions
+  of `INSERT`, `UPDATE` and `DELETE`. Before, they showed 0 tables and a score of 0. The
+  summary names plans such as `Update` instead of `Unknown`. (#108)
 - **One query group per statement on PostgreSQL 16 and later.** The parser added
   the `Query Parameters:` line to the query text, so each set of parameter values
   became its own group. The new group has a different fingerprint, so it does not
@@ -146,6 +174,11 @@ comparison link at the bottom of this file when you promote a section.
 
 ### Upgrading the extension
 
+- **The new version deletes stored statistics above the default limits.** It keeps the 10,000
+  most recently seen statements and 90 days of hourly history, and deletes the rest soon
+  after the restart that loads it. From 0.2.0 this happens even before you run
+  `ALTER EXTENSION`. To keep all data, set `plansight.max_statements = 0` and
+  `plansight.histogram_retention_days = 0` in `postgresql.conf` before that restart. (#104)
 - `ALTER EXTENSION pg_plansight UPDATE` from 0.2.0 drops `plansight.metrics_capture` and
   `plansight_capture_stats()` and creates them again. If one of your views uses them, the
   update fails with `cannot drop view plansight.metrics_capture because other objects depend
