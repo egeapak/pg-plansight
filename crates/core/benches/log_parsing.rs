@@ -1,14 +1,8 @@
-#[cfg(feature = "file-io")]
-use criterion::BenchmarkId;
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use pg_plansight_core::{PostgreSQLLogParser, QueryGrouper};
 use std::fmt::Write as FmtWrite;
 use std::hint::black_box;
-#[cfg(feature = "file-io")]
-use std::io::Write;
 use std::time::Duration;
-#[cfg(feature = "file-io")]
-use tempfile::NamedTempFile;
 
 /// Format a millisecond offset from 2025-06-12 00:00:00.000 as a PostgreSQL
 /// log timestamp ("YYYY-MM-DD HH:MM:SS.mmm"). Offsets beyond 24h roll into the
@@ -202,8 +196,7 @@ fn bench_utf8_validation(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(feature = "file-io")]
-fn create_sample_log_data(num_queries: usize) -> String {
+fn create_sample_log_data(num_queries: usize, first_id: usize) -> String {
     let mut log_content = String::new();
 
     // Real auto_explain output: the entry header is a timestamped
@@ -213,7 +206,7 @@ fn create_sample_log_data(num_queries: usize) -> String {
     // of this generator produced standalone LOG lines and the benchmark
     // measured line scanning + regex rejection instead of plan assembly.
     for i in 0..num_queries {
-        let query_id = i + 1;
+        let query_id = first_id + i;
         let duration = (i as f64 * 0.5 + 10.0) % 1000.0; // Varying durations
         let process_id = 1000 + i % 100;
 
@@ -225,7 +218,7 @@ fn create_sample_log_data(num_queries: usize) -> String {
             duration
         ));
         log_content.push_str(&format!(
-            "\tQuery Text: SELECT * FROM users WHERE id = ${} AND status = 'active'\n",
+            "\tQuery Text: SELECT * FROM users WHERE id = {} AND status = 'active'\n",
             query_id
         ));
         log_content.push_str(&format!(
@@ -235,13 +228,13 @@ fn create_sample_log_data(num_queries: usize) -> String {
             (i % 200) + 100
         ));
         log_content.push_str(&format!(
-            "\t  Filter: ((id = ${}) AND (status = 'active'::text))\n",
+            "\t  Filter: ((id = {}) AND (status = 'active'::text))\n",
             query_id
         ));
 
         // Interleave ordinary log lines (entry terminators + realistic noise).
         log_content.push_str(&format!(
-            "2024-01-01 10:{:02}:{:02}.223 UTC [{}] LOG:  duration: {:.3} ms  statement: SELECT * FROM users WHERE id = ${} AND status = 'active'\n",
+            "2024-01-01 10:{:02}:{:02}.223 UTC [{}] LOG:  duration: {:.3} ms  statement: SELECT * FROM users WHERE id = {} AND status = 'active'\n",
             i % 60, (i * 2) % 60, process_id, duration, query_id
         ));
         if i % 10 == 0 {
@@ -258,32 +251,39 @@ fn create_sample_log_data(num_queries: usize) -> String {
     log_content
 }
 
-#[cfg(feature = "file-io")]
-fn bench_original_parser(c: &mut Criterion) {
-    let mut group = c.benchmark_group("original_parser");
+/// Parse a log that this process did not parse before, and keep every plan.
+///
+/// Every iteration gets a log with new literals, so that a cache which survives between
+/// calls cannot answer from an earlier iteration: a user parses a log once.
+fn bench_parse_all_plans(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_all_plans");
 
-    for size in [100, 500, 1000, 2000].iter() {
-        let log_content = create_sample_log_data(*size);
+    for size in [100, 500, 1000, 2000] {
+        // All ids have the same number of digits, so all logs have the same size.
+        let mut next_id = 1_000_000;
+        let mut unseen_log = || {
+            let log = create_sample_log_data(size, next_id);
+            next_id += size;
+            log
+        };
         // Guard against measuring the wrong code path: the generated log must
         // actually produce plans, or the benchmark is meaningless.
         let parsed = PostgreSQLLogParser::new()
-            .parse_string_with_progress(&log_content, |_, _| {})
+            .parse_string_with_progress(&unseen_log(), |_, _| {})
             .expect("benchmark input must parse");
         assert_eq!(
             parsed.len(),
-            *size,
+            size,
             "benchmark log must yield one plan per generated entry"
         );
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(log_content.as_bytes()).unwrap();
-        let temp_path = temp_file.path().to_path_buf();
 
-        group.bench_with_input(BenchmarkId::new("queries", size), size, |b, _| {
+        group.bench_function(BenchmarkId::new("unseen_log", size), |b| {
             let mut parser = PostgreSQLLogParser::new();
-            b.iter(|| {
-                let result = parser.parse_file_with_progress(black_box(&temp_path), |_, _| {});
-                black_box(result)
-            });
+            b.iter_batched(
+                &mut unseen_log,
+                |log| parser.parse_string_with_progress(black_box(&log), |_, _| {}),
+                BatchSize::LargeInput,
+            );
         });
     }
 
@@ -369,18 +369,9 @@ fn bench_regex_operations(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(feature = "file-io")]
 criterion_group!(
     benches,
-    bench_original_parser,
-    bench_string_operations,
-    bench_regex_operations,
-    bench_parse_and_group,
-    bench_utf8_validation
-);
-#[cfg(not(feature = "file-io"))]
-criterion_group!(
-    benches,
+    bench_parse_all_plans,
     bench_string_operations,
     bench_regex_operations,
     bench_parse_and_group,

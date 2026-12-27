@@ -76,9 +76,17 @@ comparison link at the bottom of this file when you promote a section.
   results are the same. (#112)
 - Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
   `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
-  `FingerprintCache`, `PlanSource::Text::plan_lines`, `QueryPlan::plan_text`, `plan_lines` and
-  `as_text_plan`, and the fingerprint cache of `PostgreSQLLogParser` are removed. Use
-  `QueryPlan::raw_plan` for the plan text. (#112)
+  `FingerprintCache`, `MAX_FINGERPRINT_CACHE_ENTRIES`, `PlanSource::Text::plan_lines`,
+  `QueryPlan::plan_text`, `plan_lines` and `as_text_plan`, the fingerprint cache of
+  `PostgreSQLLogParser`, `impl PlanSink for Vec<QueryPlan>`,
+  `PlanFactory::create_json_query_plan_from_struct` and `ContinuationOutcome::error` are
+  removed. Use `QueryPlan::raw_plan` for the plan text. In `TextPlanBuilder` and
+  `JsonPlanBuilder`, `finalize` is now `finish`; in `TextPlanBuilder`, `add_line` is now
+  `push_line` and `content_lines` is now `plan_text`. (#112)
+- Library: `QueryGrouper::fold` with a `QueryPlan`, and `get_processed_queries`, group by the
+  `normalized_query` of the plan. Before, they normalized `query_text` again. A plan whose
+  `normalized_query` you changed goes into another group than before.
+  `QueryGrouper::fold_and_identify` also returns the fingerprint. (#112)
 - The regression analysis of a query with many executions is much faster: 30,000 executions
   take 14 ms, before 3.9 s. The results are the same. (#110)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
