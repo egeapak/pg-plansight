@@ -40,7 +40,7 @@ comparison link at the bottom of this file when you promote a section.
 - `--log-timezone CST=+08:00` in the CLI, and `log_parsing.log_timezone` in the exporter, set
   the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
   Time and `IST` always India, so times from other zones were wrong by hours. An offset other
-  than `+00:00` for `UTC` or `GMT` gives a warning. (#107, #114)
+  than `+00:00` for `UTC` or `GMT` gives a warning. (#107, #114, #115)
 
 ### Changed
 
@@ -130,7 +130,7 @@ comparison link at the bottom of this file when you promote a section.
 - Error messages of the CLI include the cause. (#87)
 - The complexity score, the metadata and the Insights tab show the tables, joins and conditions
   of `INSERT`, `UPDATE` and `DELETE`. Before, they showed 0 tables and a score of 0. The
-  summary names plans such as `Update` instead of `Unknown`. (#108)
+  summary names plans such as `Update` instead of `Unknown`. (#108, #115)
 - **One query group per statement on PostgreSQL 16 and later.** The parser added
   the `Query Parameters:` line to the query text, so each set of parameter values
   became its own group. The new group has a different fingerprint, so it does not
