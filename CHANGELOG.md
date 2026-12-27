@@ -29,12 +29,17 @@ comparison link at the bottom of this file when you promote a section.
   the pane to scroll in the detail view. Copying works over SSH in terminals that support
   OSC 52. (#87)
 - Extension settings `plansight.max_statements` and `plansight.histogram_retention_days` limit
-  the stored statistics. Both are `0` by default, which means no limit. (#98)
+  the stored statistics. The defaults are 10,000 statements and 90 days of hourly history,
+  and `0` means no limit. An upgrade deletes existing data above the limits: see
+  "Upgrading the extension" below. (#98, #104)
 - `plansight_capture_stats()` and `plansight.metrics_capture` have a new counter,
   `foreign_total`: captures from databases other than `plansight.database`, which are
   discarded. `plansight_check()` reports them, and also reports a standby server and
   sampled totals. (#101)
 - `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
+- `--log-timezone CST=+08:00` in the CLI, and `log_parsing.log_timezone` in the exporter, set
+  the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
+  Time and `IST` always India, so times from other zones were wrong by hours. (#107)
 
 ### Changed
 
@@ -58,8 +63,32 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- The regression analysis of a query with many executions is much faster: 30,000 executions
+  take 14 ms, before 3.9 s. The results are the same. (#110)
+- **Some query fingerprints change.** Normalization grouped some statements wrongly:
+  - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
+    `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
+    They now share a group with the `'...'::type` form.
+  - Dollar-quoted, bit, hex, national and Unicode strings are replaced, so one
+    statement no longer makes one group per value.
+  - Column numbers in `ORDER BY`, `GROUP BY` and `DISTINCT ON` are kept, so
+    `ORDER BY 1` and `ORDER BY 2` are two groups. The other placeholders of such a
+    statement get new numbers: `GROUP BY 1 LIMIT 5` ends in `LIMIT $1`, not `$2`.
+  - New placeholders start after the highest `$n` of the statement.
+  - A signed number is one literal everywhere, so `x > -5` and `x > 5` are one
+    group. This includes `LIMIT -1`, `arr[-1]`, `SET x = -1` and `(-5)::int`.
+  - The body of `CREATE FUNCTION` is kept, also when it is in single quotes.
+
+  Only statements with one of these forms get a new fingerprint. For them, the
+  extension tables and the exporter start a new row or series next to the old one,
+  and a `diff` against an older file shows one removed and one new query. Existing
+  data is not converted. (#97)
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
+- Library: `parse_multiple_files_with_prefix_async` is now
+  `parse_multiple_files_with_format_async` and takes a `LogFormat`. (#107)
+- Library: `LiteralInfo.position` is the number of the placeholder, not the count of
+  literals. (#97)
 - Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
   corrected setup steps for the extension. (#85)
 
@@ -129,6 +158,11 @@ comparison link at the bottom of this file when you promote a section.
 
 ### Upgrading the extension
 
+- **The new version deletes stored statistics above the default limits.** It keeps the 10,000
+  most recently seen statements and 90 days of hourly history, and deletes the rest soon
+  after the restart that loads it. From 0.2.0 this happens even before you run
+  `ALTER EXTENSION`. To keep all data, set `plansight.max_statements = 0` and
+  `plansight.histogram_retention_days = 0` in `postgresql.conf` before that restart. (#104)
 - `ALTER EXTENSION pg_plansight UPDATE` from 0.2.0 drops `plansight.metrics_capture` and
   `plansight_capture_stats()` and creates them again. If one of your views uses them, the
   update fails with `cannot drop view plansight.metrics_capture because other objects depend

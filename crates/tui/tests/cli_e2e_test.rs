@@ -150,6 +150,51 @@ fn log_line_prefix_with_database_splits_the_export_per_database() {
 }
 
 #[test]
+fn log_timezone_sets_the_meaning_of_an_abbreviation() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("china.log");
+    let log = std::fs::read_to_string(database_log(dir.path())).unwrap();
+    std::fs::write(&log_path, log.replace("UTC", "CST")).unwrap();
+    let out_path = dir.path().join("china.json");
+    let run = |args: &[&str]| {
+        binary()
+            .arg(&log_path)
+            .args(args)
+            .arg("--export")
+            .arg(&out_path)
+            .output()
+            .expect("binary must run")
+    };
+    let first_execution = || {
+        let text = std::fs::read_to_string(&out_path).unwrap();
+        let exported: serde_json::Value = serde_json::from_str(&text).unwrap();
+        exported["analysis_period"]["start"].clone()
+    };
+
+    assert!(run(&[]).status.success());
+    assert_eq!(first_execution(), "2025-01-15T16:00:00Z");
+
+    assert!(run(&["--log-timezone", "CST=+08:00"]).status.success());
+    assert_eq!(first_execution(), "2025-01-15T02:00:00Z");
+
+    // The time filter uses the corrected times.
+    let since = [
+        "--log-timezone",
+        "CST=+08:00",
+        "--since",
+        "2025-01-15 12:00:00",
+    ];
+    assert!(run(&since).status.success());
+    let text = std::fs::read_to_string(&out_path).unwrap();
+    let exported: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(exported["query_count"], 0);
+
+    let output = run(&["--log-timezone", "Asia/Shanghai"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CST=+08:00"));
+}
+
+#[test]
 fn default_prefix_warns_that_databases_are_unknown_and_keeps_one_group() {
     let dir = tempfile::tempdir().unwrap();
     let log_path = database_log(dir.path());
