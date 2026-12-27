@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, LogParsingConfig};
 use crate::metrics::{DriftMetrics, MetricsBackend, QueryLabels, QueryMetrics};
 use crate::state::{DriftModelEntry, FileState, QueryKey, SeenTimestamps, StateManager};
 use anyhow::{Context, Result};
@@ -194,14 +194,23 @@ fn count_nodes(
     }
 }
 
+/// Build the parser for these settings, and log what is probably a mistake in
+/// the time zones.
+fn log_parser_with_warnings(config: &LogParsingConfig) -> Result<PostgreSQLLogParser> {
+    let format = config.log_format()?;
+    for finding in pg_plansight_core::checks::check_log_timezone(&format.timezone) {
+        warn!("{}", finding.message);
+    }
+    Ok(PostgreSQLLogParser::new().with_log_format(format))
+}
+
 impl LogCollector {
     pub fn new(
         config: Config,
         state_manager: StateManager,
         metrics: Arc<dyn MetricsBackend>,
     ) -> Result<Self> {
-        let log_parser =
-            PostgreSQLLogParser::new().with_log_format(config.log_parsing.log_format()?);
+        let log_parser = log_parser_with_warnings(&config.log_parsing)?;
         let grouper = QueryGrouper::new().with_max_plans(config.log_parsing.max_queries_per_file);
 
         // Compile filter patterns if provided
@@ -1306,7 +1315,7 @@ impl LogCollector {
                 "Log format updated: log_line_prefix {:?} -> {:?}, log_timezone {:?} -> {:?}",
                 old.log_line_prefix, new.log_line_prefix, old.log_timezone, new.log_timezone
             );
-            self.log_parser = PostgreSQLLogParser::new().with_log_format(new.log_format()?);
+            self.log_parser = log_parser_with_warnings(new)?;
         }
 
         // Apply new configuration

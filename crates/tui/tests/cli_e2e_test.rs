@@ -189,9 +189,29 @@ fn log_timezone_sets_the_meaning_of_an_abbreviation() {
     let exported: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(exported["query_count"], 0);
 
+    // `GMT=+00:00` in the documented example is correct, `UTC=+03:00` rarely is.
+    let output = run(&["--log-timezone", "GMT=+00:00,IST=+01:00"]);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("times marked"));
+    let output = run(&["--log-timezone", "UTC=+03:00"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("times marked UTC"));
+
     let output = run(&["--log-timezone", "Asia/Shanghai"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("CST=+08:00"));
+
+    // The extension stores times in UTC, so the option has no effect there.
+    let output = binary()
+        .args([
+            "--pg-dsn",
+            "host=/nonexistent",
+            "--log-timezone",
+            "CST=+08:00",
+        ])
+        .output()
+        .expect("binary must run");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
 }
 
 #[test]

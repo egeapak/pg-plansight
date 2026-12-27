@@ -69,6 +69,14 @@ mod complexity_tests {
     }
 
     #[test]
+    fn test_insert_default_values_scores_like_insert_values() {
+        let score = |sql: &str| ComplexityAnalyzer::new().analyze(sql).unwrap().total_score;
+        let expected = score("INSERT INTO t VALUES (1)");
+        assert!(expected > 0.0);
+        assert_eq!(score("INSERT INTO t DEFAULT VALUES"), expected);
+    }
+
+    #[test]
     fn test_moderate_complexity_query() {
         let analyzer = ComplexityAnalyzer::new();
         let sql = r#"

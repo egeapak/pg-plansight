@@ -70,7 +70,8 @@ pub struct LogParsingConfig {
 }
 
 impl LogParsingConfig {
-    pub(crate) fn log_format(&self) -> anyhow::Result<LogFormat> {
+    /// The log format that these settings describe.
+    pub fn log_format(&self) -> anyhow::Result<LogFormat> {
         Ok(LogFormat {
             prefix: LogLinePrefix::parse(&self.log_line_prefix)
                 .context("invalid log_parsing.log_line_prefix")?,

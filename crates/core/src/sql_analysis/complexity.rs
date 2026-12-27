@@ -206,6 +206,9 @@ impl ComplexityAnalyzer {
         let filter = match statement {
             Statement::Insert(insert) => {
                 breakdown.table_count += 1;
+                // `DEFAULT VALUES` has no source that would set the level.
+                breakdown.subquery_info.max_nesting_level =
+                    breakdown.subquery_info.max_nesting_level.max(depth);
                 if let Some(source) = &insert.source {
                     self.analyze_with(source.with.as_ref(), breakdown, depth)?;
                     self.analyze_query_body(&source.body, breakdown, depth)?;
