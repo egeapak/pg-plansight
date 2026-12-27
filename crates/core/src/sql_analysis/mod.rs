@@ -37,7 +37,7 @@ pub use metadata::{
     PerformanceHint, QueryClassification, QueryMetadata, QueryOperation, TableReference,
 };
 
-pub use redaction::{redact_metadata, redact_sql};
+pub use redaction::{database_aliases, redact_metadata, redact_normalized_sql, redact_sql};
 
 pub use regression::{
     BasicRegressionEngine, MetricRegression, PerformanceDataPoint, PerformanceMetric,

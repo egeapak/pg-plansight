@@ -169,8 +169,16 @@ comparison link at the bottom of this file when you promote a section.
   the constants of join conditions in the query metadata. Check redacted files that
   you shared before. Redaction now checks every token: a remaining string becomes
   `'?'`, a remaining number becomes `0`, and text that does not parse is dropped. (#91)
+- `--redact` renames the databases to `database_1`, `database_2` and so on. Before, a
+  redacted file contained their names when `log_line_prefix` has `%d`. Each file has its own
+  numbers, so `diff` compares redacted files correctly only when both contain the same
+  databases. (#109)
+- `--redact` leaves out the normalized SQL of a query that has a string with a backslash
+  before a quote. With `standard_conforming_strings = off`, a part of such a string could
+  stay in the output. (#109)
 - **Bundles from other people are checked.** A `manifest.json` can no longer name a
   file outside the bundle, or abort the CLI with a wrong row count. (#91)
+- A bundle with a column of the wrong type gives an error instead of a crash. (#109)
 
 ### Upgrading the extension
 

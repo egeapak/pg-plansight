@@ -176,8 +176,10 @@ fn keyword(token: Option<&Token>) -> Option<Keyword> {
 
 /// Whether an `ON`/`USING` after `previous` is a join condition. The parser
 /// also accepts both words as a name (`JOIN on`, `JOIN t AS on`, `a = b AND on`),
-/// and those must not close a join. The list covers the common positions only;
-/// [`MAX_JOINS`] covers the rest.
+/// and those must not close a join. The words below come before an expression and
+/// are almost never the name or alias of a table. If one is, its join counts as
+/// open, which matters only with [`MAX_OPEN_JOINS`] others. [`MAX_JOINS`] covers
+/// the positions that are not listed.
 fn ends_table(previous: Option<&Token>) -> bool {
     match previous {
         Some(Token::RParen) => true,
@@ -192,6 +194,29 @@ fn ends_table(previous: Option<&Token>) -> bool {
                 | Keyword::AND
                 | Keyword::OR
                 | Keyword::NOT
+                | Keyword::IS
+                | Keyword::IN
+                | Keyword::FROM
+                | Keyword::LIKE
+                | Keyword::ILIKE
+                | Keyword::TO
+                | Keyword::ESCAPE
+                | Keyword::BETWEEN
+                | Keyword::SYMMETRIC
+                | Keyword::COLLATE
+                | Keyword::ZONE
+                | Keyword::CASE
+                | Keyword::WHEN
+                | Keyword::THEN
+                | Keyword::ELSE
+                | Keyword::ANY
+                | Keyword::ALL
+                | Keyword::SOME
+                | Keyword::DISTINCT
+                | Keyword::SELECT
+                | Keyword::WHERE
+                | Keyword::BY
+                | Keyword::HAVING
         ),
         _ => false,
     }
@@ -277,17 +302,39 @@ mod tests {
         }
     }
 
-    /// `on` as a column name must not be a way around the limits.
+    /// `on` as a column name must not be a way around the open-join limit. The
+    /// statement has too few joins for the limit on all joins.
     #[test]
     fn a_column_named_on_does_not_close_a_join() {
-        for link in ["AND", "OR", "AND NOT", "=", "LIKE"] {
+        for link in [
+            "AND on",
+            "OR on",
+            "AND NOT on",
+            "= on",
+            "LIKE on",
+            "ILIKE on",
+            "SIMILAR TO on",
+            "COLLATE on",
+            "AT TIME ZONE on",
+            "IS DISTINCT FROM on",
+            "IS NOT DISTINCT FROM on",
+            "BETWEEN on AND on",
+            "= CASE WHEN on THEN on ELSE on END",
+        ] {
             let block = format!(
                 "{} ON on{}",
                 " JOIN t".repeat(MAX_OPEN_JOINS),
-                format!(" {link} on").repeat(MAX_OPEN_JOINS - 1)
+                format!(" {link}").repeat(MAX_OPEN_JOINS - 1)
             );
-            let sql = format!("SELECT * FROM t{}", block.repeat(12));
-            assert!(!accepted(&sql), "must be refused: {link}");
+            let sql = format!("SELECT * FROM t{}", block.repeat(2));
+            let error = parse_statements(&sql)
+                .map(drop)
+                .expect_err(link)
+                .to_string();
+            assert!(
+                error.contains("joins without a condition"),
+                "{link}: {error}"
+            );
         }
     }
 
