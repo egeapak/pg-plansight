@@ -157,6 +157,9 @@ async fn main() -> Result<()> {
             let mut findings = pg_plansight_core::checks::check_log_line_prefix(
                 &config.log_parsing.log_line_prefix,
             );
+            findings.extend(pg_plansight_core::checks::check_log_timezone(
+                &config.log_parsing.log_format()?.timezone,
+            ));
             #[cfg(feature = "postgres-source")]
             if let Some(postgres) = &config.postgres {
                 findings.extend(

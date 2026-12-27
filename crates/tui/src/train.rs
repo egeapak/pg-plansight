@@ -107,6 +107,7 @@ mod imp {
     use pg_plansight_core::analysis::{
         AnalysisContext, WorkloadImpactContext, engine::AnalysisEngineBuilder,
     };
+    use pg_plansight_core::checks::check_log_timezone;
     use pg_plansight_core::{
         AnalysisExport, DateFilter, LogFormat, LogLinePrefix, NodeType, ParseProgress,
         PostgreSQLLogParser, ProcessedQuery, TimezoneResolver, expand_files,
@@ -463,6 +464,11 @@ mod imp {
             .unwrap_or_else(|| PathBuf::from("plansight-lora.psla"));
 
         validate_train_args(&args, &out_path)?;
+        if let Some(timezone) = &args.log_timezone {
+            for finding in check_log_timezone(timezone) {
+                eprintln!("{}: {}", finding.severity.as_str(), finding.message);
+            }
+        }
 
         let mut queries = load_queries(
             &args.input,
