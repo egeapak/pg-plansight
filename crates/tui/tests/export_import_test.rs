@@ -16,7 +16,6 @@ fn create_test_query_plan(
     let now = Utc::now();
     let source = PlanSource::Text {
         raw_text: plan_text.to_string(),
-        plan_lines: Vec::new(),
     };
 
     let parsed = ParsedPlan {

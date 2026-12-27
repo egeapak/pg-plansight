@@ -31,13 +31,10 @@ use std::sync::mpsc;
 #[cfg(all(feature = "parallel", feature = "file-io"))]
 use std::thread;
 
-use crate::grouping::{
-    FingerprintCache, MAX_FINGERPRINT_CACHE_ENTRIES, QueryGrouper, finalize_group, fingerprint_for,
-    group_key,
-};
+use crate::grouping::{GroupId, QueryGrouper, finalize_group, normalized_fingerprint};
 use crate::log_line_prefix::{LogFormat, LogLinePrefix};
 use crate::models::{ProcessedQuery, QueryPlan};
-use crate::parsing::{LogParsingState as ParsingState, QueryPlanBuilder};
+use crate::parsing::{LogParsingState as ParsingState, PlanEntry, QueryPlanBuilder};
 use std::sync::Arc;
 
 use crate::parser_utils::{
@@ -81,16 +78,6 @@ const PROBE_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
 /// which counts retained *representatives* instead.
 const PLAN_RETENTION_WARN_THRESHOLD: usize = 500_000;
 
-/// Where the read loop delivers each completed plan.
-///
-/// Two implementations matter: `Vec<QueryPlan>`, which retains everything, and
-/// [`QueryGrouper`], which folds each plan into its group and drops it. The
-/// parser is generic over this so both share one read loop.
-fn with_database(mut plan: QueryPlan, database: &Option<Arc<str>>) -> QueryPlan {
-    plan.database.clone_from(database);
-    plan
-}
-
 /// What the start of a file looks like, as reported by [`probe_log_file`].
 #[cfg(feature = "file-io")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,9 +116,14 @@ pub fn probe_log_file<P: AsRef<Path>>(file_path: P) -> anyhow::Result<LogFilePro
     Ok(probe)
 }
 
+/// Where the read loop delivers each completed entry.
+///
+/// Two implementations matter: `PlanCollector`, which builds and keeps every
+/// plan, and [`QueryGrouper`], which counts each entry in its group and keeps
+/// one. The parser is generic over this so both share one read loop.
 pub trait PlanSink {
-    /// Take ownership of a completed plan.
-    fn accept(&mut self, plan: QueryPlan);
+    /// Take ownership of a completed entry.
+    fn accept(&mut self, entry: PlanEntry);
     /// How many plans have been accepted so far (drives progress reporting).
     fn accepted(&self) -> usize;
     /// True when the sink will accept no more, so the read loop can stop early.
@@ -145,19 +137,44 @@ pub trait PlanSink {
     fn mark_truncated(&mut self) {}
 }
 
-impl PlanSink for Vec<QueryPlan> {
-    fn accept(&mut self, plan: QueryPlan) {
-        self.push(plan);
+/// Builds and keeps every plan.
+#[derive(Default)]
+struct PlanCollector {
+    plans: Vec<QueryPlan>,
+    /// The first plan of each query text. A log repeats the same texts, and
+    /// parsing one as SQL costs more than the rest of the work for a plan.
+    first_with_text: HashMap<u64, usize>,
+}
+
+impl PlanSink for PlanCollector {
+    fn accept(&mut self, entry: PlanEntry) {
+        let text_hash = xxhash_rust::xxh3::xxh3_64(entry.query_text().as_bytes());
+        let known = self
+            .first_with_text
+            .get(&text_hash)
+            .map(|&first| &self.plans[first]);
+        let is_new = known.is_none();
+        let normalized = known.map(|plan| plan.normalized_query.clone());
+        let formatted = known.map(|plan| plan.formatted_query.clone());
+        match entry.build(normalized, formatted) {
+            Ok(plan) => {
+                if is_new {
+                    self.first_with_text.insert(text_hash, self.plans.len());
+                }
+                self.plans.push(plan);
+            }
+            Err(e) => warn!(error = %e, "Dropping auto_explain entry"),
+        }
     }
 
     fn accepted(&self) -> usize {
-        self.len()
+        self.plans.len()
     }
 }
 
 impl PlanSink for QueryGrouper {
-    fn accept(&mut self, plan: QueryPlan) {
-        self.fold(plan);
+    fn accept(&mut self, entry: PlanEntry) {
+        self.fold(entry);
     }
 
     fn accepted(&self) -> usize {
@@ -178,8 +195,6 @@ pub struct PostgreSQLLogParser {
     pub regex_patterns: RegexPatterns,
     pub plan_parser: PlanParser,
     byte_buffer: Vec<u8>,
-    /// Bounded LRU cache mapping query hash to fingerprint to avoid re-normalization.
-    fingerprint_cache: FingerprintCache,
     /// How timezone abbreviations in log timestamps resolve to UTC offsets.
     /// Defaults to the built-in Default-tznames table; override it for servers
     /// whose `log_timezone` prints an ambiguous abbreviation (e.g. "CST").
@@ -199,7 +214,6 @@ impl PostgreSQLLogParser {
             regex_patterns: RegexPatterns::default(),
             plan_parser: PlanParser::new().expect("Failed to create PlanParser"),
             byte_buffer: Vec::with_capacity(8192),
-            fingerprint_cache: FingerprintCache::with_capacity(MAX_FINGERPRINT_CACHE_ENTRIES),
             timezone: TimezoneResolver::default(),
             max_line_bytes: MAX_LINE_BYTES,
             max_entry_bytes: MAX_ENTRY_BYTES,
@@ -356,8 +370,8 @@ impl PostgreSQLLogParser {
     /// Parse `reader`, delivering each completed plan to `sink`.
     ///
     /// This is the single read loop behind both the materializing path
-    /// ([`parse_with_progress`](Self::parse_with_progress), whose sink is a
-    /// `Vec<QueryPlan>`) and the streaming path
+    /// ([`parse_with_progress`](Self::parse_with_progress), whose sink
+    /// keeps every plan) and the streaming path
     /// ([`parse_into_grouper`](Self::parse_into_grouper), whose sink folds each
     /// plan into its group and drops it). Keeping one loop means the hostile-
     /// input handling — line caps, entry caps, invalid UTF-8, unparseable
@@ -504,6 +518,9 @@ impl PostgreSQLLogParser {
                     // timezone resolver honors an ambiguous log_timezone override.
                     match parse_timestamp_with_tz(timestamp_str, &self.timezone) {
                         Ok(timestamp) => {
+                            // The byte limit is per entry, and entries can
+                            // follow each other without another line between.
+                            entry_bytes = bytes_read as u64;
                             let new_builder = QueryPlanBuilder::new(timestamp, duration);
                             let new_database = self.log_line_prefix.database(message).map(|name| {
                                 match &current_database {
@@ -516,7 +533,7 @@ impl PostgreSQLLogParser {
                             if let Some(current_plan) =
                                 parsing_state.reset_with_builder(new_builder)
                             {
-                                sink.accept(with_database(current_plan, &finished_database));
+                                sink.accept(current_plan.with_database(finished_database));
                             }
                         }
                         Err(e) => {
@@ -526,39 +543,32 @@ impl PostgreSQLLogParser {
                                 "Skipping log line with invalid timestamp"
                             );
                             if let Some(plan) = parsing_state.finish() {
-                                sink.accept(with_database(plan, &current_database));
+                                sink.accept(plan.with_database(current_database.clone()));
                             }
                         }
                     }
                 }
                 // Any other log line with timestamp ends the current parsing
                 else if let Some(plan) = parsing_state.finish() {
-                    sink.accept(with_database(plan, &current_database));
+                    sink.accept(plan.with_database(current_database.clone()));
                 }
             } else {
-                // Continuation line (does not match the log format). Delegate to
-                // the shared state machine (LogParsingState::advance_continuation),
-                // the single implementation used by both this streaming parser
-                // and the extension's LogEntryParser. The streaming parser is
-                // tolerant of a single malformed text plan: warn and continue.
+                // Continuation line (does not match the log format).
                 if line_trimmed.trim().is_empty() {
                     continue;
                 }
                 let outcome = std::mem::replace(&mut parsing_state, ParsingState::None)
                     .advance_continuation(line_trimmed, &self.regex_patterns.plan_regex);
                 parsing_state = outcome.state;
-                if let Some(e) = outcome.error {
-                    warn!(error = %e, "Text plan parsing error");
-                }
                 if let Some(plan) = outcome.plan {
-                    sink.accept(with_database(plan, &current_database));
+                    sink.accept(plan.with_database(current_database.clone()));
                 }
             }
         }
 
         // Handle any remaining plan
         if let Some(plan) = parsing_state.finish() {
-            sink.accept(with_database(plan, &current_database));
+            sink.accept(plan.with_database(current_database.clone()));
         }
 
         if line_count > 0 && matched_log_lines == 0 {
@@ -592,8 +602,9 @@ impl PostgreSQLLogParser {
     where
         F: FnMut(f64, usize),
     {
-        let mut plans = Vec::with_capacity(2000);
-        self.parse_into_sink(reader, total_size, progress_callback, &mut plans)?;
+        let mut collector = PlanCollector::default();
+        self.parse_into_sink(reader, total_size, progress_callback, &mut collector)?;
+        let plans = collector.plans;
         if plans.len() >= PLAN_RETENTION_WARN_THRESHOLD {
             warn!(
                 retained_plans = plans.len(),
@@ -833,36 +844,15 @@ impl PostgreSQLLogParser {
     /// a reader should use [`parse_into_grouper`](Self::parse_into_grouper)
     /// instead, which never materializes them. The two produce identical
     /// output — `streamed_grouping_matches_batched` asserts it.
-    pub fn get_processed_queries(
-        &mut self,
-        plans: &[QueryPlan],
-    ) -> HashMap<String, ProcessedQuery> {
-        // Group plans by fingerprint using enhanced normalization.
-        // Pre-size from the plan count to avoid repeated rehashing on large logs.
-        let mut query_groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(plans.len());
-        // Local cache for this batch (most useful since many plans have the same
-        // query text within a batch). It is bounded by the caller-supplied slice,
-        // which is already resident — unlike the streaming path, where raw query
-        // texts are unbounded and only the LRU may be consulted.
-        let mut local_normalization_cache: HashMap<&str, String> =
-            HashMap::with_capacity(plans.len());
+    pub fn get_processed_queries(&self, plans: &[QueryPlan]) -> HashMap<String, ProcessedQuery> {
+        let mut query_groups: HashMap<GroupId, Vec<usize>> = HashMap::new();
 
         for (idx, plan) in plans.iter().enumerate() {
-            let query_text = plan.query_text();
-            let fingerprint =
-                if let Some(cached_fingerprint) = local_normalization_cache.get(query_text) {
-                    cached_fingerprint.clone()
-                } else {
-                    let fingerprint = fingerprint_for(&mut self.fingerprint_cache, query_text);
-                    local_normalization_cache.insert(query_text, fingerprint.clone());
-                    fingerprint
-                };
-
-            let key = match &plan.database {
-                Some(database) => group_key(&fingerprint, database),
-                None => fingerprint,
+            let id = GroupId {
+                fingerprint: normalized_fingerprint(&plan.normalized_query),
+                database: plan.database.clone(),
             };
-            query_groups.entry(key).or_default().push(idx);
+            query_groups.entry(id).or_default().push(idx);
         }
 
         // Build ProcessedQuery structs using indices to avoid cloning. With the
@@ -872,12 +862,12 @@ impl PostgreSQLLogParser {
         #[cfg(feature = "parallel")]
         let processed_queries: HashMap<String, ProcessedQuery> = query_groups
             .into_par_iter()
-            .map(|(fingerprint, indices)| Self::process_query_group(fingerprint, indices, plans))
+            .map(|(id, indices)| Self::process_query_group(id, indices, plans))
             .collect();
         #[cfg(not(feature = "parallel"))]
         let processed_queries: HashMap<String, ProcessedQuery> = query_groups
             .into_iter()
-            .map(|(fingerprint, indices)| Self::process_query_group(fingerprint, indices, plans))
+            .map(|(id, indices)| Self::process_query_group(id, indices, plans))
             .collect();
 
         processed_queries
@@ -887,7 +877,7 @@ impl PostgreSQLLogParser {
     /// side-effect free so it can be driven by either a parallel or sequential
     /// iterator.
     fn process_query_group(
-        fingerprint: String,
+        id: GroupId,
         indices: Vec<usize>,
         plans: &[QueryPlan],
     ) -> (String, ProcessedQuery) {
@@ -930,23 +920,7 @@ impl PostgreSQLLogParser {
             max_timestamp,
         );
 
-        (fingerprint, processed_query)
-    }
-
-    /// Clear the fingerprint cache to free memory.
-    ///
-    /// Affects only [`get_processed_queries`](Self::get_processed_queries): the
-    /// streaming path's cache belongs to the [`QueryGrouper`], so clear that one
-    /// via [`QueryGrouper::clear_fingerprint_cache`] instead.
-    pub fn clear_fingerprint_cache(&mut self) {
-        self.fingerprint_cache.clear();
-    }
-
-    /// Size of the fingerprint cache backing
-    /// [`get_processed_queries`](Self::get_processed_queries). The streaming
-    /// path keeps its own on the [`QueryGrouper`].
-    pub fn fingerprint_cache_size(&self) -> usize {
-        self.fingerprint_cache.len()
+        (id.into_key(), processed_query)
     }
 
     /// Analyze query complexity using AST-based scoring
@@ -1059,6 +1033,18 @@ mod tests {
     }
 
     #[test]
+    fn the_entry_limit_counts_each_entry_alone() {
+        let entry = "2025-06-15 10:00:00.000 UTC [1] LOG:  duration: 5.0 ms  plan:\n\
+             \tQuery Text: SELECT 1\n\
+             \tResult  (cost=0.00..0.01 rows=1 width=4)\n";
+        let mut parser = PostgreSQLLogParser::new().with_byte_limits(0, 2 * entry.len() as u64);
+        let plans = parser
+            .parse_string_with_progress(&entry.repeat(20), |_, _| {})
+            .unwrap();
+        assert_eq!(plans.len(), 20, "no entry is over the limit");
+    }
+
+    #[test]
     fn test_text_parsing_debug() {
         let log_content = r#"2025-06-12 00:00:16.915 UTC [3416548] LOG:  duration: 1242.373 ms  plan:
 	Query Text: SELECT v."Id", v."EndDate", v."IsDismissed", v."Level", v."MachineModelName", v."PatientId", v."StartDate", v."VitalAlarmSourceTypeId", v."VitalAlarmTypeId"
@@ -1088,8 +1074,8 @@ mod tests {
                     println!("  Is Text Plan: {}", plan.is_text_plan());
                     println!("  Is JSON Plan: {}", plan.is_json_plan());
 
-                    if let Some((plan_text, plan_lines)) = plan.as_text_plan() {
-                        println!("  Plan Lines: {}", plan_lines.len());
+                    if plan.is_text_plan() {
+                        let plan_text = plan.raw_plan();
                         println!(
                             "  Plan Text preview: {}",
                             &plan_text[..100.min(plan_text.len())]
@@ -1143,7 +1129,8 @@ mod tests {
             .expect("invalid UTF-8 mid-stream must not fail the parse");
 
         assert_eq!(plans.len(), 1);
-        let (plan_text, _) = plans[0].as_text_plan().expect("should be a text plan");
+        assert!(plans[0].is_text_plan());
+        let plan_text = plans[0].raw_plan();
         // Text on BOTH sides of the invalid bytes is preserved, with U+FFFD in
         // between — nothing after the bad byte is dropped.
         assert!(plan_text.contains("Filter: (id = abc"));
@@ -1282,7 +1269,7 @@ mod tests {
             "JSON literal must remain part of the query text: {:?}",
             plans[0].query_text()
         );
-        assert!(plans[0].plan_text().contains("Seq Scan on events"));
+        assert!(plans[0].raw_plan().contains("Seq Scan on events"));
     }
 
     #[cfg(feature = "file-io")]

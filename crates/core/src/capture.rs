@@ -6,83 +6,42 @@
 //! query normalization the log path uses, so captured executions flow through
 //! the same grouping/analysis/storage as log-ingested ones.
 
-use crate::parser_utils::format_sql_query;
-use crate::parsing::TextPlanBuilder;
-use crate::sql_analysis::normalize_query_enhanced;
-use crate::{NodeType, ParsedPlan, PlanCost, PlanNode, PlanSource, QueryPlan};
+use crate::{PlanEntry, QueryPlan};
 use chrono::{DateTime, Utc};
 
-/// Construct a [`QueryPlan`] from a single captured execution.
+/// Build a [`PlanEntry`] from a single captured execution.
 ///
 /// `plan_text` is the `EXPLAIN (FORMAT TEXT)` output (the same indented form the
 /// auto_explain log carries). When it is empty — the extension's *stats-only*
 /// capture mode (`plansight.capture_plan = off`), which skips rendering to shed
-/// the hot-path cost — a plan-less [`QueryPlan`] is built that still normalizes
-/// and fingerprints by query text, so timing/calls aggregate exactly as usual
-/// (just with no plan or plan analysis). Returns an error only if a *non-empty*
-/// plan text cannot be parsed.
+/// the hot-path cost — the entry has no plan. It still normalizes and
+/// fingerprints by query text, so it merges into the same group as a
+/// fully-rendered capture of the same query. Returns an error only if a
+/// *non-empty* plan text cannot be parsed.
+pub fn plan_entry_from_capture(
+    timestamp: DateTime<Utc>,
+    duration_ms: f64,
+    query_text: String,
+    plan_text: &str,
+) -> anyhow::Result<PlanEntry> {
+    if plan_text.trim().is_empty() {
+        return Ok(PlanEntry::without_plan(timestamp, duration_ms, query_text));
+    }
+    let plan_text = plan_text.lines().collect::<Vec<_>>().join("\n");
+    PlanEntry::from_text(timestamp, duration_ms, query_text, plan_text)
+        .map_err(|e| anyhow::anyhow!("failed to build query plan from capture: {e}"))
+}
+
+/// [`plan_entry_from_capture`] for a caller that needs the plan tree now.
 pub fn query_plan_from_capture(
     timestamp: DateTime<Utc>,
     duration_ms: f64,
     query_text: String,
     plan_text: &str,
 ) -> anyhow::Result<QueryPlan> {
-    if plan_text.trim().is_empty() {
-        return Ok(plan_less_query_plan(timestamp, duration_ms, query_text));
-    }
-    let builder = TextPlanBuilder {
-        timestamp,
-        duration_ms,
-        query_text,
-        content_lines: plan_text.lines().map(|s| s.to_string()).collect(),
-    };
-    builder
-        .finalize()
+    plan_entry_from_capture(timestamp, duration_ms, query_text, plan_text)?
+        .into_query_plan()
         .map_err(|e| anyhow::anyhow!("failed to build query plan from capture: {e}"))
-}
-
-/// Build a [`QueryPlan`] carrying only timing + (normalized) query text, with an
-/// empty plan tree — for stats-only captures. Normalization drives grouping, so
-/// these rows merge into the same fingerprints as fully-rendered captures of the
-/// same query; the analyzers over the `Unknown` root simply produce no findings.
-fn plan_less_query_plan(
-    timestamp: DateTime<Utc>,
-    duration_ms: f64,
-    query_text: String,
-) -> QueryPlan {
-    let normalized_query = normalize_query_enhanced(&query_text)
-        .map(|r| r.normalized_sql)
-        // If sqlparser can't handle it, group on the raw text rather than drop it.
-        .unwrap_or_else(|_| query_text.clone());
-    let formatted_query = format_sql_query(&query_text);
-    let root = PlanNode::new(
-        NodeType::Unknown("(plan not captured)".to_string()),
-        PlanCost {
-            startup_cost: 0.0,
-            min_total_cost: 0.0,
-            max_total_cost: 0.0,
-            estimated_rows: 0,
-            estimated_width: 0,
-        },
-        String::new(),
-    );
-    QueryPlan {
-        database: None,
-        timestamp,
-        duration_ms,
-        query_text,
-        normalized_query,
-        formatted_query,
-        source: PlanSource::Text {
-            raw_text: String::new(),
-            plan_lines: Vec::new(),
-        },
-        parsed: ParsedPlan {
-            root,
-            planning_time_ms: None,
-            execution_time_ms: None,
-        },
-    }
 }
 
 #[cfg(test)]

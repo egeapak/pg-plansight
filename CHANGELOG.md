@@ -69,6 +69,22 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- **Log parsing is about 3 to 4 times faster.** Each query text is parsed once and not three
+  times, and a plan tree is built only for the execution that represents its group. The
+  results are the same. (#112)
+- Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
+  `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
+  `FingerprintCache`, `MAX_FINGERPRINT_CACHE_ENTRIES`, `PlanSource::Text::plan_lines`,
+  `QueryPlan::plan_text`, `plan_lines` and `as_text_plan`, the fingerprint cache of
+  `PostgreSQLLogParser`, `impl PlanSink for Vec<QueryPlan>`,
+  `PlanFactory::create_json_query_plan_from_struct` and `ContinuationOutcome::error` are
+  removed. Use `QueryPlan::raw_plan` for the plan text. In `TextPlanBuilder` and
+  `JsonPlanBuilder`, `finalize` is now `finish`; in `TextPlanBuilder`, `add_line` is now
+  `push_line` and `content_lines` is now `plan_text`. (#112)
+- Library: `QueryGrouper::fold` with a `QueryPlan`, and `get_processed_queries`, group by the
+  `normalized_query` of the plan. Before, they normalized `query_text` again. A plan whose
+  `normalized_query` you changed goes into another group than before.
+  `QueryGrouper::fold_and_identify` also returns the fingerprint. (#112)
 - **Drift detection sees a switch to another table or index as a plan change** (`plan_flip`).
   Before, only the node types and the tree shape counted. Stored drift models keep their
   training after the upgrade and learn the usual plan again from the next execution. An
@@ -122,6 +138,8 @@ comparison link at the bottom of this file when you promote a section.
   constraint name. (#101)
 - On a standby server, `hook` mode does no capture work and `plansight_check()` no longer fails.
   `plansight_check()` reports `auto_explain` as active only when the library is loaded. (#101)
+- A log with only auto_explain entries no longer loses one entry per 256 MiB. The size limit
+  for one entry counted the entries before it too. (#112)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and

@@ -1228,7 +1228,6 @@ mod tests {
             formatted_query: "SELECT 1".to_string(),
             source: PlanSource::Text {
                 raw_text: "Seq Scan on t".to_string(),
-                plan_lines: vec![],
             },
             parsed: ParsedPlan::new(PlanNode::new(
                 NodeType::Scan(ScanType::SeqScan {

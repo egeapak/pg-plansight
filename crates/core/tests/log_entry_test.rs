@@ -1,11 +1,6 @@
 //! The part of an auto_explain entry between `Query Text:` and the plan.
-//! Every case runs through the streaming parser and through the line-at-a-time
-//! `LogEntryParser`, which must agree.
 
-use pg_plansight_core::parsing::LogParsingState;
-use pg_plansight_core::{
-    LogEntryParser, PostgreSQLLogParser, TimezoneResolver, calculate_query_fingerprint,
-};
+use pg_plansight_core::{PostgreSQLLogParser, TimezoneResolver, calculate_query_fingerprint};
 
 const HEADER: &str = "2025-06-15 10:00:00.000 UTC [1] app@shop LOG:  duration: 5.000 ms  plan:\n";
 const PLAN: &str = "\tSeq Scan on t  (cost=0.00..1.00 rows=10 width=8)\n\t  Filter: (a = 1)\n";
@@ -17,27 +12,12 @@ fn queries(bodies: &[&str]) -> Vec<String> {
         .map(|body| format!("{HEADER}{body}"))
         .collect();
 
-    let streamed = PostgreSQLLogParser::new()
+    PostgreSQLLogParser::new()
         .parse_string_with_progress(&log, |_, _| {})
-        .expect("log parses");
-
-    let parser = LogEntryParser::new().expect("parser");
-    let mut state = LogParsingState::None;
-    let mut by_line = Vec::new();
-    for line in log.lines() {
-        by_line.extend(
-            parser
-                .process_line(line, None, &mut state)
-                .expect("line parses"),
-        );
-    }
-    by_line.extend(state.finish());
-
-    let texts = |plans: &[pg_plansight_core::QueryPlan]| -> Vec<String> {
-        plans.iter().map(|p| p.query_text().to_string()).collect()
-    };
-    assert_eq!(texts(&streamed), texts(&by_line));
-    texts(&streamed)
+        .expect("log parses")
+        .iter()
+        .map(|plan| plan.query_text().to_string())
+        .collect()
 }
 
 #[test]
@@ -214,27 +194,14 @@ fn only_the_tab_of_the_log_format_is_removed() {
 }
 
 #[test]
-fn both_parsers_use_the_given_time_zone() {
+fn the_parser_uses_the_given_time_zone() {
     let timezone: TimezoneResolver = "CST=+08:00".parse().unwrap();
     let log = format!("{HEADER}\tQuery Text: SELECT * FROM t WHERE a = 1\n{PLAN}")
         .replace(" UTC ", " CST ");
-
-    let streamed = PostgreSQLLogParser::new()
-        .with_timezone_override(timezone.clone())
+    let plans = PostgreSQLLogParser::new()
+        .with_timezone_override(timezone)
         .parse_string_with_progress(&log, |_, _| {})
         .expect("log parses");
-
-    let parser = LogEntryParser::new()
-        .expect("parser")
-        .with_timezone_override(timezone);
-    let mut state = LogParsingState::None;
-    for line in log.lines() {
-        parser
-            .process_line(line, None, &mut state)
-            .expect("line parses");
-    }
-    let by_line = state.finish().expect("one plan");
-
-    assert_eq!(by_line.timestamp.to_rfc3339(), "2025-06-15T02:00:00+00:00");
-    assert_eq!(streamed[0].timestamp, by_line.timestamp);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].timestamp.to_rfc3339(), "2025-06-15T02:00:00+00:00");
 }
