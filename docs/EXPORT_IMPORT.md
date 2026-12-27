@@ -260,14 +260,17 @@ Without `--redact`, both formats contain:
 
 `--redact` renames the databases to `database_1`, `database_2` and so on, in the order of
 the length of their names and then of the names. `unknown` stays. Each file has its own
-numbers. `diff` compares redacted files correctly only when both contain the same databases.
+numbers. `diff` compares redacted files correctly only when both contain the same databases,
+and prints a warning when they do not have the same number of databases.
 
 A redacted file still contains the names of tables, columns and functions, in the
-normalized SQL.
+normalized SQL. If a statement names a database, as in `mydb.public.orders`, that name
+stays too.
 
 A string with a backslash before a quote, such as `'a\'`, ends at a different place when the
 server runs with `standard_conforming_strings = off`. Pg-plansight does not know the setting,
-so `--redact` leaves out the normalized SQL of such a query.
+so `--redact` leaves out the normalized SQL of a query that can be read in both ways. A
+query with only one possible reading keeps it, for example one that ends in `ESCAPE '\'`.
 
 Use `--redact` when an export leaves your environment. Keep exports out of version
 control, for example with these lines in `.gitignore`:

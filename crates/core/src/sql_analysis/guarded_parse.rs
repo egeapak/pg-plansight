@@ -92,10 +92,10 @@ impl Level {
 /// on the details of the grammar.
 fn check_depth(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
     // `outer` is the sum of all enclosing levels, which are saved in `stack`.
-    let mut stack: Vec<(Level, Level)> = Vec::new();
+    let mut stack: Vec<(Level, Level, Before)> = Vec::new();
     let mut outer = Level::default();
     let mut level = Level::default();
-    let mut previous: Option<&Token> = None;
+    let mut before = Before::default();
     // Inside `NATURAL [LEFT] JOIN`, which has no condition and does not nest.
     let mut natural = false;
 
@@ -106,14 +106,18 @@ fn check_depth(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
             Token::Comma => level.chain = 0,
             Token::LParen | Token::LBracket | Token::LBrace => {
                 level.chain += 1;
-                stack.push((outer, level));
+                stack.push((outer, level, before));
                 outer = outer.plus(level);
                 level = Level::default();
             }
             Token::RParen | Token::RBracket | Token::RBrace => {
-                if let Some((saved_outer, saved_level)) = stack.pop() {
+                if let Some((saved_outer, saved_level, saved_before)) = stack.pop() {
                     outer = saved_outer;
                     level = saved_level;
+                    before = Before {
+                        operator: keyword(saved_before.last) == Some(Keyword::OPERATOR),
+                        ..saved_before
+                    };
                 }
             }
             Token::Word(word) => match word.keyword {
@@ -123,11 +127,11 @@ fn check_depth(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
                 }
                 Keyword::JOIN => {
                     level.joins += 1;
-                    if !natural && keyword(previous) != Some(Keyword::CROSS) {
+                    if !natural && keyword(before.last) != Some(Keyword::CROSS) {
                         level.open_joins += 1;
                     }
                 }
-                Keyword::ON | Keyword::USING if ends_table(previous) => {
+                Keyword::ON | Keyword::USING if starts_condition(before) => {
                     level.open_joins = level.open_joins.saturating_sub(1);
                 }
                 _ => level.chain += 1,
@@ -147,7 +151,16 @@ fn check_depth(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
             ) => natural,
             _ => false,
         };
-        previous = Some(token);
+        before = Before {
+            last: Some(token),
+            second_last: before.last,
+            in_table: match keyword(Some(token)) {
+                Some(Keyword::JOIN) => true,
+                Some(Keyword::ON | Keyword::USING) => false,
+                _ => before.in_table,
+            },
+            operator: before.operator && matches!(token, Token::RParen),
+        };
 
         let total = outer.plus(level);
         if total.chain + total.set_ops > MAX_CHAIN_TOKENS {
@@ -174,50 +187,83 @@ fn keyword(token: Option<&Token>) -> Option<Keyword> {
     }
 }
 
-/// Whether an `ON`/`USING` after `previous` is a join condition. The parser
-/// also accepts both words as a name (`JOIN on`, `JOIN t AS on`, `a = b AND on`),
-/// and those must not close a join. The words below come before an expression and
-/// are almost never the name or alias of a table. If one is, its join counts as
-/// open, which matters only with [`MAX_OPEN_JOINS`] others. [`MAX_JOINS`] covers
-/// the positions that are not listed.
-fn ends_table(previous: Option<&Token>) -> bool {
-    match previous {
-        Some(Token::RParen) => true,
-        Some(Token::Word(word)) => !matches!(
-            word.keyword,
+/// What stands before an `ON`/`USING`.
+#[derive(Default, Clone, Copy)]
+struct Before<'a> {
+    last: Option<&'a Token>,
+    second_last: Option<&'a Token>,
+    /// No `ON`/`USING` since the last `JOIN`, so this is the table, not a condition.
+    in_table: bool,
+    /// `last` closes `OPERATOR(...)`.
+    operator: bool,
+}
+
+/// Whether the next `ON`/`USING` is a join condition. The parser also accepts both
+/// words as a name (`JOIN on`, `JOIN t AS on`, `a = b AND on`), and those must not
+/// close a join.
+///
+/// A condition starts after a complete table or a complete expression. In doubt the
+/// answer is no: the join then counts as open, which matters only together with
+/// [`MAX_OPEN_JOINS`] others.
+fn starts_condition(before: Before) -> bool {
+    match before.last {
+        Some(Token::RParen) => !before.operator,
+        Some(
+            Token::RBracket
+            | Token::Number(..)
+            | Token::Placeholder(_)
+            | Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::EscapedStringLiteral(_),
+        ) => true,
+        Some(Token::Word(word)) => match word.keyword {
+            // The last word of an expression, or no keyword at all.
+            Keyword::NoKeyword
+            | Keyword::NULL
+            | Keyword::TRUE
+            | Keyword::FALSE
+            | Keyword::END
+            | Keyword::NOTNULL
+            | Keyword::UNKNOWN
+            | Keyword::JSON
+            | Keyword::CURRENT_DATE
+            | Keyword::CURRENT_TIME
+            | Keyword::CURRENT_TIMESTAMP
+            | Keyword::LOCALTIME
+            | Keyword::LOCALTIMESTAMP
+            | Keyword::CURRENT_USER
+            | Keyword::SESSION_USER
+            | Keyword::USER
+            // `double precision`, `character varying`
+            | Keyword::PRECISION
+            | Keyword::VARYING
+            // Common column names.
+            | Keyword::NAME
+            | Keyword::VALUE
+            | Keyword::TYPE
+            | Keyword::STATUS
+            | Keyword::KEY
+            | Keyword::DATE
+            | Keyword::TIME
+            | Keyword::TIMESTAMP
+            | Keyword::YEAR
+            | Keyword::MONTH
+            | Keyword::DAY
+            | Keyword::VERSION => true,
+            // `t.type`, `x::date`
+            _ if matches!(before.second_last, Some(Token::Period | Token::DoubleColon)) => true,
+            // Many keywords can name a table: `JOIN zone ON ...`.
             Keyword::AS
-                | Keyword::JOIN
-                | Keyword::ONLY
-                | Keyword::LATERAL
-                | Keyword::OF
-                | Keyword::ON
-                | Keyword::AND
-                | Keyword::OR
-                | Keyword::NOT
-                | Keyword::IS
-                | Keyword::IN
-                | Keyword::FROM
-                | Keyword::LIKE
-                | Keyword::ILIKE
-                | Keyword::TO
-                | Keyword::ESCAPE
-                | Keyword::BETWEEN
-                | Keyword::SYMMETRIC
-                | Keyword::COLLATE
-                | Keyword::ZONE
-                | Keyword::CASE
-                | Keyword::WHEN
-                | Keyword::THEN
-                | Keyword::ELSE
-                | Keyword::ANY
-                | Keyword::ALL
-                | Keyword::SOME
-                | Keyword::DISTINCT
-                | Keyword::SELECT
-                | Keyword::WHERE
-                | Keyword::BY
-                | Keyword::HAVING
-        ),
+            | Keyword::JOIN
+            | Keyword::ONLY
+            | Keyword::LATERAL
+            | Keyword::OF
+            | Keyword::ON
+            | Keyword::NOT
+            | Keyword::OFFSET
+            | Keyword::TABLESAMPLE => false,
+            _ => before.in_table && keyword(before.second_last) != Some(Keyword::TABLESAMPLE),
+        },
         _ => false,
     }
 }
@@ -306,35 +352,84 @@ mod tests {
     /// statement has too few joins for the limit on all joins.
     #[test]
     fn a_column_named_on_does_not_close_a_join() {
+        let block = |link: &str| {
+            format!(
+                "{} ON on{}",
+                " JOIN t".repeat(MAX_OPEN_JOINS),
+                format!(" {link}").repeat(MAX_OPEN_JOINS - 1)
+            )
+        };
         for link in [
-            "AND on",
-            "OR on",
-            "AND NOT on",
             "= on",
-            "LIKE on",
-            "ILIKE on",
+            "AND NOT on",
             "SIMILAR TO on",
-            "COLLATE on",
             "AT TIME ZONE on",
             "IS DISTINCT FROM on",
             "IS NOT DISTINCT FROM on",
             "BETWEEN on AND on",
             "= CASE WHEN on THEN on ELSE on END",
+            "= INTERVAL on",
+            "OPERATOR(+) on",
+            "OPERATOR(pg_catalog.+) on",
         ] {
-            let block = format!(
-                "{} ON on{}",
-                " JOIN t".repeat(MAX_OPEN_JOINS),
-                format!(" {link}").repeat(MAX_OPEN_JOINS - 1)
-            );
-            let sql = format!("SELECT * FROM t{}", block.repeat(2));
-            let error = parse_statements(&sql)
-                .map(drop)
-                .expect_err(link)
-                .to_string();
+            let sql = format!("SELECT * FROM t{}", block(link).repeat(2));
+            let error = parse_statements(&sql).map(drop).expect_err(link);
             assert!(
-                error.contains("joins without a condition"),
+                error.to_string().contains("joins without a condition"),
                 "{link}: {error}"
             );
+        }
+        for table in [
+            "t TABLESAMPLE on",
+            "t TABLESAMPLE BERNOULLI on",
+            "t TABLESAMPLE NOT on",
+            "UNNEST(a) WITH OFFSET on",
+        ] {
+            let sql = format!("SELECT * FROM t{}", format!(" JOIN {table}").repeat(40));
+            assert!(parse_statements(&sql).is_err(), "must be refused: {table}");
+        }
+        // Every keyword that the parser takes as an operator. At a stray `END` the
+        // parser stops, so it never reads the joins behind it.
+        for word in sqlparser::keywords::ALL_KEYWORDS {
+            if !matches!(*word, "ON" | "USING" | "END") {
+                let sql = format!("SELECT * FROM t{}", block(&format!("{word} on")).repeat(2));
+                assert!(parse_statements(&sql).is_err(), "must be refused: {word}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_can_have_a_keyword_as_its_name() {
+        for join in [
+            " JOIN zone ON zone.a = t.a",
+            " JOIN escape ON escape.a = 1",
+            " JOIN s.type AS by ON by.type = t.type",
+            " JOIN u date ON date.a = $1",
+        ] {
+            let sql = format!("SELECT * FROM t{}", join.repeat(MAX_JOINS));
+            assert!(accepted(&sql), "{join}");
+        }
+        // Nested, so that each `ON` follows the end of an expression.
+        for end in [
+            "1",
+            "'x'",
+            "$1",
+            "NULL",
+            "t.type",
+            "t.a::date",
+            "(b)",
+            "c[1]",
+            "CURRENT_DATE",
+            "name",
+            "value",
+            "b::double precision",
+            "b::character varying",
+        ] {
+            let sql = format!(
+                "SELECT * FROM t{}",
+                format!(" JOIN t JOIN t ON t.a = {end} ON t.a = {end}").repeat(MAX_JOINS / 2)
+            );
+            assert!(accepted(&sql), "{end}");
         }
     }
 

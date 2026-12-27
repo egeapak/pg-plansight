@@ -18,7 +18,7 @@ history of each version, see [CHANGELOG.md](../CHANGELOG.md).
 | Export | JSON and Parquet bundles; CSV output from `query` and `diff` |
 | History | `pg-plansight pull` and `archive` for data that the extension collected |
 | Analysis | Index suggestions, regression detection, drift detection, findings ranked by impact |
-| Sharing | `--redact` removes the original SQL, the plan text and the database names |
+| Sharing | `--redact` removes the original SQL and the plan text, and renames the databases |
 | Tests | Unit and integration tests, a parser test against a real PostgreSQL, package tests on several distributions |
 | Packages | DEB and RPM for the command line tool, the exporter and the extension |
 
