@@ -91,7 +91,9 @@ comparison link at the bottom of this file when you promote a section.
   Before, only the node types and the tree shape counted. Stored drift models keep their
   training after the upgrade and learn the usual plan again from the next execution. An
   older version cannot read a model that this version saved, and starts that model again.
-  A query that reads another partition on each run can report plan changes more often. (#111)
+  A query that reads another partition on each run can report plan changes more often.
+  The comparison covers sequential, index and bitmap scans. It does not cover the target of
+  foreign, TID, CTE and function scans, or of data-changing statements. (#111)
 - `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
   in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. In
   bundles, the plan hash of such plans changes once. (#111)
@@ -142,6 +144,9 @@ comparison link at the bottom of this file when you promote a section.
   `plansight_check()` reports `auto_explain` as active only when the library is loaded. (#101)
 - A log with only auto_explain entries no longer loses one entry per 256 MiB. The size limit
   for one entry counted the entries before it too. (#112)
+- Text plans: a node marked `(never executed)` has zero time, rows and loops, as in JSON
+  plans. So the plan analyzers no longer report a large scan for a node that never ran.
+  (#118)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and

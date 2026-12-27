@@ -196,3 +196,51 @@ fn typed_node_details_are_filled_in_both_formats() {
     }
     assert!(sorts > 0);
 }
+
+/// A node that never ran has zero loops in JSON output and `(never executed)` in text
+/// output. No fixture has one, so these plans are written by hand in PostgreSQL's format.
+#[test]
+fn nodes_that_never_ran_match() {
+    let header = "2025-06-15 10:00:00.000 UTC [1] app@shop LOG:  duration: 5.000 ms  plan:";
+    let node = |name: &str, table: &str, actual: &str| {
+        format!(
+            r#""Node Type": "{name}", "Relation Name": "{table}", "Alias": "{table}", "Startup Cost": 0.00, "Total Cost": 9000.00, "Plan Rows": 5000000, "Plan Width": 4, {actual}"#
+        )
+    };
+    let ran = r#""Actual Startup Time": 0.010, "Actual Total Time": 0.010, "Actual Rows": 0, "Actual Loops": 1"#;
+    let never_ran = r#""Actual Startup Time": 0.000, "Actual Total Time": 0.000, "Actual Rows": 0, "Actual Loops": 0"#;
+    let json = format!(
+        "{header}\n\t{{\n\t  \"Query Text\": \"SELECT 1\",\n\t  \"Plan\": {{\n\t    \"Node Type\": \"Nested Loop\", \"Join Type\": \"Inner\", \"Startup Cost\": 0.00, \"Total Cost\": 20000.00, \"Plan Rows\": 1, \"Plan Width\": 4, {ran},\n\t    \"Plans\": [\n\t      {{{}}},\n\t      {{{}}}\n\t    ]\n\t  }}\n\t}}\n",
+        node("Seq Scan", "a", ran),
+        node("Seq Scan", "b", never_ran),
+    );
+    let text = format!(
+        "{header}\n\
+         \tQuery Text: SELECT 1\n\
+         \tNested Loop  (cost=0.00..20000.00 rows=1 width=4) (actual time=0.010..0.010 rows=0 loops=1)\n\
+         \t  ->  Seq Scan on a  (cost=0.00..9000.00 rows=5000000 width=4) (actual time=0.010..0.010 rows=0 loops=1)\n\
+         \t  ->  Seq Scan on b  (cost=0.00..9000.00 rows=5000000 width=4) (never executed)\n"
+    );
+    let (text, json) = (parse(&text), parse(&json));
+    let (text, json) = (&text[0], &json[0]);
+    assert!(text.is_text_plan() && json.is_json_plan());
+
+    let actuals = |plan: &QueryPlan| plan.parsed().root.children[1].actuals.clone();
+    assert_eq!(actuals(text), actuals(json));
+    assert_eq!(actuals(text).unwrap().actual_loops, Some(0));
+
+    let engine = AnalysisEngineBuilder::new()
+        .with_default_analyzers()
+        .build();
+    for plan in [text, json] {
+        let result = engine.analyze(plan.parsed(), &AnalysisContext::new());
+        let scans = result
+            .combined_result
+            .reports
+            .iter()
+            .flat_map(|report| &report.findings)
+            .filter(|f| f.finding_type == FindingType::LargeSequentialScan)
+            .count();
+        assert_eq!(scans, 0, "a scan that never ran reads no rows");
+    }
+}

@@ -193,6 +193,32 @@ fn only_the_tab_of_the_log_format_is_removed() {
     );
 }
 
+/// A known limit. The log does not tell whether `standard_conforming_strings` was on. With
+/// a backslash before a closing quote, the two settings disagree about where the literal
+/// ends, so a line in a later literal that looks like a parameter list is taken for one.
+/// The entry is lost, but the entries around it are not, and no text moves between them.
+#[test]
+fn an_ambiguous_backslash_loses_at_most_its_own_entry() {
+    let before = format!("\tQuery Text: SELECT 1\n{PLAN}");
+    let after = format!("\tQuery Text: SELECT 2\n{PLAN}");
+    let ambiguous =
+        "SELECT * FROM t WHERE a = 'c:\\' AND b = '\n\tQuery Parameters: $1 = NULL\n\t' AND c = 1";
+    let found = queries(&[
+        &before,
+        &format!("\tQuery Text: {ambiguous}\n{PLAN}"),
+        &after,
+    ]);
+    assert_eq!(found, ["SELECT 1", "SELECT 2"]);
+
+    // Without the backslash, the same query is read in full.
+    let clear = ambiguous.replace('\\', "");
+    let found = queries(&[&before, &format!("\tQuery Text: {clear}\n{PLAN}"), &after]);
+    assert_eq!(
+        found,
+        ["SELECT 1", &clear.replace("\n\t", "\n"), "SELECT 2"]
+    );
+}
+
 #[test]
 fn the_parser_uses_the_given_time_zone() {
     let timezone: TimezoneResolver = "CST=+08:00".parse().unwrap();
