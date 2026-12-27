@@ -29,6 +29,11 @@ max_read_bytes_per_cycle = 67108864         # 64 MiB
 # labelled database="unknown". Must start with %m or %t.
 # log_line_prefix = "%m [%p] %q%u@%d "
 
+# Meaning of time zone abbreviations in the log, as NAME=OFFSET from UTC, separated by
+# commas. By default CST is US Central Time, IST is India and BST is British Summer Time.
+# Set this if your server means another zone, or all times are wrong by some hours.
+# log_timezone = "CST=+08:00"               # China
+
 # Optional safety valves. 0 = unlimited (the default). Unlike the budget above,
 # these SKIP data rather than deferring it.
 # max_file_size_mb = 0                      # Skip files larger than this

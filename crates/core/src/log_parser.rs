@@ -35,7 +35,7 @@ use crate::grouping::{
     FingerprintCache, MAX_FINGERPRINT_CACHE_ENTRIES, QueryGrouper, finalize_group, fingerprint_for,
     group_key,
 };
-use crate::log_line_prefix::LogLinePrefix;
+use crate::log_line_prefix::{LogFormat, LogLinePrefix};
 use crate::models::{ProcessedQuery, QueryPlan};
 use crate::parsing::{LogParsingState as ParsingState, QueryPlanBuilder};
 use std::sync::Arc;
@@ -212,6 +212,12 @@ impl PostgreSQLLogParser {
     pub fn with_log_line_prefix(mut self, log_line_prefix: LogLinePrefix) -> Self {
         self.log_line_prefix = log_line_prefix;
         self
+    }
+
+    /// Set the `log_line_prefix` and the time zone abbreviations together.
+    pub fn with_log_format(self, format: LogFormat) -> Self {
+        self.with_log_line_prefix(format.prefix)
+            .with_timezone_override(format.timezone)
     }
 
     /// Override the hostile-input byte caps: `max_line` bounds a single log line
@@ -737,20 +743,17 @@ impl PostgreSQLLogParser {
         file_paths: Vec<PathBuf>,
         date_filter: DateFilter,
     ) -> mpsc::Receiver<ParseProgress> {
-        Self::parse_multiple_files_with_prefix_async(
-            file_paths,
-            date_filter,
-            LogLinePrefix::default(),
-        )
+        Self::parse_multiple_files_with_format_async(file_paths, date_filter, LogFormat::default())
     }
 
-    /// [`parse_multiple_files_async`](Self::parse_multiple_files_async) attributing
-    /// plans to databases through `log_line_prefix`.
+    /// [`parse_multiple_files_async`](Self::parse_multiple_files_async) for
+    /// logs in `format`: its prefix attributes plans to databases, and its
+    /// time zone names replace the built-in ones.
     #[cfg(all(feature = "parallel", feature = "file-io"))]
-    pub fn parse_multiple_files_with_prefix_async(
+    pub fn parse_multiple_files_with_format_async(
         file_paths: Vec<PathBuf>,
         date_filter: DateFilter,
-        log_line_prefix: LogLinePrefix,
+        format: LogFormat,
     ) -> mpsc::Receiver<ParseProgress> {
         let (tx, rx) = mpsc::channel();
 
@@ -776,7 +779,7 @@ impl PostgreSQLLogParser {
 
                     // Create a new parser instance for each thread
                     let mut thread_parser =
-                        PostgreSQLLogParser::new().with_log_line_prefix(log_line_prefix.clone());
+                        PostgreSQLLogParser::new().with_log_format(format.clone());
                     let mut grouper = QueryGrouper::new().with_filter(date_filter.clone());
 
                     match thread_parser.parse_file_into_grouper(

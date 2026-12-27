@@ -428,6 +428,12 @@ every query would be attributed to `unknown`. `filters.exclude_databases` is new
 
 ### 3. The extension needs ALTER EXTENSION, and a restart
 
+> **The upgrade can delete stored statistics.** The new version keeps 10,000 statements and
+> 90 days of hourly history, and deletes the rest soon after the upgrade. To keep all data,
+> set `plansight.max_statements = 0` and `plansight.histogram_retention_days = 0` in
+> `postgresql.conf` before you restart. This also applies to an upgrade from 0.2.0, where the
+> restart alone is enough to delete the data.
+
 ```bash
 # Install the new package for your major, then restart: the module is loaded
 # at postmaster start via shared_preload_libraries.

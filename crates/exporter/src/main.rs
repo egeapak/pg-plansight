@@ -150,6 +150,9 @@ async fn main() -> Result<()> {
             println!("  backends:      {:?}", config.metrics.backends);
             println!("  state db:      {}", config.state.database_path);
             println!("  log_line_prefix: {}", config.log_parsing.log_line_prefix);
+            if let Some(timezone) = &config.log_parsing.log_timezone {
+                println!("  log_timezone:  {timezone}");
+            }
 
             let mut findings = pg_plansight_core::checks::check_log_line_prefix(
                 &config.log_parsing.log_line_prefix,

@@ -7,7 +7,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use pg_plansight_core::{DateFilter, LogLinePrefix};
+use pg_plansight_core::{DateFilter, LogFormat};
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use std::{io, path::PathBuf};
 use tokio::time::Duration;
@@ -199,7 +199,7 @@ impl App {
         mut self,
         paths: Vec<PathBuf>,
         date_filter: DateFilter,
-        log_line_prefix: LogLinePrefix,
+        log_format: LogFormat,
         warnings: Vec<String>,
     ) -> io::Result<()> {
         let inputs = LogInputs::expand(&paths);
@@ -214,7 +214,7 @@ impl App {
         let state = LogParsingState::from_inputs(
             inputs,
             date_filter,
-            log_line_prefix,
+            log_format,
             self.llm_config.clone(),
             warnings,
         );

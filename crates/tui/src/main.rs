@@ -9,7 +9,10 @@ use pg_plansight::pg_bridge::{PullOptions, archive_history, pull_snapshot};
 use pg_plansight::train::{TrainArgs, run_train};
 use pg_plansight::ui::{App, LlmConfig};
 use pg_plansight_core::checks::{Severity, check_log_line_prefix, highest};
-use pg_plansight_core::{DEFAULT_LOG_LINE_PREFIX, DateFilter, LogLinePrefix, parse_relative_date};
+use pg_plansight_core::{
+    DEFAULT_LOG_LINE_PREFIX, DateFilter, LogFormat, LogLinePrefix, TimezoneResolver,
+    parse_relative_date,
+};
 use pg_plansight_storage::{
     BundleReader, BundleWriteOptions, BundleWriter, DiffQueryStore, ExportFormat,
     IndexedParquetStore, QueryFilter, QueryStore, SortColumn, SortSpec, ensure_index,
@@ -140,6 +143,16 @@ struct Cli {
                 queries per database; without it every query is attributed to \"unknown\"."
     )]
     log_line_prefix: String,
+
+    #[arg(
+        long,
+        value_name = "NAME=OFFSET",
+        conflicts_with = "import",
+        help = "Meaning of a time zone abbreviation in the log, e.g. CST=+08:00 for China. Without \
+                it, CST is US Central Time, IST is India and BST is British Summer Time. Separate \
+                several with commas."
+    )]
+    log_timezone: Option<TimezoneResolver>,
 
     #[arg(
         long,
@@ -352,7 +365,7 @@ fn check_export_target(path: &Path, format: ExportFormat) -> anyhow::Result<()> 
 async fn non_interactive_export(
     log_files: Vec<PathBuf>,
     date_filter: DateFilter,
-    log_line_prefix: LogLinePrefix,
+    log_format: LogFormat,
     export_path: PathBuf,
     cli_format: CliExportFormat,
     include_executions: bool,
@@ -386,10 +399,10 @@ async fn non_interactive_export(
 
     println!("Found {} log file(s) to process", expanded_files.len());
 
-    let rx = PostgreSQLLogParser::parse_multiple_files_with_prefix_async(
+    let rx = PostgreSQLLogParser::parse_multiple_files_with_format_async(
         expanded_files.clone(),
         date_filter.clone(),
-        log_line_prefix,
+        log_format,
     );
 
     let mut queries_per_file = vec![0usize; expanded_files.len()];
@@ -699,6 +712,10 @@ async fn run() -> io::Result<()> {
     } else {
         LogLinePrefix::default()
     };
+    let log_format = LogFormat {
+        prefix: log_line_prefix,
+        timezone: cli.log_timezone.unwrap_or_default(),
+    };
 
     // Check for non-interactive export mode
     if let Some(export_path) = cli.export {
@@ -711,7 +728,7 @@ async fn run() -> io::Result<()> {
         return non_interactive_export(
             cli.log_files,
             date_filter,
-            log_line_prefix,
+            log_format,
             export_path,
             cli.format,
             !cli.no_executions,
@@ -732,7 +749,7 @@ async fn run() -> io::Result<()> {
                 "No log files specified (provide log file paths, --import <path>, --pg-dsn <dsn>, or a subcommand)",
             ));
         }
-        app.start(cli.log_files, date_filter, log_line_prefix, warnings)
+        app.start(cli.log_files, date_filter, log_format, warnings)
             .await
     }
 }
