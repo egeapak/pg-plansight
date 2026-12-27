@@ -271,6 +271,11 @@ A string with a backslash before a quote, such as `'a\'`, ends at a different pl
 server runs with `standard_conforming_strings = off`. Pg-plansight does not know the setting,
 so `--redact` leaves out the normalized SQL of a query that can be read in both ways. A
 query with only one possible reading keeps it, for example one that ends in `ESCAPE '\'`.
+A statement of 1,021 bytes or more counts as readable in both ways when it has such a
+string, because the extension cuts long SQL and the last quote can be missing.
+
+`--redact` also leaves out the normalized SQL of a query with a comment directly after an
+operator such as `||`, as in `a ||-- text`. With a space before the comment, the SQL stays.
 
 Use `--redact` when an export leaves your environment. Keep exports out of version
 control, for example with these lines in `.gitignore`:
