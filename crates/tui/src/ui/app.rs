@@ -255,7 +255,7 @@ impl App {
             let processed_queries: hashbrown::HashMap<_, _> =
                 processed_queries.into_iter().collect();
 
-            ResultsState::from_imported_data_with_llm_config(
+            ResultsState::new_with_processed_queries_and_llm_config(
                 processed_queries,
                 Some(export.analysis_period.start),
                 Some(export.analysis_period.end),
