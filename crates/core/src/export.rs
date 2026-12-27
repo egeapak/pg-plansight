@@ -662,6 +662,23 @@ mod tests {
         }
     }
 
+    /// `EXPLAIN (FORMAT JSON)` prints an array, and auto_explain logs one object.
+    #[test]
+    fn both_forms_of_a_json_plan_can_be_imported() {
+        let object = r#"{"Plan": {"Node Type": "Seq Scan", "Relation Name": "t", "Startup Cost": 0.0, "Total Cost": 9.0, "Plan Rows": 1, "Plan Width": 4}}"#;
+        for plan in [object.to_string(), format!("[{object}]")] {
+            let mut export = export_with("SELECT * FROM t", "SELECT * FROM t", &plan);
+            for format in [Some(ExportedPlanFormat::Json), None] {
+                export.queries[0].plan_format = format;
+                let queries = export.to_processed_queries();
+                let query = queries.values().next().unwrap();
+                let root = &query.representative_plan.parsed().root;
+                assert_eq!(root.cost.max_total_cost, 9.0);
+                assert!(matches!(root.node_type, crate::NodeType::Scan(_)));
+            }
+        }
+    }
+
     #[test]
     fn redact_removes_literals_from_every_text_field() {
         let mut export = export_with(
