@@ -180,12 +180,13 @@ pub fn aggregate_captures(captures: Vec<Capture>, slo_threshold_ms: f64) -> Vec<
         else {
             continue;
         };
-        if qid != 0 {
-            qid_by_fingerprint
-                .entry(grouper.fingerprint(&entry))
-                .or_insert(qid);
+        if let Some(fingerprint) = grouper.fold_and_identify(entry) {
+            if qid != 0 {
+                qid_by_fingerprint
+                    .entry(format!("{fingerprint:016x}"))
+                    .or_insert(qid);
+            }
         }
-        grouper.fold(entry);
     }
     if grouper.group_count() == 0 {
         return Vec::new();

@@ -402,24 +402,25 @@ impl QueryGrouper {
         (fingerprint, Some(normalized))
     }
 
-    /// The fingerprint that [`ProcessedQuery::fingerprint`] will report for the
-    /// group of this entry.
-    pub fn fingerprint(&mut self, entry: &PlanEntry) -> String {
-        format!("{:016x}", self.resolve(entry).0)
-    }
-
     /// Fold one execution into its group. Returns false if it was dropped
     /// (outside the time window, or past the plan cap).
     pub fn fold(&mut self, entry: impl Into<PlanEntry>) -> bool {
+        self.fold_and_identify(entry).is_some()
+    }
+
+    /// [`fold`](Self::fold), and return the fingerprint of the statement, or `None` if
+    /// the execution was dropped. [`ProcessedQuery::fingerprint`] is the same number as
+    /// 16 hexadecimal digits.
+    pub fn fold_and_identify(&mut self, entry: impl Into<PlanEntry>) -> Option<u64> {
         let entry = entry.into();
         if let Some(filter) = &self.filter
             && !filter.matches(entry.timestamp())
         {
-            return false;
+            return None;
         }
         if self.is_full() {
             self.truncated = true;
-            return false;
+            return None;
         }
         self.accepted += 1;
 
@@ -436,7 +437,7 @@ impl QueryGrouper {
                 self.warn_if_high_cardinality();
             }
         }
-        true
+        Some(fingerprint)
     }
 
     /// Report once per grouper that the retained-representative count has grown
@@ -585,6 +586,20 @@ mod tests {
             .find(|q| q.database() == Some("shop"))
             .unwrap();
         assert_eq!(shop.statistics.count, 2);
+    }
+
+    #[test]
+    fn fold_and_identify_returns_the_fingerprint_that_the_group_reports() {
+        let mut grouper = QueryGrouper::new().with_max_plans(2);
+        let first = grouper.fold_and_identify(plan_in(None, "SELECT * FROM t WHERE id = 1"));
+        let second = grouper.fold_and_identify(plan_in(None, "SELECT * FROM t WHERE id = 2"));
+        assert_eq!(first, second);
+        let dropped = grouper.fold_and_identify(plan_in(None, "SELECT * FROM t WHERE id = 3"));
+        assert_eq!(dropped, None, "the plan is past the cap");
+        let groups = grouper.take_groups();
+        assert_eq!(groups.len(), 1);
+        let reported = groups.values().next().unwrap().fingerprint();
+        assert_eq!(first.map(|f| format!("{f:016x}")), Some(reported));
     }
 
     #[test]
