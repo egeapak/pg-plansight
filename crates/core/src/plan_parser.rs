@@ -2,11 +2,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     fmt::{Display, Formatter},
     sync::LazyLock,
 };
 
-use crate::PlanLine;
 use crate::node_header::NodeHeader;
 
 /// Represents the cost information for a query plan node
@@ -925,34 +925,15 @@ impl ParsedPlan {
         }
     }
 
-    /// Clean constructors focused on parsing logic
+    /// Parse a plan in PostgreSQL's text format.
     pub fn from_text_plan(text: &str) -> Result<Self, ParseError> {
-        // Use the existing PlanParser to parse text plans
-        let parser = PlanParser::new()?;
-        parser.parse_plan(text)
+        PlanParser::new()?.parse_plan(text)
     }
 
+    /// Parse a plan in PostgreSQL's JSON format.
     pub fn from_json_plan(json: &str) -> Result<Self, ParseError> {
-        // Parse the JSON string into our JsonPlan structure. Both PostgreSQL
-        // shapes are accepted: EXPLAIN (FORMAT JSON) emits an array of plan
-        // documents, auto_explain.log_format=json emits one top-level object.
-        let value: serde_json::Value = serde_json::from_str(json)
-            .map_err(|e| ParseError::InvalidJsonFormat(format!("Failed to parse JSON: {}", e)))?;
-        let first = match value {
-            serde_json::Value::Array(items) => items.into_iter().next().ok_or_else(|| {
-                ParseError::MissingJsonPlanData("Empty JSON plan array".to_string())
-            })?,
-            object @ serde_json::Value::Object(_) => object,
-            _ => {
-                return Err(ParseError::InvalidJsonFormat(
-                    "Expected a JSON array or object".to_string(),
-                ));
-            }
-        };
-        let json_plan: crate::JsonPlan = serde_json::from_value(first).map_err(|e| {
-            ParseError::InvalidJsonFormat(format!("JSON does not match plan schema: {}", e))
-        })?;
-
+        let json_plan = crate::JsonPlan::from_text(json)
+            .map_err(|e| ParseError::InvalidJsonFormat(e.to_string()))?;
         Self::from_json_plan_struct(&json_plan)
     }
 
@@ -1161,7 +1142,9 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-static COST_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+/// The estimates on a node line. Every node has them, and no other line of a
+/// plan does.
+pub(crate) static COST_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\(cost=(?<min>[\d.]+)\.\.(?<max>[\d.]+)\s+rows=(?<rows>\d+)\s+width=(?<width>\d+)\)",
     )
@@ -1195,6 +1178,12 @@ struct InternalPlanLine<'a> {
     is_node: bool,
 }
 
+/// Nesting level of a plan line. PostgreSQL indents by 2 spaces for the first
+/// level and by 6 for each one after it. Only the order of the levels matters.
+fn logical_indentation(line: &str) -> usize {
+    crate::get_indent_level(line) / 2
+}
+
 impl PlanParser {
     /// Creates a new plan parser with compiled regex patterns
     pub fn new() -> Result<Self, ParseError> {
@@ -1209,36 +1198,12 @@ impl PlanParser {
         Ok(ParsedPlan::new(root))
     }
 
-    /// Parses a complete execution plan from pre-parsed PlanLine vector
-    /// This is more efficient as it reuses the existing parser's structured data
-    pub fn parse_plan_from_lines(&self, plan_lines: &[PlanLine]) -> Result<ParsedPlan, ParseError> {
-        if plan_lines.is_empty() {
-            return Err(ParseError::EmptyInput);
-        }
-
-        // Convert PlanLine to internal PlanLine format
-        // Note: PlanLine.indentation is already the raw space count, not logical level
-        let lines: Vec<_> = plan_lines
-            .iter()
-            .map(|pl| InternalPlanLine {
-                indent: self.convert_raw_indentation_to_logical(pl.indentation),
-                content: pl.query.as_str(),
-                is_node: COST_REGEX.is_match(&pl.query),
-            })
-            .collect();
-
-        let root = self.parse_node_tree(&lines, 0, 0)?.0;
-
-        Ok(ParsedPlan::new(root))
-    }
-
     /// Check that a text plan can be turned into a tree, without building it.
     ///
-    /// This accepts exactly the plans that [`Self::parse_plan_from_lines`]
+    /// This accepts exactly the plans that [`Self::parse_plan`]
     /// accepts, so a caller can count a plan now and build its tree later, or
     /// never.
     pub(crate) fn check_text_plan(text: &str) -> Result<(), ParseError> {
-        let parser = Self {};
         // Indentation of the nodes from the root to the current one.
         let mut open_nodes: Vec<usize> = Vec::with_capacity(16);
         for line in text.lines() {
@@ -1246,7 +1211,7 @@ impl PlanParser {
             if content.is_empty() {
                 continue;
             }
-            let indent = parser.convert_raw_indentation_to_logical(crate::get_indent_level(line));
+            let indent = logical_indentation(line);
             let at_root = open_nodes.is_empty();
             while open_nodes.last().is_some_and(|open| indent <= *open) {
                 open_nodes.pop();
@@ -1256,7 +1221,7 @@ impl PlanParser {
             }
             if crate::simd_scan::parse_cost_tuple(content.as_bytes()).is_none() {
                 if COST_REGEX.is_match(content) {
-                    parser.extract_cost(content)?;
+                    Self {}.extract_cost(content)?;
                 } else if at_root {
                     return Err(ParseError::InvalidNodeStructure(
                         "The plan does not start with a node".to_string(),
@@ -1275,19 +1240,6 @@ impl PlanParser {
         }
         Ok(())
     }
-
-    /// Main parsing dispatch method for QueryPlan enum
-    pub fn parse_query_plan(
-        &self,
-        query_plan: &crate::QueryPlan,
-    ) -> Result<ParsedPlan, ParseError> {
-        // Since parsing is now done during QueryPlan construction,
-        // we can just clone the parsed plan
-        Ok(query_plan.parsed.clone())
-    }
-
-    // Note: Text and JSON plan parsing methods removed since parsing
-    // is now done during QueryPlan construction
 
     /// Convert JSON node to internal PlanNode structure
     pub fn convert_json_node_to_plan_node(
@@ -1373,7 +1325,7 @@ impl PlanParser {
                 continue;
             }
 
-            let indent = self.count_indentation(line);
+            let indent = logical_indentation(line);
             let content = line.trim();
             let is_node = COST_REGEX.is_match(content);
 
@@ -1385,43 +1337,6 @@ impl PlanParser {
         }
 
         Ok(lines)
-    }
-
-    /// Counts the indentation level for PostgreSQL plans
-    /// PostgreSQL uses a specific pattern: 0, 2, 8, 14, 20, 26, 32, ... spaces
-    /// Level 0: 0 spaces, Level 1: 2 spaces, Level 2+: 8 + (level-2)*6 spaces
-    fn count_indentation(&self, line: &str) -> usize {
-        // Spaces only — deliberately narrower than `get_indent_level`, which
-        // counts any whitespace. Counting bytes is exactly equivalent to the
-        // previous `chars().collect::<Vec<char>>()` walk, because ' ' is ASCII
-        // and the first byte of any multi-byte character is not 0x20, so the
-        // scan stops in the same place. It also drops a `Vec<char>` allocation
-        // per plan line.
-        let pos = line.bytes().take_while(|&b| b == b' ').count();
-
-        // Convert raw space count to logical indentation level
-        self.convert_raw_indentation_to_logical(pos)
-    }
-
-    /// Converts raw space count to logical indentation level
-    /// PostgreSQL uses a specific pattern: 0, 2, 8, 14, 20, 26, 32, ... spaces
-    /// Level 0: 0 spaces, Level 1: 2 spaces, Level 2+: 8 + (level-2)*6 spaces
-    fn convert_raw_indentation_to_logical(&self, raw_spaces: usize) -> usize {
-        raw_spaces / 2
-        // match raw_spaces {
-        //     0 => 0, // Root level
-        //     1 => 1, // First child level (child nodes like ->  Index Scan)
-        //     2 => 1, // Also first child level (for compatibility with 2-space indents)
-        //     4 => 2, // Second level (properties of child nodes)
-        //     n if n >= 8 => {
-        //         // Level 3+: each additional level adds more spaces
-        //         2 + (n - 8) / 4
-        //     }
-        //     _ => {
-        //         // Fallback for unexpected indentation - assume it's proportional
-        //         raw_spaces / 2
-        //     }
-        // }
     }
 
     /// Recursively parses a node and its children from the line list
@@ -1705,16 +1620,38 @@ fn parse_stats_line(line: &str, node: &mut PlanNode) {
     }
 }
 
-/// JSON block counters, as (group in the text `Buffers:` line, JSON key prefix,
-/// counter names). Text output has no `temp hit` or `temp dirtied`.
-const BUFFER_GROUPS: [(&str, &str, &[&str]); 3] = [
-    ("shared", "Shared", &["Hit", "Read", "Dirtied", "Written"]),
-    ("local", "Local", &["Hit", "Read", "Dirtied", "Written"]),
-    ("temp", "Temp", &["Read", "Written"]),
+/// JSON block counters and their names on the text `Buffers:` line, by group.
+/// Text output has no `temp hit` or `temp dirtied`.
+const BUFFER_GROUPS: [(&str, &[(&str, &str)]); 3] = [
+    (
+        "shared",
+        &[
+            ("Shared Hit Blocks", "hit"),
+            ("Shared Read Blocks", "read"),
+            ("Shared Dirtied Blocks", "dirtied"),
+            ("Shared Written Blocks", "written"),
+        ],
+    ),
+    (
+        "local",
+        &[
+            ("Local Hit Blocks", "hit"),
+            ("Local Read Blocks", "read"),
+            ("Local Dirtied Blocks", "dirtied"),
+            ("Local Written Blocks", "written"),
+        ],
+    ),
+    (
+        "temp",
+        &[
+            ("Temp Read Blocks", "read"),
+            ("Temp Written Blocks", "written"),
+        ],
+    ),
 ];
 
 /// JSON WAL counters and their names on the text `WAL:` line.
-const WAL_COUNTERS: [(&str, &str); 3] = [
+const WAL_COUNTERS: &[(&str, &str)] = &[
     ("WAL Records", "records"),
     ("WAL FPI", "fpi"),
     ("WAL Bytes", "bytes"),
@@ -1722,48 +1659,57 @@ const WAL_COUNTERS: [(&str, &str); 3] = [
 
 /// Whether [`buffers_line`] or [`wal_line`] consumes this JSON key.
 fn is_io_counter(key: &str) -> bool {
-    WAL_COUNTERS.iter().any(|(name, _)| *name == key)
-        || key.strip_suffix(" Blocks").is_some_and(|rest| {
-            BUFFER_GROUPS.iter().any(|(_, prefix, counters)| {
-                rest.strip_prefix(prefix)
-                    .is_some_and(|counter| counters.contains(&counter.trim_start()))
-            })
-        })
+    BUFFER_GROUPS
+        .iter()
+        .map(|(_, counters)| *counters)
+        .chain([WAL_COUNTERS])
+        .flatten()
+        .any(|(name, _)| *name == key)
 }
 
-/// Read a JSON counter. Zero counts as absent, because text output omits it.
-fn nonzero_counter(properties: &HashMap<String, serde_json::Value>, key: &str) -> Option<u64> {
-    properties.get(key)?.as_u64().filter(|n| *n > 0)
+/// Append `name=value` for each counter, separated by spaces. A counter that is
+/// zero is left out, as in text output. Returns whether there was any.
+fn append_counters(
+    line: &mut String,
+    properties: &HashMap<String, serde_json::Value>,
+    counters: &[(&str, &str)],
+) -> bool {
+    let mut any = false;
+    for (key, name) in counters {
+        let value = properties.get(*key).and_then(|value| value.as_u64());
+        if let Some(value) = value.filter(|value| *value > 0) {
+            // Writing to a String cannot fail.
+            let _ = write!(line, "{}{name}={value}", if any { " " } else { "" });
+            any = true;
+        }
+    }
+    any
 }
 
 /// Build the text `Buffers:` value from JSON block counters, so that every
 /// consumer reads one property whatever the log format is:
 /// `shared hit=3 read=350, temp read=483 written=525`.
 fn buffers_line(properties: &HashMap<String, serde_json::Value>) -> Option<String> {
-    let groups: Vec<String> = BUFFER_GROUPS
-        .iter()
-        .filter_map(|(group, prefix, counters)| {
-            let fields: Vec<String> = counters
-                .iter()
-                .filter_map(|counter| {
-                    let n = nonzero_counter(properties, &format!("{prefix} {counter} Blocks"))?;
-                    Some(format!("{}={n}", counter.to_ascii_lowercase()))
-                })
-                .collect();
-            (!fields.is_empty()).then(|| format!("{group} {}", fields.join(" ")))
-        })
-        .collect();
-    (!groups.is_empty()).then(|| groups.join(", "))
+    let mut line = String::new();
+    for (group, counters) in BUFFER_GROUPS {
+        let start = line.len();
+        if start > 0 {
+            line.push_str(", ");
+        }
+        line.push_str(group);
+        line.push(' ');
+        if !append_counters(&mut line, properties, counters) {
+            line.truncate(start);
+        }
+    }
+    (!line.is_empty()).then_some(line)
 }
 
 /// Build the text `WAL:` value from JSON counters:
 /// `records=525 fpi=3 bytes=98765`.
 fn wal_line(properties: &HashMap<String, serde_json::Value>) -> Option<String> {
-    let fields: Vec<String> = WAL_COUNTERS
-        .iter()
-        .filter_map(|(key, name)| Some(format!("{name}={}", nonzero_counter(properties, key)?)))
-        .collect();
-    (!fields.is_empty()).then(|| fields.join(" "))
+    let mut line = String::new();
+    append_counters(&mut line, properties, WAL_COUNTERS).then_some(line)
 }
 
 /// Helper function to parse sort keys from a string
@@ -1801,6 +1747,8 @@ fn parse_group_keys(group_key_str: &str) -> Vec<String> {
         .collect()
 }
 
+static FUNCTION_CALL_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\w+)\(").unwrap());
+
 /// Helper function to extract aggregate functions from output string
 fn extract_aggregate_functions(output_str: &str) -> Vec<String> {
     // Look for common aggregate function patterns
@@ -1814,17 +1762,17 @@ fn extract_aggregate_functions(output_str: &str) -> Vec<String> {
         "string_agg",
     ];
     let mut functions = Vec::new();
+    let output_lower = output_str.to_lowercase();
 
     for func in agg_functions {
-        if output_str.to_lowercase().contains(&format!("{}(", func)) {
+        if output_lower.contains(&format!("{}(", func)) {
             functions.push(func.to_string());
         }
     }
 
     // If no specific functions found, try to extract function calls
     if functions.is_empty() {
-        let re = regex::Regex::new(r"(\w+)\(").unwrap();
-        for caps in re.captures_iter(output_str) {
+        for caps in FUNCTION_CALL_REGEX.captures_iter(output_str) {
             if let Some(func_name) = caps.get(1) {
                 let func = func_name.as_str().to_lowercase();
                 if !functions.contains(&func) {
@@ -1957,14 +1905,7 @@ mod tests {
             "",
             "\u{a0}\u{a0}->  Result  (cost=0.00..0.01 rows=1 width=4)",
         ];
-        let parse = |text: &str| {
-            let lines: Vec<PlanLine> = text
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(PlanLine::new)
-                .collect();
-            PlanParser::new().unwrap().parse_plan_from_lines(&lines)
-        };
+        let parse = |text: &str| PlanParser::new().unwrap().parse_plan(text);
         let mut state = 7u64;
         let (mut accepted, mut rejected) = (0, 0);
         for _ in 0..20_000 {
@@ -2235,10 +2176,8 @@ mod tests {
         let text_plan = create_test_text_plan();
         let json_plan = create_test_json_plan();
 
-        let parser = PlanParser::new().unwrap();
-
-        let parsed_text = parser.parse_query_plan(&text_plan).unwrap();
-        let parsed_json = parser.parse_query_plan(&json_plan).unwrap();
+        let parsed_text = text_plan.parsed;
+        let parsed_json = json_plan.parsed;
 
         // Verify basic structure equivalency
         assert_eq!(
@@ -2310,21 +2249,14 @@ mod tests {
         Index Cond: (v."EndDate" IS NOT NULL)
         Filter: ((NOT v."IsDismissed") AND (v."Level" > '66'::double precision))"#;
 
-        // Use new parsing architecture
-        use crate::parsing::{ParseMetadata, PlanFactory, PlanParserCore, TextPlanParser};
-
-        let timestamp = Utc::now();
-        let metadata = ParseMetadata::new(timestamp, 1234.5, "SELECT * FROM test".to_string());
-        let parser = TextPlanParser::new().unwrap();
-        let parsed_result = parser.parse(plan_text, metadata).unwrap();
-
-        PlanFactory::create_query_plan_from_parsed(
-            timestamp,
+        crate::PlanEntry::from_stored(
+            Utc::now(),
             1234.5,
             "SELECT * FROM test".to_string(),
+            crate::PlanSourceFormat::Text,
             plan_text.to_string(),
-            parsed_result,
         )
+        .and_then(crate::PlanEntry::into_query_plan)
         .expect("Failed to create QueryPlan")
     }
 
@@ -2357,21 +2289,14 @@ mod tests {
             }
         }]"#;
 
-        // Use new parsing architecture
-        use crate::parsing::{JsonPlanParser, ParseMetadata, PlanFactory, PlanParserCore};
-
-        let timestamp = Utc::now();
-        let metadata = ParseMetadata::new(timestamp, 1242.373, "SELECT * FROM test".to_string());
-        let parser = JsonPlanParser::new();
-        let parsed_result = parser.parse(json_content, metadata).unwrap();
-
-        PlanFactory::create_query_plan_from_parsed(
-            timestamp,
+        crate::PlanEntry::from_stored(
+            Utc::now(),
             1242.373,
             "SELECT * FROM test".to_string(),
+            crate::PlanSourceFormat::Json,
             json_content.to_string(),
-            parsed_result,
         )
+        .and_then(crate::PlanEntry::into_query_plan)
         .expect("Failed to create QueryPlan")
     }
 

@@ -1,4 +1,6 @@
-use crate::{PerformancePercentiles, ProcessedQuery, QueryGroupStatistics};
+use crate::{
+    PerformancePercentiles, PlanEntry, PlanSourceFormat, ProcessedQuery, QueryGroupStatistics,
+};
 #[cfg(feature = "file-io")]
 use anyhow::{Context, Result};
 use chrono::{DateTime, Timelike, Utc};
@@ -298,8 +300,6 @@ impl AnalysisExport {
         let mut queries = HashMap::new();
 
         for exported in &self.queries {
-            use crate::parsing::plan_builders::TextPlanBuilder;
-
             let plan_timestamp = exported
                 .plan_timestamp
                 .unwrap_or(exported.statistics.max_timestamp);
@@ -309,46 +309,28 @@ impl AnalysisExport {
                 Some(format) => format == ExportedPlanFormat::Json,
                 None => crate::parsing::format_detection::looks_like_json_start(&exported.plan),
             };
-
-            let parse_result = if is_json {
-                // Rebuild through the JSON pipeline: reconstructing JSON plans
-                // with the text parser degraded every one of them to an empty
-                // Unknown node.
-                let metadata = crate::parsing::ParseMetadata::new(
-                    plan_timestamp,
-                    exported.statistics.max_duration_ms,
-                    exported.original_query.clone(),
-                );
-                crate::parsing::PlanParserCore::parse(
-                    &crate::parsing::JsonPlanParser::new(),
-                    &exported.plan,
-                    metadata,
-                )
-                .and_then(|parsed| {
-                    crate::parsing::PlanFactory::create_query_plan_from_parsed(
-                        plan_timestamp,
-                        exported.statistics.max_duration_ms,
-                        exported.original_query.clone(),
-                        exported.plan.clone(),
-                        parsed,
-                    )
-                })
+            let format = if is_json {
+                PlanSourceFormat::Json
             } else {
-                TextPlanBuilder {
-                    timestamp: plan_timestamp,
-                    duration_ms: exported.statistics.max_duration_ms,
-                    query_text: exported.original_query.clone(),
-                    plan_text: exported.plan.clone(),
-                }
-                .finish()
-                .and_then(|entry| entry.into_query_plan())
+                PlanSourceFormat::Text
             };
+            let parse_result = PlanEntry::from_stored(
+                plan_timestamp,
+                exported.statistics.max_duration_ms,
+                exported.original_query.clone(),
+                format,
+                exported.plan.clone(),
+            )
+            .and_then(|entry| {
+                // The exported forms belong to the exported fingerprint.
+                entry.build(
+                    Some(exported.normalized_query.clone()),
+                    Some(exported.formatted_query.clone()),
+                )
+            });
 
             let representative_plan = match parse_result {
                 Ok(mut plan) => {
-                    // Override with exported normalized/formatted queries to preserve them
-                    plan.normalized_query = exported.normalized_query.clone();
-                    plan.formatted_query = exported.formatted_query.clone();
                     plan.database = exported.database.as_deref().map(std::sync::Arc::from);
                     plan
                 }
@@ -878,24 +860,14 @@ mod tests {
             "Execution Time": 12.5
         }]"#;
 
-        let metadata = crate::parsing::ParseMetadata::new(
+        let plan = PlanEntry::from_stored(
             Utc::now(),
             150.5,
             "SELECT * FROM users WHERE id = $1".to_string(),
-        );
-        let parsed = crate::parsing::PlanParserCore::parse(
-            &crate::parsing::JsonPlanParser::new(),
-            raw_json,
-            metadata,
-        )
-        .unwrap();
-        let plan = crate::parsing::PlanFactory::create_query_plan_from_parsed(
-            Utc::now(),
-            150.5,
-            "SELECT * FROM users WHERE id = $1".to_string(),
+            PlanSourceFormat::Json,
             raw_json.to_string(),
-            parsed,
         )
+        .and_then(PlanEntry::into_query_plan)
         .unwrap();
         assert!(plan.is_json_plan());
         let original_node_count = plan.parsed.node_count();

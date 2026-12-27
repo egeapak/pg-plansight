@@ -1,12 +1,11 @@
 //! Integration and differential test suite for `pg-plansight-ml-llm`.
 
-use chrono::Utc;
+use pg_plansight_core::ParsedPlan;
 use pg_plansight_core::analysis::engine::AnalysisEngineBuilder;
 use pg_plansight_core::analysis::{
     AnalysisContext, AnalysisReport, CombinedAnalysisResult, Finding, FindingType, NodePath,
     Severity,
 };
-use pg_plansight_core::parsing::{ParseMetadata, PlanParserCore, TextPlanParser};
 use pg_plansight_ml_llm::{
     AlignedBuf, BlockQ4_0, BlockQ8_0, BpeTokenizer, FormatError, GenerateConfig, GroundingVerifier,
     KvCache, LlmModel, ModelConfig, PSLM_MAGIC, ScratchArena, TensorDType, TensorSpec,
@@ -298,16 +297,7 @@ fn test_prompt_template_and_grounding_on_real_parsed_pg_plan() {
 Planning Time: 0.420 ms
 Execution Time: 1845.100 ms"#;
 
-    let parser = TextPlanParser::new().expect("TextPlanParser::new");
-    let meta = ParseMetadata::new(
-        Utc::now(),
-        1845.1,
-        "SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.status = 'pending'".to_string(),
-    );
-    let parsed = parser
-        .parse(plan_text, meta)
-        .expect("plan should parse")
-        .parsed_plan;
+    let parsed = ParsedPlan::from_text_plan(plan_text).expect("plan should parse");
 
     // Run real pg-plansight-core AnalysisEngine + enrich with explicit causal-chain findings.
     let engine = AnalysisEngineBuilder::new()
@@ -525,13 +515,7 @@ fn test_regression_prompt_redacts_sql_string_literals_in_filter() {
   Rows Removed by Filter: 50000
 Execution Time: 25.100 ms"#;
 
-    let parser = TextPlanParser::new().expect("TextPlanParser::new");
-    let meta = ParseMetadata::new(
-        Utc::now(),
-        25.1,
-        "SELECT * FROM users WHERE email = 'alice.secret@example.com'".to_string(),
-    );
-    let parsed = parser.parse(plan_text, meta).expect("parse").parsed_plan;
+    let parsed = ParsedPlan::from_text_plan(plan_text).expect("plan should parse");
     let combined = CombinedAnalysisResult::new(vec![]);
 
     let prompt = serialize_plan_prompt(&parsed, &combined, None);
@@ -555,13 +539,7 @@ fn test_regression_grounding_verifier_ignores_fix_create_index_and_uses_earliest
   Filter: (status = 'pending'::text)
 Execution Time: 320.500 ms"#;
 
-    let parser = TextPlanParser::new().expect("TextPlanParser::new");
-    let meta = ParseMetadata::new(
-        Utc::now(),
-        320.5,
-        "SELECT * FROM orders WHERE status = 'pending'".to_string(),
-    );
-    let parsed = parser.parse(plan_text, meta).expect("parse").parsed_plan;
+    let parsed = ParsedPlan::from_text_plan(plan_text).expect("plan should parse");
     let combined = CombinedAnalysisResult::new(vec![]);
     let verifier = GroundingVerifier::new();
 

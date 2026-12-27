@@ -87,6 +87,10 @@ comparison link at the bottom of this file when you promote a section.
   `normalized_query` of the plan. Before, they normalized `query_text` again. A plan whose
   `normalized_query` you changed goes into another group than before.
   `QueryGrouper::fold_and_identify` also returns the fingerprint. (#112)
+- Library: `ParsedPlan::from_text_plan` and `from_json_plan` parse a plan, and
+  `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. They replace
+  `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`, which are
+  removed. (#119)
 - **Drift detection sees a switch to another table or index as a plan change** (`plan_flip`).
   Before, only the node types and the tree shape counted. Stored drift models keep their
   training after the upgrade and learn the usual plan again from the next execution. An
