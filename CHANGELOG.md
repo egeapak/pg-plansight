@@ -70,20 +70,11 @@ comparison link at the bottom of this file when you promote a section.
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
 - **Log parsing is about 3 to 4 times faster.** Each query text is parsed once and not three
   times, and a plan tree is built only for the execution that represents its group. The
-  results are the same.
+  results are the same. (#112)
 - **Large uncompressed log files are read on all CPU cores.** Before, one file used one
   core.
-  results are the same. (#112)
 - Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
   `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
-  `FingerprintCache`, `PlanSource::Text::plan_lines`, `QueryPlan::plan_text`, `plan_lines` and
-  `as_text_plan`, and the fingerprint cache of `PostgreSQLLogParser` are removed. Use
-  `QueryPlan::raw_plan` for the plan text.
-- Library: `ParsedPlan::from_text_plan` and `from_json_plan` parse a plan, and
-  `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. They replace
-  `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`, which are
-  removed.
-  `QueryPlan::raw_plan` for the plan text. (#112)
   `FingerprintCache`, `MAX_FINGERPRINT_CACHE_ENTRIES`, `PlanSource::Text::plan_lines`,
   `QueryPlan::plan_text`, `plan_lines` and `as_text_plan`, the fingerprint cache of
   `PostgreSQLLogParser`, `impl PlanSink for Vec<QueryPlan>`,
@@ -95,6 +86,10 @@ comparison link at the bottom of this file when you promote a section.
   `normalized_query` of the plan. Before, they normalized `query_text` again. A plan whose
   `normalized_query` you changed goes into another group than before.
   `QueryGrouper::fold_and_identify` also returns the fingerprint. (#112)
+- Library: `ParsedPlan::from_text_plan` and `from_json_plan` parse a plan, and
+  `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. They replace
+  `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`, which are
+  removed.
 - The regression analysis of a query with many executions is much faster: 30,000 executions
   take 14 ms, before 3.9 s. The results are the same. (#110)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
