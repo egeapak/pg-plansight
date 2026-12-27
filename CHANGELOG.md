@@ -71,6 +71,8 @@ comparison link at the bottom of this file when you promote a section.
   `FingerprintCache`, `PlanSource::Text::plan_lines`, `QueryPlan::plan_text`, `plan_lines` and
   `as_text_plan`, and the fingerprint cache of `PostgreSQLLogParser` are removed. Use
   `QueryPlan::raw_plan` for the plan text. (#112)
+- The regression analysis of a query with many executions is much faster: 30,000 executions
+  take 14 ms, before 3.9 s. The results are the same. (#110)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
