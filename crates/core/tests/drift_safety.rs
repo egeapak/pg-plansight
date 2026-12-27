@@ -608,3 +608,65 @@ fn codec_rejects_negative_variance_and_zeroes_padding_lanes() {
     assert_eq!(decoded.var_slow[14], 0.0);
     assert_eq!(decoded.mean_fast[15], 0.0);
 }
+
+#[test]
+fn topology_hash_covers_table_and_index_names() {
+    let hash = |line: &str| {
+        let plan = format!("{line}  (cost=0.43..12.45 rows=100 width=16)\n");
+        compute_plan_topology_hash(&PlanParser::new().unwrap().parse_plan(&plan).unwrap())
+    };
+    let base = hash("Index Scan using orders_date_idx on orders");
+    assert_eq!(base, hash("Index Scan using orders_date_idx on orders o"));
+    assert_eq!(
+        base,
+        hash("Index Scan using orders_date_idx on public.orders")
+    );
+    for other in [
+        "Index Scan using orders_customer_idx on orders",
+        "Index Scan using orders_date_idx on orders_old",
+        "Index Scan using orders on orders_date_idx",
+    ] {
+        assert_ne!(base, hash(other), "{other}");
+    }
+    assert_ne!(hash("Seq Scan on orders"), hash("Seq Scan on customers"));
+    assert_ne!(
+        hash("Bitmap Index Scan on orders_date_idx"),
+        hash("Bitmap Index Scan on orders_customer_idx")
+    );
+}
+
+/// Models of 0.3.0 and older hold a topology hash without names. They must not report a
+/// plan flip only because the program was upgraded.
+#[test]
+fn a_version_1_model_keeps_its_training_and_learns_the_plan_again() {
+    let cfg = DriftConfig::default();
+    let mut fv = FeatureVector {
+        values: [0.5; D_PAD],
+        mask: [1.0; D_PAD],
+        topology_hash: 0xAAA1,
+    };
+    let mut model = DriftModel::new(7);
+    for _ in 0..50 {
+        model.step(&fv, &cfg);
+    }
+    let mut blob = [0u8; SERIALIZED_LEN];
+    model.encode(&mut blob);
+
+    let current = DriftModel::decode(&blob).unwrap();
+    assert_eq!(current.dominant_topology, 0xAAA1);
+    assert!(current.topology_votes > 1);
+
+    blob[4..6].copy_from_slice(&1u16.to_le_bytes());
+    let checksum = xxhash_rust::xxh3::xxh3_64(&blob[..1352]);
+    blob[1352..1360].copy_from_slice(&checksum.to_le_bytes());
+    let mut old = DriftModel::decode(&blob).unwrap();
+    assert_eq!((old.dominant_topology, old.topology_votes), (0, 0));
+    assert_eq!(old.n_updates, model.n_updates);
+    assert_eq!(old.w1, model.w1);
+
+    fv.topology_hash = 0xBBB2;
+    assert!(!old.step(&fv, &cfg).plan_flipped);
+    assert_eq!(old.dominant_topology, 0xBBB2);
+    fv.topology_hash = 0xCCC3;
+    assert!(old.step(&fv, &cfg).plan_flipped);
+}

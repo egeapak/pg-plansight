@@ -97,6 +97,11 @@ impl<'a> NodeHeader<'a> {
             }
             // Text output names the command: `Insert on t`.
             "ModifyTable" => field("Operation").map(str::to_string),
+            // postgres_fdw can run the whole command remotely. JSON still calls this a
+            // `Foreign Scan`, and text output a `Foreign Update`.
+            "Foreign Scan" => field("Operation")
+                .filter(|operation| *operation != "Select")
+                .map(|operation| format!("Foreign {operation}")),
             "SetOp" => {
                 let method = if field("Strategy") == Some("Hashed") {
                     "HashSetOp"
@@ -177,7 +182,7 @@ impl<'a> NodeHeader<'a> {
         if lower.ends_with(" scan") || lower.contains(" scan ") {
             return match self.classify_scan(&lower) {
                 Some(scan) => NodeType::Scan(scan),
-                None => NodeType::Unknown(format!("UNKNOWN_SCAN: {}", self.first_word())),
+                None => NodeType::Unknown(format!("UNKNOWN_SCAN: {}", self.scan_name())),
             };
         }
 
@@ -235,11 +240,6 @@ impl<'a> NodeHeader<'a> {
                         subplan_type: None,
                     },
                 })
-            }
-            // postgres_fdw runs the whole command remotely. JSON calls this a
-            // `Foreign Scan` and text output a `Foreign Update`.
-            "foreign insert" | "foreign update" | "foreign delete" => {
-                NodeType::Unknown("UNKNOWN_SCAN: Foreign".to_string())
             }
             "" => NodeType::Unknown("Unknown".to_string()),
             _ => NodeType::Unknown(self.operator.to_string()),
@@ -314,8 +314,14 @@ impl<'a> NodeHeader<'a> {
         label
     }
 
-    fn first_word(&self) -> &str {
-        self.operator.split_whitespace().next().unwrap_or("Unknown")
+    /// The words before `Scan`: `Tid Range` for a `Tid Range Scan`.
+    fn scan_name(&self) -> String {
+        let words: Vec<&str> = self
+            .operator
+            .split_whitespace()
+            .take_while(|word| !word.eq_ignore_ascii_case("scan"))
+            .collect();
+        words.join(" ")
     }
 }
 
@@ -599,6 +605,28 @@ mod tests {
     }
 
     #[test]
+    fn different_operators_have_different_names() {
+        let names: std::collections::BTreeSet<String> = [
+            "Tid Scan on t",
+            "Tid Range Scan on t",
+            "Foreign Scan on t",
+            "Foreign Insert on t",
+            "Foreign Update on t",
+            "Foreign Delete on t",
+            "Custom Scan (ColumnarScan) on t",
+        ]
+        .into_iter()
+        .map(|line| match text(line) {
+            NodeType::Unknown(name) => name,
+            other => panic!("{line}: {other:?}"),
+        })
+        .collect();
+        assert_eq!(names.len(), 7, "{names:?}");
+        assert!(names.contains("UNKNOWN_SCAN: Tid Range"), "{names:?}");
+        assert!(names.contains("UNKNOWN_SCAN: Custom"), "{names:?}");
+    }
+
+    #[test]
     fn json_fields_give_the_same_header_as_text() {
         use serde_json::json;
         for (line, doc) in [
@@ -644,6 +672,16 @@ mod tests {
             (
                 "HashSetOp Except All",
                 json!({"Node Type": "SetOp", "Strategy": "Hashed", "Command": "Except All"}),
+            ),
+            (
+                "Foreign Update on t",
+                json!({"Node Type": "Foreign Scan", "Operation": "Update",
+                       "Relation Name": "t", "Alias": "t"}),
+            ),
+            (
+                "Foreign Scan on t",
+                json!({"Node Type": "Foreign Scan", "Operation": "Select",
+                       "Relation Name": "t", "Alias": "t"}),
             ),
             ("Gather", json!({"Node Type": "Gather"})),
         ] {
