@@ -184,7 +184,9 @@ fn literals(sql: &str, escapes: bool) -> Literals {
             b'$' if prefix.is_none() && dollar_tag(rest).is_some() => dollar_tag(rest)
                 .and_then(|tag| find(&rest[tag.len()..], tag).map(|end| end + 2 * tag.len())),
             b => {
-                if is_name_byte(b) || (prefix.is_some() && b == b'$') {
+                let continues = prefix.is_some() && (b == b'$' || b.is_ascii_digit());
+                // A number is not a name: `1$a$` is a number and the start of a string.
+                if continues || (is_name_byte(b) && !b.is_ascii_digit()) {
                     name = Some(at - prefix.map_or(0, <[u8]>::len));
                 }
                 at += 1;
@@ -422,6 +424,8 @@ mod tests {
             "SELECT a ->/* SEKRET */ b FROM t",
             "SELECT a &>'SEKRET' || b -- '",
             "SELECT E'a'\n'b\\', SEKRET, ' -- '",
+            "SELECT $1$$1$, X'$$' AS SEKRET -- '",
+            "SELECT a'\\'', 1$é$E'SEKRET$é$ -- '')#\r",
         ] {
             assert_eq!(redact_sql(original), None, "{original}");
             assert_eq!(redact_normalized_sql("SELECT $1", original), None);

@@ -229,7 +229,6 @@ fn starts_condition(before: Before) -> bool {
             | Keyword::CASE
             | Keyword::COLLATE
             | Keyword::DISTINCT
-            | Keyword::DIV
             | Keyword::ELSE
             | Keyword::FROM
             | Keyword::ILIKE
@@ -239,32 +238,47 @@ fn starts_condition(before: Before) -> bool {
             | Keyword::JOIN
             | Keyword::LATERAL
             | Keyword::LIKE
-            | Keyword::MATCH
-            | Keyword::MEMBER
             | Keyword::NOT
-            | Keyword::OF
             | Keyword::OFFSET
             | Keyword::ON
             | Keyword::ONLY
             | Keyword::OR
             | Keyword::OVERLAPS
-            | Keyword::REGEXP
-            | Keyword::RLIKE
             | Keyword::SOME
             | Keyword::TABLESAMPLE
             | Keyword::THEN
             | Keyword::TO
             | Keyword::USING
-            | Keyword::WHEN
-            | Keyword::XOR => false,
-            // Also a table: `JOIN zone ON ...`.
-            Keyword::ZONE => before.in_table,
-            // `t SAMPLE on`, `t TABLESAMPLE BERNOULLI on`
-            Keyword::SAMPLE if before.in_table => false,
+            | Keyword::WHEN => false,
+            // `AT TIME ZONE on`, but `JOIN zone ON ...`
+            Keyword::ZONE => before.in_table || is_name_position(before),
+            // Operators, but also names: `JOIN member ON ...`, `a = b.x AND c = match`.
+            Keyword::DIV
+            | Keyword::MATCH
+            | Keyword::MEMBER
+            | Keyword::OF
+            | Keyword::REGEXP
+            | Keyword::RLIKE
+            | Keyword::XOR => is_name_position(before),
+            // `t SAMPLE on`, but `JOIN sample ON ...`
+            Keyword::SAMPLE if before.in_table => is_name_position(before),
             // Any other keyword can name a table or a column, or end an expression.
             _ => keyword(before.second_last) != Some(Keyword::TABLESAMPLE),
         },
         _ => false,
+    }
+}
+
+/// Whether the last word before the `ON`/`USING` is a table or a value, not an operator.
+fn is_name_position(before: Before) -> bool {
+    match before.second_last {
+        Some(Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq) => true,
+        token => match keyword(token) {
+            Some(Keyword::JOIN) => true,
+            // In a condition, `as` is a column: `ON as xor on`.
+            Some(Keyword::AS) => before.in_table,
+            _ => false,
+        },
     }
 }
 
@@ -379,6 +393,23 @@ mod tests {
                 "{link}: {error}"
             );
         }
+        for word in ["xor", "regexp", "rlike"] {
+            for condition in [
+                format!("as {word} on"),
+                format!("a = as {word} on"),
+                format!("x.as {word} on"),
+                format!("t.a = 1 AND as {word} on"),
+                format!("as {word} using"),
+            ] {
+                let joins = format!(" JOIN t JOIN t ON {condition}").repeat(20);
+                assert!(!accepted(&format!("SELECT * FROM t{joins}")), "{condition}");
+            }
+            let sql = format!(
+                "SELECT * FROM t{}",
+                block(&format!("{word} as {word} on")).repeat(2)
+            );
+            assert!(!accepted(&sql), "{word}");
+        }
         for table in [
             "t TABLESAMPLE on",
             "t TABLESAMPLE BERNOULLI on",
@@ -409,6 +440,9 @@ mod tests {
             " JOIN escape ON escape.a = 1",
             " JOIN s.type AS by ON by.type = t.type",
             " JOIN u date ON date.a = $1",
+            " JOIN member ON member.a = t.a",
+            " JOIN sample ON sample.a = t.a",
+            " JOIN u AS match ON match.a = t.a",
         ] {
             let sql = format!("SELECT * FROM t{}", join.repeat(MAX_JOINS));
             assert!(accepted(&sql), "{join}");
@@ -437,6 +471,9 @@ mod tests {
             "a - INTERVAL '1' HOUR",
             "b::interval day to second",
             "CURRENT_SCHEMA",
+            "zone",
+            "member",
+            "match",
         ] {
             let sql = format!(
                 "SELECT * FROM t{}",
