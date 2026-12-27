@@ -8,7 +8,8 @@ use crate::analysis::consolidated_config::MetadataExtractionConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
-    Expr, Function, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
+    Expr, FromTable, Function, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
+    TableFactor, TableObject, TableWithJoins, UpdateTableFromKind,
 };
 use std::collections::HashMap;
 
@@ -304,6 +305,25 @@ pub struct MetadataExtractor {
     config: MetadataExtractionConfig,
 }
 
+fn table_reference(
+    name: &ObjectName,
+    alias: Option<String>,
+    access_type: TableAccessType,
+) -> TableReference {
+    let (schema, table) = if name.0.len() > 1 {
+        (Some(name.0[0].to_string()), name.0[1].to_string())
+    } else {
+        (None, name.0[0].to_string())
+    };
+    TableReference {
+        schema,
+        table,
+        alias,
+        access_type,
+        join_type: None,
+    }
+}
+
 impl Default for MetadataExtractor {
     fn default() -> Self {
         use crate::analysis::consolidated_config::WorkloadContext;
@@ -346,19 +366,12 @@ impl MetadataExtractor {
         let mut column_references = Vec::new();
         let mut function_references = Vec::new();
 
-        match statement {
-            Statement::Query(query) => {
-                self.extract_from_query(
-                    query,
-                    &mut table_references,
-                    &mut column_references,
-                    &mut function_references,
-                )?;
-            }
-            _ => {
-                // Handle other statement types if needed
-            }
-        }
+        self.extract_tables_and_columns(
+            statement,
+            &mut table_references,
+            &mut column_references,
+            &mut function_references,
+        )?;
 
         let execution_pattern =
             self.analyze_execution_pattern(&table_references, &column_references);
@@ -390,7 +403,13 @@ impl MetadataExtractor {
     /// Identify the type of SQL operation
     fn identify_operation(&self, statement: &Statement) -> QueryOperation {
         match statement {
-            Statement::Query(_) => QueryOperation::Select,
+            // sqlparser puts `WITH ... UPDATE` inside a query.
+            Statement::Query(query) => match query.body.as_ref() {
+                SetExpr::Insert(inner) | SetExpr::Update(inner) | SetExpr::Delete(inner) => {
+                    self.identify_operation(inner)
+                }
+                _ => QueryOperation::Select,
+            },
             Statement::Insert { .. } => QueryOperation::Insert,
             Statement::Update { .. } => QueryOperation::Update,
             Statement::Delete { .. } => QueryOperation::Delete,
@@ -400,6 +419,77 @@ impl MetadataExtractor {
             Statement::Analyze { .. } => QueryOperation::Analyze,
             _ => QueryOperation::Other("unknown".to_string()),
         }
+    }
+
+    fn extract_tables_and_columns(
+        &self,
+        statement: &Statement,
+        table_refs: &mut Vec<TableReference>,
+        column_refs: &mut Vec<ColumnReference>,
+        function_refs: &mut Vec<FunctionReference>,
+    ) -> Result<()> {
+        // The written table is the primary one; the tables it is combined with
+        // count as joined.
+        let filter = match statement {
+            Statement::Query(query) => {
+                return self.extract_from_query(query, table_refs, column_refs, function_refs);
+            }
+            Statement::Insert(insert) => {
+                if let Some(source) = &insert.source {
+                    // Before the target, so that the columns of the source are
+                    // not taken for columns of the target.
+                    self.extract_from_query(source, table_refs, column_refs, function_refs)?;
+                }
+                if let TableObject::TableName(name) = &insert.table {
+                    let alias = insert.table_alias.as_ref().map(|a| a.alias.to_string());
+                    let target = table_reference(name, alias, TableAccessType::Primary);
+                    table_refs.insert(0, target);
+                }
+                return Ok(());
+            }
+            Statement::Update(update) => {
+                self.extract_table_references(&update.table, table_refs, TableAccessType::Primary);
+                if let Some(
+                    UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
+                ) = &update.from
+                {
+                    for table in from {
+                        self.extract_table_references(table, table_refs, TableAccessType::Joined);
+                    }
+                }
+                for assignment in &update.assignments {
+                    self.extract_from_expression(
+                        &assignment.value,
+                        column_refs,
+                        function_refs,
+                        ColumnUsage::Selected,
+                    )?;
+                }
+                &update.selection
+            }
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                    &delete.from;
+                for table in from {
+                    self.extract_table_references(table, table_refs, TableAccessType::Primary);
+                }
+                for table in delete.using.iter().flatten() {
+                    self.extract_table_references(table, table_refs, TableAccessType::Joined);
+                }
+                &delete.selection
+            }
+            _ => return Ok(()),
+        };
+        if let Some(filter) = filter {
+            self.extract_from_expression(
+                filter,
+                column_refs,
+                function_refs,
+                ColumnUsage::Filtered,
+            )?;
+        }
+        self.resolve_unqualified_columns(table_refs, column_refs);
+        Ok(())
     }
 
     /// Resolve unqualified column names to table names when possible
@@ -497,6 +587,11 @@ impl MetadataExtractor {
                 self.extract_from_set_expr(left, table_refs, column_refs, function_refs)?;
                 self.extract_from_set_expr(right, table_refs, column_refs, function_refs)?;
             }
+            SetExpr::Insert(statement)
+            | SetExpr::Update(statement)
+            | SetExpr::Delete(statement) => {
+                self.extract_tables_and_columns(statement, table_refs, column_refs, function_refs)?;
+            }
             _ => {}
         }
         Ok(())
@@ -567,39 +662,20 @@ impl MetadataExtractor {
     ) {
         // Extract main table
         if let TableFactor::Table { name, alias, .. } = &table.relation {
-            let (schema, table_name) = if name.0.len() > 1 {
-                (Some(name.0[0].to_string()), name.0[1].to_string())
-            } else {
-                (None, name.0[0].to_string())
-            };
-
-            table_refs.push(TableReference {
-                schema,
-                table: table_name,
-                alias: alias.as_ref().map(|a| a.name.to_string()),
-                access_type,
-                join_type: None,
-            });
+            let alias = alias.as_ref().map(|a| a.name.to_string());
+            table_refs.push(table_reference(name, alias, access_type));
         }
 
         // Extract joined tables
         for join in &table.joins {
             if let TableFactor::Table { name, alias, .. } = &join.relation {
-                let (schema, table_name) = if name.0.len() > 1 {
-                    (Some(name.0[0].to_string()), name.0[1].to_string())
-                } else {
-                    (None, name.0[0].to_string())
-                };
-
+                let alias = alias.as_ref().map(|a| a.name.to_string());
                 table_refs.push(TableReference {
-                    schema,
-                    table: table_name,
-                    alias: alias.as_ref().map(|a| a.name.to_string()),
-                    access_type: TableAccessType::Joined,
                     join_type: Some(
                         super::redaction::join_type_name(&format!("{:?}", join.join_operator))
                             .to_string(),
                     ),
+                    ..table_reference(name, alias, TableAccessType::Joined)
                 });
             }
         }
@@ -1137,6 +1213,80 @@ mod tests {
             .collect();
         assert!(selected_cols.contains(&&"id".to_string()));
         assert!(selected_cols.contains(&&"name".to_string()));
+    }
+
+    #[test]
+    fn test_tables_of_data_modification() {
+        let cases: [(&str, QueryOperation, &[&str], &[&str]); 8] = [
+            (
+                "UPDATE pgbench_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+                QueryOperation::Update,
+                &["pgbench_branches"],
+                &["pgbench_branches.bid"],
+            ),
+            (
+                "UPDATE app.orders o SET total = c.total FROM carts c WHERE o.id = c.id",
+                QueryOperation::Update,
+                &["app.orders", "carts"],
+                &["o.id", "c.id"],
+            ),
+            (
+                "DELETE FROM orders WHERE created < $1",
+                QueryOperation::Delete,
+                &["orders"],
+                &["orders.created"],
+            ),
+            (
+                "DELETE FROM orders o USING users u WHERE o.uid = u.id",
+                QueryOperation::Delete,
+                &["orders", "users"],
+                &["o.uid", "u.id"],
+            ),
+            (
+                "INSERT INTO orders (id, total) VALUES ($1, $2)",
+                QueryOperation::Insert,
+                &["orders"],
+                &[],
+            ),
+            (
+                "INSERT INTO archive SELECT * FROM orders WHERE done",
+                QueryOperation::Insert,
+                &["archive", "orders"],
+                &["orders.done"],
+            ),
+            (
+                "WITH c AS (SELECT 1 AS id) UPDATE orders SET total = 0 FROM c WHERE c.id = 1",
+                QueryOperation::Update,
+                &["orders", "c"],
+                &["c.id"],
+            ),
+            (
+                "WITH c AS (SELECT 1 AS id) SELECT id FROM c",
+                QueryOperation::Select,
+                &["c"],
+                &[],
+            ),
+        ];
+        for (sql, operation, tables, filtered) in cases {
+            let metadata = MetadataExtractor::new().extract(sql).unwrap();
+            assert_eq!(metadata.operation, operation, "{sql}");
+            let names: Vec<_> = metadata
+                .table_references
+                .iter()
+                .map(|t| match &t.schema {
+                    Some(schema) => format!("{schema}.{}", t.table),
+                    None => t.table.clone(),
+                })
+                .collect();
+            assert_eq!(names, tables, "{sql}");
+            let columns: Vec<_> = metadata
+                .column_references
+                .iter()
+                .filter(|c| c.usage == ColumnUsage::Filtered)
+                .map(|c| format!("{}.{}", c.table.as_deref().unwrap_or("?"), c.column))
+                .collect();
+            assert_eq!(columns, filtered, "{sql}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! Wire format (`1,364` bytes, little-endian, endian-safe):
 //! - `0..4`:      Magic `b"PSML"`
-//! - `4..6`:      Format version (`1u16`)
+//! - `4..6`:      Format version (`2u16`; version 1 is read too)
 //! - `6..8`:      Model kind flags (`0x0001` = `AE16x8`)
 //! - `8..1352`:   Canonical little-endian fields of [`DriftModel`]
 //! - `1352..1360`: `xxh3_64` checksum over `bytes[0..1352]`
@@ -18,7 +18,10 @@ use super::{D_ACTIVE, D_PAD, DriftModel, H_DIM};
 pub const SERIALIZED_LEN: usize = 1364;
 
 const MAGIC: [u8; 4] = *b"PSML";
-const FORMAT_VERSION: u16 = 1;
+const FORMAT_VERSION: u16 = 2;
+/// Version 1 has the same layout, but its topology hash does not cover table and index
+/// names, so it never equals a hash that is computed now.
+const VERSION_WITHOUT_NAMES_IN_TOPOLOGY: u16 = 1;
 const MODEL_KIND_AE16X8: u16 = 0x0001;
 const CHECKSUM_OFFSET: usize = 1352;
 
@@ -115,7 +118,7 @@ pub fn decode(bytes: &[u8]) -> Result<DriftModel, DecodeError> {
         return Err(DecodeError::BadMagic);
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != FORMAT_VERSION {
+    if ![FORMAT_VERSION, VERSION_WITHOUT_NAMES_IN_TOPOLOGY].contains(&version) {
         return Err(DecodeError::UnsupportedVersion(version));
     }
     let kind = u16::from_le_bytes([bytes[6], bytes[7]]);
@@ -183,10 +186,16 @@ pub fn decode(bytes: &[u8]) -> Result<DriftModel, DecodeError> {
         return Err(DecodeError::InvalidStatistic);
     }
     let n_updates = read_u32(bytes, &mut pos);
-    let topology_votes = read_u16(bytes, &mut pos);
+    let mut topology_votes = read_u16(bytes, &mut pos);
     let seen_mask = read_u16(bytes, &mut pos);
-    let dominant_topology = read_u64(bytes, &mut pos);
+    let mut dominant_topology = read_u64(bytes, &mut pos);
     let frozen_streak = read_u16(bytes, &mut pos);
+    if version == VERSION_WITHOUT_NAMES_IN_TOPOLOGY {
+        // Learn the usual plan again. With the old hash, every execution would count as a
+        // plan flip until the new plan has more votes.
+        dominant_topology = 0;
+        topology_votes = 0;
+    }
 
     Ok(DriftModel {
         w1,
