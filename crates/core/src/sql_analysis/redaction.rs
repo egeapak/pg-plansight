@@ -29,7 +29,7 @@ pub fn redact_sql(sql: &str) -> Option<String> {
         return None;
     }
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
-    if tokens.iter().any(has_uncertain_end) {
+    if string_ends_are_uncertain(sql) {
         return None;
     }
 
@@ -78,18 +78,134 @@ pub fn redact_sql(sql: &str) -> Option<String> {
 ///
 /// Pass an empty `original` when it is not known: then only `normalized` is checked.
 pub fn redact_normalized_sql(normalized: &str, original: &str) -> Option<String> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, original)
-        .tokenize()
-        .ok()?;
-    if tokens.iter().any(has_uncertain_end) {
+    if string_ends_are_uncertain(original) {
         return None;
     }
     redact_sql(normalized)
 }
 
+/// The extension cuts captured SQL at 1024 bytes, or up to 3 bytes earlier to keep
+/// whole characters. A text this long may have lost its last quote.
+const MAY_BE_CUT_BYTES: usize = 1021;
+
+/// Whether `sql` can also be read with `standard_conforming_strings = off`, so that
+/// a string ends at a different place.
+///
+/// Most statements have only one reading. `LIKE 'a\_' ESCAPE '\'` has an open string
+/// at the end when a backslash escapes the quote, so no server ran it that way.
+fn string_ends_are_uncertain(sql: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+        return true;
+    };
+    // The two readings are equal up to the first such string.
+    tokens.iter().any(has_uncertain_end)
+        && (sql.len() >= MAY_BE_CUT_BYTES || is_complete_with_escapes(sql))
+}
+
+/// Whether every string, quoted name and comment of `sql` ends when a backslash in a
+/// string escapes the next character. This reads the whole text in one pass: the
+/// tokenizer of `sqlparser` knows only the standard reading.
+fn is_complete_with_escapes(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut at = 0;
+    // Start of the name or keyword that ends at `at`.
+    let mut name: Option<usize> = None;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        let name_start = name.take();
+        let length = match rest[0] {
+            // Bit strings have no escapes: `x'1F'`.
+            b'\''
+                if name_start.is_some_and(|start| {
+                    matches!(&bytes[start..at], b"x" | b"X" | b"b" | b"B")
+                }) =>
+            {
+                find(&rest[1..], b"'").map(|end| end + 2)
+            }
+            b'\'' => escaped_string_length(rest),
+            // `""` in a name reads as two names, which end at the same place.
+            b'"' => find(&rest[1..], b"\"").map(|end| end + 2),
+            b'-' if rest.starts_with(b"--") => {
+                let end = rest.iter().position(|b| matches!(b, b'\n' | b'\r'));
+                Some(end.unwrap_or(rest.len()))
+            }
+            b'/' if rest.starts_with(b"/*") => comment_length(rest),
+            // A `$` in a name, as in `a$b$c`, does not start a string.
+            b'$' if name_start.is_none() => match dollar_tag(rest) {
+                Some(tag) => find(&rest[tag.len()..], tag).map(|end| end + 2 * tag.len()),
+                None => Some(1),
+            },
+            b => {
+                if is_name_byte(b) || (name_start.is_some() && b == b'$') {
+                    name = name_start.or(Some(at));
+                }
+                Some(1)
+            }
+        };
+        match length {
+            Some(length) => at += length,
+            None => return false,
+        }
+    }
+    true
+}
+
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
+}
+
+fn find(text: &[u8], end: &[u8]) -> Option<usize> {
+    text.windows(end.len()).position(|w| w == end)
+}
+
+/// Length of the string at the start of `text`. A doubled quote reads as two strings,
+/// which end at the same place.
+fn escaped_string_length(text: &[u8]) -> Option<usize> {
+    let mut at = 1;
+    loop {
+        match text.get(at)? {
+            b'\\' => at += 2,
+            b'\'' => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+}
+
+/// Length of the comment at the start of `text`. PostgreSQL nests comments.
+fn comment_length(text: &[u8]) -> Option<usize> {
+    let mut depth = 0;
+    let mut at = 0;
+    loop {
+        match text.get(at..at + 2)? {
+            b"/*" => {
+                depth += 1;
+                at += 2;
+            }
+            b"*/" => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => at += 1,
+        }
+    }
+}
+
+/// `$$` or `$tag$` at the start of `text`.
+fn dollar_tag(text: &[u8]) -> Option<&[u8]> {
+    let end = 1 + text[1..].iter().position(|&b| !is_name_byte(b))?;
+    (text[end] == b'$' && !text[1].is_ascii_digit()).then(|| &text[..=end])
+}
+
 /// Whether a string has a quote after an odd number of backslashes. Such a string
 /// ends at a different place when `standard_conforming_strings` is off.
 fn has_uncertain_end(token: &Token) -> bool {
+    // `sqlparser` reads escapes in `x'\'`, PostgreSQL does not.
+    if let Token::HexStringLiteral(text) = token {
+        return !text.bytes().all(|b| b.is_ascii_hexdigit());
+    }
     let (Token::SingleQuotedString(text) | Token::NationalStringLiteral(text)) = token else {
         return false;
     };
@@ -212,7 +328,32 @@ mod tests {
         assert!(normalized.contains("SEKRET24"), "{normalized}");
         assert_eq!(redact_normalized_sql(&normalized, original), None);
         assert_eq!(redact_sql(original), None);
-        assert_eq!(redact_sql(r"SELECT 'a\''b'"), None);
+        assert_eq!(redact_sql(r"SELECT 'a\', ' OR b --'"), None);
+        // The first string starts after a character of two bytes and a new line.
+        assert_eq!(redact_sql("SELECT 'é',\n 'é', 'a\\', ' OR b --'"), None);
+        // Two such strings, and a comment that balances the quotes.
+        for sql in [
+            r"SELECT 'a\' || SEKRET -- ', 'it\'s' FROM t",
+            r"SELECT 'a\' || SEKRET /* ', 'it\'s' /* */ */ FROM t",
+            r"SELECT 'a\' || SEKRET, $x$', 'it\'s', $x$ $x$",
+            r"SELECT x'\', 'it\'s'",
+        ] {
+            assert_eq!(redact_sql(sql), None, "{sql}");
+        }
+        // The end may be cut off.
+        let long = format!("SELECT 'a\\', '{}'", "x".repeat(MAY_BE_CUT_BYTES));
+        assert_eq!(redact_sql(&long), None);
+
+        // With escapes, the last string of these has no end.
+        for sql in [
+            r"SELECT * FROM t WHERE a = 'c:\dir\'",
+            r"SELECT * FROM t WHERE a LIKE 'x\_%' ESCAPE '\'",
+            r"SELECT 'a\''b'",
+            "SELECT 'é',\n 'c:\\', 'x'",
+        ] {
+            let redacted = redact_sql(sql).expect(sql);
+            assert!(!redacted.contains('\\'), "{redacted}");
+        }
 
         // These end at the same place with both settings.
         for sql in [
@@ -225,6 +366,8 @@ mod tests {
             assert!(redact_normalized_sql("SELECT $1", sql).is_some(), "{sql}");
         }
         assert!(redact_normalized_sql("SELECT $1", "").is_some());
+        // A text that has no end in the standard reading proves nothing.
+        assert_eq!(redact_normalized_sql("SELECT $1", r"SELECT 'it\'s'"), None);
     }
 
     #[test]

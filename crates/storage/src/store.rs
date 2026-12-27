@@ -1172,6 +1172,14 @@ pub struct DiffQueryStore {
 }
 
 impl DiffQueryStore {
+    /// Whether the two sides number their databases differently. A redacted bundle
+    /// has `database_1`, `database_2` and so on, and the same name is the same
+    /// database only when both bundles contain the same databases.
+    pub fn redacted_databases_differ(&self) -> bool {
+        self.meta.redacted
+            && self.baseline.meta.distinct_databases != self.target.meta.distinct_databases
+    }
+
     /// Open two `.plansight` bundles and prepare a SQLite `ATTACH`-backed diff store.
     pub fn open<P: AsRef<Path>, Q: AsRef<Path>>(
         baseline_dir: P,

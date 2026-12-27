@@ -201,10 +201,11 @@ comparison link at the bottom of this file when you promote a section.
 - `--redact` renames the databases to `database_1`, `database_2` and so on. Before, a
   redacted file contained their names when `log_line_prefix` has `%d`. Each file has its own
   numbers, so `diff` compares redacted files correctly only when both contain the same
-  databases. (#109)
-- `--redact` leaves out the normalized SQL of a query that has a string with a backslash
-  before a quote. With `standard_conforming_strings = off`, a part of such a string could
-  stay in the output. (#109)
+  databases, and prints a warning when they do not have the same number of them. The search
+  index of a redacted bundle no longer contains the path of the bundle. (#109, #116)
+- `--redact` leaves out the normalized SQL of a query in which a backslash before a quote
+  allows two readings. With `standard_conforming_strings = off`, a part of such a string
+  could stay in the output. (#109, #116)
 - **Bundles from other people are checked.** A `manifest.json` can no longer name a
   file outside the bundle, or abort the CLI with a wrong row count. (#91)
 - A bundle with a column of the wrong type gives an error instead of a crash. (#109)

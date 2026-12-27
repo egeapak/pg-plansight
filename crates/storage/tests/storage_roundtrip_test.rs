@@ -480,3 +480,39 @@ fn a_column_of_the_wrong_type_is_an_error() {
         reader.to_processed_queries().unwrap();
     }
 }
+
+#[test]
+fn a_redacted_index_has_no_path_and_a_diff_knows_different_databases() {
+    let dir = TempDir::new().unwrap();
+    let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let sql = "SELECT * FROM t WHERE id = $1";
+    let write = |name: &str, databases: &[&str], redact: bool| {
+        let path = dir.path().join(name);
+        let map = databases
+            .iter()
+            .map(|db| sample_query(db, sql, sql, "t", 1.0, 1, ts))
+            .collect();
+        let options = BundleWriteOptions {
+            redact,
+            ..Default::default()
+        };
+        BundleWriter::write_processed_queries(&path, &map, &options).unwrap();
+        path
+    };
+    let one = write("one.plansight", &["shop"], true);
+    let two = write("two.plansight", &["crm", "shop"], true);
+    let differ = |a: &std::path::Path, b: &std::path::Path| {
+        DiffQueryStore::open(a, b, 10.0)
+            .unwrap()
+            .redacted_databases_differ()
+    };
+    assert!(differ(&one, &two));
+    assert!(!differ(&one, &one));
+    let plain_one = write("plain1.plansight", &["shop"], false);
+    let plain_two = write("plain2.plansight", &["crm", "shop"], false);
+    assert!(!differ(&plain_one, &plain_two));
+
+    let folder = dir.path().display().to_string();
+    let index = std::fs::read(one.join("index.sqlite")).unwrap();
+    assert!(!index.windows(folder.len()).any(|w| w == folder.as_bytes()));
+}

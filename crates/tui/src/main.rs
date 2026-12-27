@@ -857,6 +857,12 @@ async fn run_subcommand(cmd: Commands) -> io::Result<()> {
         } => {
             let store = DiffQueryStore::open(&baseline, &target, threshold_pct)
                 .map_err(io::Error::other)?;
+            if store.redacted_databases_differ() {
+                eprintln!(
+                    "warning: a bundle is redacted and the two bundles have different databases. \
+                     The same database can have another name in each, so this comparison can be wrong"
+                );
+            }
             if tui {
                 let app = App::new();
                 return app.start_from_store(Box::new(store), Vec::new()).await;
