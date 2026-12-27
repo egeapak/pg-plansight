@@ -38,7 +38,7 @@ arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 # rusqlite 0.41's bundled libsqlite3-sys 0.39 pulls in SQLite 3.54+ with FTS5.
-rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.44", features = ["bundled", "chrono"] }
 
 # PostgreSQL client with rustls (ring provider, no libssl — preserves static musl)
 tokio-postgres = "0.7"
