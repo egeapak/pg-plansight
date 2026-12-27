@@ -139,13 +139,18 @@ rows carry the same full analysis.
 
 ### Limit the stored statistics
 
-By default, the tables grow without a limit. Two settings limit them in both modes. The
-worker applies them about once a minute, and the removed rows are lost:
+Two settings limit the tables in both modes. The worker applies them about once a minute,
+and the removed rows are lost. These are the defaults, and `0` means no limit:
 
 ```ini
-plansight.max_statements = 10000          # default 0 (no limit): remove the least recently seen statements
-plansight.histogram_retention_days = 90   # default 0 (no limit): remove older hourly history
+plansight.max_statements = 10000          # remove the least recently seen statements above this number
+plansight.histogram_retention_days = 90   # remove older hourly history
 ```
+
+**Upgrade from 0.2.0 or earlier:** those versions had no limit. The new version deletes
+existing data above the limits soon after the restart that loads it. From 0.2.0 this happens
+even before you run `ALTER EXTENSION`. To keep the data, set both settings to `0` in
+`postgresql.conf` before that restart.
 
 To keep the old history in a file, run `pg-plansight archive` first (see
 [docs/CLI.md](../../docs/CLI.md#archive)).

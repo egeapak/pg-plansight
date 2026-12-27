@@ -7,6 +7,8 @@
 use anyhow::{Result, bail};
 use regex::Regex;
 
+use crate::parser_utils::TimezoneResolver;
+
 /// PostgreSQL's own default, used when none is configured.
 pub const DEFAULT_LOG_LINE_PREFIX: &str = "%m [%p] ";
 
@@ -66,6 +68,14 @@ impl LogLinePrefix {
             .trim();
         (!name.is_empty() && name != "[unknown]").then_some(name)
     }
+}
+
+/// How to read the start of each log line: the server's `log_line_prefix`, and
+/// the meaning of the time zone abbreviations in its timestamps.
+#[derive(Debug, Clone, Default)]
+pub struct LogFormat {
+    pub prefix: LogLinePrefix,
+    pub timezone: TimezoneResolver,
 }
 
 impl Default for LogLinePrefix {
