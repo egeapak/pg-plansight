@@ -107,6 +107,8 @@ comparison link at the bottom of this file when you promote a section.
   `plansight_check()` reports `auto_explain` as active only when the library is loaded. (#101)
 - A log with only auto_explain entries no longer loses one entry per 256 MiB. The size limit
   for one entry counted the entries before it too. (#112)
+- Text plans: a node marked `(never executed)` has zero time, rows and loops, as in JSON
+  plans. So the plan analyzers no longer report a large scan for a node that never ran.
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and

@@ -57,11 +57,9 @@ impl LogParsingState {
         // The query text stays out of the message: it can hold user data.
         result
             .inspect_err(|e| {
-                // A damaged log can hold many such entries, so warn at 1, 2, 4, 8, ...
-                // and at every 1000th, so that a long-running exporter still warns.
                 static DROPPED: AtomicU64 = AtomicU64::new(0);
                 let dropped = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-                if dropped.is_power_of_two() || dropped.is_multiple_of(1000) {
+                if is_worth_a_warning(dropped) {
                     tracing::warn!(
                         entry = %timestamp,
                         error = %e,
@@ -221,6 +219,13 @@ impl LogParsingState {
     }
 }
 
+/// Whether to report the `dropped`-th dropped entry. A damaged log can hold many such
+/// entries, so report 1, 2, 4, 8, ... and every 1000th, so that a long-running exporter
+/// still warns.
+fn is_worth_a_warning(dropped: u64) -> bool {
+    dropped.is_power_of_two() || dropped.is_multiple_of(1000)
+}
+
 const PARAMETERS_PREFIX: &str = "Query Parameters: ";
 
 /// Whether this line starts the parameter list that PostgreSQL 16 and later
@@ -299,5 +304,22 @@ impl ContinuationOutcome {
     /// A plain state transition with no completed plan.
     fn to(state: LogParsingState) -> Self {
         Self { state, plan: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_dropped_entries_give_few_warnings_that_never_stop() {
+        let reported: Vec<u64> = (1..=5_000).filter(|&n| is_worth_a_warning(n)).collect();
+        assert_eq!(
+            reported,
+            [
+                1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000, 1024, 2000, 2048, 3000, 4000, 4096,
+                5000
+            ]
+        );
     }
 }
