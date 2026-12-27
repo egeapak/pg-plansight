@@ -63,6 +63,8 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- The regression analysis of a query with many executions is much faster: 30,000 executions
+  take 14 ms, before 3.9 s. The results are the same. (#110)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.

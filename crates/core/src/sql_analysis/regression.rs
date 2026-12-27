@@ -896,18 +896,20 @@ impl RegressionDetector {
         let anomaly_info = self
             .stats_calc
             .detect_anomalies_modified_zscore(&values, 3.5);
+        // Finding the median sorts all values, so do it once and not per anomaly.
+        let median = self.stats_calc.quantile(&values, 0.5).unwrap_or(0.0);
 
         anomaly_info
             .into_iter()
             .map(|info| {
                 let point = &data[info.index];
                 let anomaly_type = if info.modified_zscore > 4.0 {
-                    if info.value > self.stats_calc.quantile(&values, 0.5).unwrap_or(0.0) {
+                    if info.value > median {
                         AnomalyType::Spike
                     } else {
                         AnomalyType::Drop
                     }
-                } else if info.value > self.stats_calc.quantile(&values, 0.5).unwrap_or(0.0) {
+                } else if info.value > median {
                     AnomalyType::HighValue
                 } else {
                     AnomalyType::LowValue
@@ -916,7 +918,7 @@ impl RegressionDetector {
                 AnomalyDetection {
                     timestamp: point.timestamp,
                     score: info.modified_zscore.abs(),
-                    expected_value: self.stats_calc.quantile(&values, 0.5).unwrap_or(0.0), // Use median as expected
+                    expected_value: median,
                     actual_value: info.value,
                     anomaly_type,
                 }
@@ -1973,6 +1975,26 @@ mod tests {
         let analysis = default_regression_engine().analyze(&data).unwrap();
         assert_eq!(analysis.status, RegressionStatus::None);
         assert!(analysis.metric_regressions.is_empty());
+    }
+
+    #[cfg(feature = "regression-analysis")]
+    #[test]
+    fn test_anomalies_carry_the_median_as_expected_value() {
+        let mut data: Vec<_> = (0..40)
+            .map(|i| basic_point(i, 100.0 + (i % 5) as f64))
+            .collect();
+        data[10].execution_time_ms = 900.0;
+        data[20].execution_time_ms = 1.0;
+        let anomalies = RegressionDetector::new()
+            .analyze(&data)
+            .unwrap()
+            .statistical_analysis
+            .anomalies;
+        let found: Vec<_> = anomalies
+            .iter()
+            .map(|a| (a.actual_value, a.expected_value))
+            .collect();
+        assert_eq!(found, [(900.0, 102.0), (1.0, 102.0)]);
     }
 
     #[test]
