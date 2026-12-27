@@ -46,10 +46,7 @@ pub fn sample_query(
         query_text: sql.to_string(),
         normalized_query: norm.to_string(),
         formatted_query: sql.to_string(),
-        source: PlanSource::Text {
-            raw_text: raw_plan,
-            plan_lines: Vec::new(),
-        },
+        source: PlanSource::Text { raw_text: raw_plan },
         parsed: ParsedPlan {
             root,
             planning_time_ms: Some(0.2),

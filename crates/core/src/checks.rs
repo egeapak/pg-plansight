@@ -89,15 +89,22 @@ pub fn check_log_timezone(timezone: &TimezoneResolver) -> Vec<Finding> {
     timezone
         .shifted_utc_names()
         .into_iter()
-        .map(|name| {
+        .map(|(name, seconds)| {
+            let offset = |sign: char| {
+                let minutes = seconds.abs() / 60;
+                format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+            };
+            // POSIX zones count west of UTC, so their sign is the opposite.
+            let (sign, posix_sign) = if seconds < 0 { ('-', '+') } else { ('+', '-') };
+            let (offset, posix) = (offset(sign), offset(posix_sign));
             Finding::new(
                 Severity::Warn,
                 "log_timezone.shifted_utc",
                 "log_timezone",
                 format!(
-                    "the log time zone option gives {name} an offset other than +00:00, so times \
-                     marked {name} in the log are shifted. This is only right if the server's \
-                     log_timezone is a setting such as '{name}+3'."
+                    "the log time zone option reads times marked {name} as {offset}, not as \
+                     +00:00. This is only right if the server has log_timezone = '{name}{posix}' \
+                     (such a setting has the opposite sign)."
                 ),
             )
         })
@@ -169,8 +176,11 @@ mod tests {
         let findings = check("utc=-03:00,CST=+08:00,GMT=+02:00");
         assert_eq!(findings.len(), 2);
         assert_eq!(highest(&findings), Some(Severity::Warn));
-        assert!(findings[0].message.contains("GMT"));
-        assert!(findings[1].message.contains("UTC"));
+        assert!(findings[0].message.contains("marked GMT as +02:00"));
+        assert!(findings[0].message.contains("'GMT-02:00'"));
+        assert!(findings[1].message.contains("marked UTC as -03:00"));
+        assert!(findings[1].message.contains("'UTC+03:00'"));
+        assert_eq!(check("UCT=+05:30").len(), 1);
     }
 
     #[test]

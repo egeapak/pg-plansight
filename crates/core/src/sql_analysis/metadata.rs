@@ -439,6 +439,11 @@ impl MetadataExtractor {
                     // Before the target, so that the columns of the source are
                     // not taken for columns of the target.
                     self.extract_from_query(source, table_refs, column_refs, function_refs)?;
+                    for table in table_refs.iter_mut() {
+                        if table.access_type == TableAccessType::Primary {
+                            table.access_type = TableAccessType::Joined;
+                        }
+                    }
                 }
                 if let TableObject::TableName(name) = &insert.table {
                     let alias = insert.table_alias.as_ref().map(|a| a.alias.to_string());
@@ -1279,6 +1284,11 @@ mod tests {
                 })
                 .collect();
             assert_eq!(names, tables, "{sql}");
+            let primary = metadata
+                .table_references
+                .iter()
+                .filter(|t| t.access_type == TableAccessType::Primary);
+            assert_eq!(primary.count(), 1, "{sql}");
             let columns: Vec<_> = metadata
                 .column_references
                 .iter()

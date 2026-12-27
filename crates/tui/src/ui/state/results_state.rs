@@ -3644,7 +3644,6 @@ mod tests {
             formatted_query: query_text.to_string(),
             source: PlanSource::Text {
                 raw_text: "Seq Scan on test_table (cost=0.00..1.00 rows=1 width=8)".to_string(),
-                plan_lines: vec![],
             },
             parsed: ParsedPlan::new(make_plan_node()),
         }

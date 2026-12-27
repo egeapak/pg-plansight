@@ -122,15 +122,15 @@ impl TimezoneResolver {
     }
 
     /// Names of UTC itself (`UTC`, `GMT`, ...) that are overridden with another
-    /// offset, sorted.
-    pub(crate) fn shifted_utc_names(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self
+    /// offset, sorted, with that offset in seconds.
+    pub(crate) fn shifted_utc_names(&self) -> Vec<(&str, i32)> {
+        let mut names: Vec<(&str, i32)> = self
             .overrides
             .iter()
             .filter(|&(name, &seconds)| {
-                seconds != 0 && matches!(name.as_str(), "UTC" | "GMT" | "UT" | "ZULU")
+                seconds != 0 && matches!(name.as_str(), "UTC" | "GMT" | "UT" | "UCT" | "ZULU")
             })
-            .map(|(name, _)| name.as_str())
+            .map(|(name, &seconds)| (name.as_str(), seconds))
             .collect();
         names.sort_unstable();
         names

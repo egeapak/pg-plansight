@@ -454,86 +454,6 @@ mod models_tests {
         );
     }
 
-    /// plan_lines() for a JSON plan should return an empty slice.
-    #[test]
-    fn query_plan_json_plan_lines_is_empty() {
-        use pg_plansight_core::models::{JsonPlan, JsonPlanNode};
-        use pg_plansight_core::{
-            NodeType, ParsedPlan, PlanCost, PlanNode, PlanSource, QueryPlan, ScanType,
-            TableReference,
-        };
-        use std::collections::HashMap;
-
-        let now = Utc::now();
-
-        let json_node = JsonPlanNode {
-            node_type: "Seq Scan".to_string(),
-            relation_name: Some("users".to_string()),
-            schema: None,
-            alias: None,
-            startup_cost: 0.0,
-            total_cost: 10.0,
-            plan_rows: 100,
-            plan_width: 50,
-            actual_startup_time: None,
-            actual_total_time: None,
-            actual_rows: None,
-            actual_loops: None,
-            plans: None,
-            properties: HashMap::new(),
-        };
-
-        let json_plan = JsonPlan {
-            plan: json_node,
-            planning_time: None,
-            execution_time: None,
-            triggers: None,
-        };
-
-        let source = PlanSource::Json {
-            raw_json: r#"[{"Plan":{"Node Type":"Seq Scan","Startup Cost":0,"Total Cost":10,"Plan Rows":100,"Plan Width":50}}]"#.to_string(),
-            parsed_json: json_plan,
-        };
-
-        let parsed = ParsedPlan {
-            root: PlanNode::new(
-                NodeType::Scan(ScanType::SeqScan {
-                    table: TableReference {
-                        schema: None,
-                        name: "users".to_string(),
-                        alias: None,
-                    },
-                }),
-                PlanCost {
-                    startup_cost: 0.0,
-                    min_total_cost: 0.0,
-                    max_total_cost: 10.0,
-                    estimated_rows: 100,
-                    estimated_width: 50,
-                },
-                "Seq Scan on users".to_string(),
-            ),
-            planning_time_ms: None,
-            execution_time_ms: None,
-        };
-
-        let plan = QueryPlan {
-            database: None,
-            timestamp: now,
-            duration_ms: 5.0,
-            query_text: "SELECT * FROM users".to_string(),
-            normalized_query: "SELECT * FROM users WHERE id = $1".to_string(),
-            formatted_query: "SELECT * FROM users WHERE id = $1".to_string(),
-            source,
-            parsed,
-        };
-
-        assert!(
-            plan.plan_lines().is_empty(),
-            "JSON QueryPlan should return empty plan_lines()"
-        );
-    }
-
     /// PlanLine::new with mixed tab/space indentation should parse indentation
     /// based on the `get_indent_level` function without panicking.
     #[test]
@@ -590,7 +510,6 @@ mod export_tests {
 
         let source = PlanSource::Text {
             raw_text: "Seq Scan on t".to_string(),
-            plan_lines: vec![],
         };
 
         let parsed = ParsedPlan {

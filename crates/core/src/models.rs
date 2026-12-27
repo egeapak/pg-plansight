@@ -65,7 +65,6 @@ impl PlanLine {
 pub enum PlanSource {
     Text {
         raw_text: String,
-        plan_lines: Vec<PlanLine>, // For backward compatibility
     },
     Json {
         raw_json: String,
@@ -170,7 +169,7 @@ impl QueryPlan {
     // Single unified method for raw plan access
     pub fn raw_plan(&self) -> &str {
         match &self.source {
-            PlanSource::Text { raw_text, .. } => raw_text,
+            PlanSource::Text { raw_text } => raw_text,
             PlanSource::Json { raw_json, .. } => raw_json,
         }
     }
@@ -207,30 +206,6 @@ impl QueryPlan {
 
     pub fn is_json_plan(&self) -> bool {
         matches!(self.source, PlanSource::Json { .. })
-    }
-
-    // For backwards compatibility - get plan text representation
-    pub fn plan_text(&self) -> &str {
-        self.raw_plan()
-    }
-
-    // For backwards compatibility - get plan lines (text format only)
-    pub fn plan_lines(&self) -> &[PlanLine] {
-        match &self.source {
-            PlanSource::Text { plan_lines, .. } => plan_lines,
-            PlanSource::Json { .. } => &[], // JSON doesn't have plan lines
-        }
-    }
-
-    // Access format-specific data
-    pub fn as_text_plan(&self) -> Option<(&str, &[PlanLine])> {
-        match &self.source {
-            PlanSource::Text {
-                raw_text,
-                plan_lines,
-            } => Some((raw_text, plan_lines)),
-            _ => None,
-        }
     }
 
     pub fn as_json_plan(&self) -> Option<(&str, &JsonPlan)> {
@@ -444,8 +419,7 @@ mod tests {
         assert_eq!(text_plan.timestamp(), now);
         assert_eq!(text_plan.duration_ms(), 3680.828);
         assert!(text_plan.query_text().contains("VentilatorHourlyCaches"));
-        assert_eq!(text_plan.plan_text(), plan_text);
-        assert!(text_plan.as_text_plan().is_some());
+        assert_eq!(text_plan.raw_plan(), plan_text);
         assert!(text_plan.as_json_plan().is_none());
     }
 }
