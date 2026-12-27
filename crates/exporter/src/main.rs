@@ -513,7 +513,7 @@ async fn run_state_command(action: StateAction, state_manager: StateManager) -> 
 /// This order matters: the metrics exist only in this process, so if it fails
 /// or is killed before the collector has them, the logs must stay unread.
 fn finish_one_shot(
-    collector: &mut LogCollector,
+    collector: &LogCollector,
     metrics: &dyn pg_plansight_exporter::metrics::MetricsBackend,
 ) -> Result<()> {
     metrics.shutdown().context(
@@ -544,9 +544,9 @@ async fn run_process_command(
     process_config.log_parsing.log_paths = log_patterns;
 
     let mut collector =
-        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state();
+        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state()?;
     let result = collector.collect_metrics().await;
-    finish_one_shot(&mut collector, metrics_for_shutdown.as_ref())?;
+    finish_one_shot(&collector, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing completed successfully");
@@ -575,11 +575,11 @@ async fn run_process_rest_command(
     }
 
     let mut collector =
-        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state();
+        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state()?;
 
     // Process only the remaining content (from last checkpoint to end)
     let result = collector.collect_remaining_metrics().await;
-    finish_one_shot(&mut collector, metrics_for_shutdown.as_ref())?;
+    finish_one_shot(&collector, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing remaining content completed successfully");
