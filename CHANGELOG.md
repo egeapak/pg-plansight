@@ -73,7 +73,7 @@ comparison link at the bottom of this file when you promote a section.
   times, and a plan tree is built only for the execution that represents its group. The
   results are the same. (#112)
 - **Large uncompressed log files are read on all CPU cores.** Before, one file used one
-  core.
+  core. (#117)
 - Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
   `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
   `FingerprintCache`, `MAX_FINGERPRINT_CACHE_ENTRIES`, `PlanSource::Text::plan_lines`,
