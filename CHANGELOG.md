@@ -144,6 +144,7 @@ comparison link at the bottom of this file when you promote a section.
   for one entry counted the entries before it too. (#112)
 - Text plans: a node marked `(never executed)` has zero time, rows and loops, as in JSON
   plans. So the plan analyzers no longer report a large scan for a node that never ran.
+  (#118)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
