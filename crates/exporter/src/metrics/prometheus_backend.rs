@@ -1,15 +1,18 @@
 #[cfg(feature = "prometheus")]
-use super::traits::MetricsBackend;
+use super::traits::{MetricsBackend, QueryMetrics};
 #[cfg(feature = "prometheus")]
 use anyhow::Result;
 #[cfg(feature = "prometheus")]
-use prometheus::{
-    CounterVec, GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry,
-};
+use prometheus::{CounterVec, GaugeVec, HistogramOpts, HistogramVec, IntGauge, Opts, Registry};
 #[cfg(feature = "prometheus")]
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(feature = "prometheus")]
 use std::sync::Mutex;
+
+/// The `status` label of `query_executions_total`. auto_explain logs a plan only
+/// for a statement that finished, so there is no other value.
+#[cfg(feature = "prometheus")]
+const EXECUTION_STATUS: &str = "success";
 
 /// Minimal LRU tracker that bounds how many distinct `normalized_query_hash`
 /// label values the Prometheus backend keeps as live series.
@@ -41,20 +44,15 @@ struct QueryCardinalityLimiter {
 struct QueryHashEntry {
     /// Last access tick; matches the key under which this hash lives in `order`.
     tick: u64,
-    /// `database` values seen for the two-label per-query vecs
-    /// (label order `[normalized_query_hash, database]`).
+    /// `database` values seen with this hash.
     databases: HashSet<String>,
-    /// `(database, status)` pairs seen for `query_executions_total`
-    /// (label order `[normalized_query_hash, database, status]`).
-    executions: HashSet<(String, String)>,
 }
 
 /// Series that must be removed from the metric vectors after a hash is evicted.
 #[cfg(feature = "prometheus")]
 struct EvictedQuerySeries {
     hash: String,
-    databases: Vec<String>,
-    executions: Vec<(String, String)>,
+    databases: HashSet<String>,
 }
 
 #[cfg(feature = "prometheus")]
@@ -66,16 +64,10 @@ impl QueryCardinalityLimiter {
         }
     }
 
-    /// Record an access to `hash` (recorded with `database`, plus an optional
-    /// `status` for the executions counter). Returns the series that must be
-    /// removed from the metric vectors if inserting this hash evicted the LRU
-    /// hash.
-    fn touch(
-        &mut self,
-        hash: &str,
-        database: &str,
-        status: Option<&str>,
-    ) -> Option<EvictedQuerySeries> {
+    /// Record an access to `hash` in `database`. Returns the series that must
+    /// be removed from the metric vectors if inserting this hash evicted the
+    /// LRU hash.
+    fn touch(&mut self, hash: &str, database: &str) -> Option<EvictedQuerySeries> {
         self.tick += 1;
         let now = self.tick;
 
@@ -84,11 +76,6 @@ impl QueryCardinalityLimiter {
             self.order.remove(&entry.tick);
             entry.tick = now;
             entry.databases.insert(database.to_string());
-            if let Some(status) = status {
-                entry
-                    .executions
-                    .insert((database.to_string(), status.to_string()));
-            }
             self.order.insert(now, hash.to_string());
             return None;
         }
@@ -105,11 +92,6 @@ impl QueryCardinalityLimiter {
             ..Default::default()
         };
         entry.databases.insert(database.to_string());
-        if let Some(status) = status {
-            entry
-                .executions
-                .insert((database.to_string(), status.to_string()));
-        }
         self.entries.insert(hash.to_string(), entry);
         self.order.insert(now, hash.to_string());
         evicted
@@ -122,8 +104,7 @@ impl QueryCardinalityLimiter {
         let entry = self.entries.remove(&hash)?;
         Some(EvictedQuerySeries {
             hash,
-            databases: entry.databases.into_iter().collect(),
-            executions: entry.executions.into_iter().collect(),
+            databases: entry.databases,
         })
     }
 }
@@ -135,11 +116,6 @@ pub struct PrometheusBackend {
     query_executions: CounterVec,
     slow_queries: CounterVec,
     query_plan_cost: HistogramVec,
-    query_rows_examined: HistogramVec,
-    database_avg_duration: HistogramVec,
-    database_queries_per_second: HistogramVec,
-    database_unique_queries: IntCounterVec,
-    plan_node_types: CounterVec,
     scan_types: CounterVec,
     join_types: CounterVec,
     exporter_up: IntGauge,
@@ -207,49 +183,6 @@ impl PrometheusBackend {
             )
             .buckets(vec![0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0]),
             &["normalized_query_hash", "database"],
-        )?;
-
-        let query_rows_examined = HistogramVec::new(
-            HistogramOpts::new(
-                format!("{}_query_rows_examined", namespace),
-                "Number of rows examined by query",
-            )
-            .buckets(vec![1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0]),
-            &["normalized_query_hash", "database"],
-        )?;
-
-        let database_avg_duration = HistogramVec::new(
-            HistogramOpts::new(
-                format!("{}_database_avg_query_duration_seconds", namespace),
-                "Average query duration per database",
-            )
-            .buckets(histogram_buckets.clone()),
-            &["database"],
-        )?;
-
-        let database_queries_per_second = HistogramVec::new(
-            HistogramOpts::new(
-                format!("{}_database_queries_per_second", namespace),
-                "Queries per second rate per database",
-            )
-            .buckets(vec![0.1, 1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1000.0]),
-            &["database"],
-        )?;
-
-        let database_unique_queries = IntCounterVec::new(
-            Opts::new(
-                format!("{}_database_unique_queries_total", namespace),
-                "Total number of unique queries per database",
-            ),
-            &["database"],
-        )?;
-
-        let plan_node_types = CounterVec::new(
-            Opts::new(
-                format!("{}_query_plan_node_types_total", namespace),
-                "Total count of plan node types",
-            ),
-            &["node_type", "database"],
         )?;
 
         let scan_types = CounterVec::new(
@@ -380,11 +313,6 @@ impl PrometheusBackend {
         registry.register(Box::new(query_executions.clone()))?;
         registry.register(Box::new(slow_queries.clone()))?;
         registry.register(Box::new(query_plan_cost.clone()))?;
-        registry.register(Box::new(query_rows_examined.clone()))?;
-        registry.register(Box::new(database_avg_duration.clone()))?;
-        registry.register(Box::new(database_queries_per_second.clone()))?;
-        registry.register(Box::new(database_unique_queries.clone()))?;
-        registry.register(Box::new(plan_node_types.clone()))?;
         registry.register(Box::new(scan_types.clone()))?;
         registry.register(Box::new(join_types.clone()))?;
         registry.register(Box::new(exporter_up.clone()))?;
@@ -408,11 +336,6 @@ impl PrometheusBackend {
             query_executions,
             slow_queries,
             query_plan_cost,
-            query_rows_examined,
-            database_avg_duration,
-            database_queries_per_second,
-            database_unique_queries,
-            plan_node_types,
             scan_types,
             join_types,
             exporter_up,
@@ -438,7 +361,7 @@ impl PrometheusBackend {
     /// was just touched, evicting the least-recently-used hash's series when the
     /// configured cap would otherwise be exceeded. A cap of 0 disables this
     /// entirely and preserves the historical unbounded behavior.
-    fn note_query(&self, hash: &str, database: &str, status: Option<&str>) {
+    fn note_query(&self, hash: &str, database: &str) {
         if self.max_query_cardinality == 0 {
             return;
         }
@@ -447,7 +370,7 @@ impl PrometheusBackend {
                 .query_cardinality
                 .lock()
                 .expect("query cardinality limiter mutex poisoned");
-            limiter.touch(hash, database, status)
+            limiter.touch(hash, database)
         };
         if let Some(evicted) = evicted {
             self.remove_query_series(&evicted);
@@ -463,7 +386,6 @@ impl PrometheusBackend {
             let labels = [evicted.hash.as_str(), database.as_str()];
             let _ = self.query_duration.remove_label_values(&labels);
             let _ = self.query_plan_cost.remove_label_values(&labels);
-            let _ = self.query_rows_examined.remove_label_values(&labels);
             let _ = self.query_latency_cv.remove_label_values(&labels);
             let _ = self.query_total_time_share_pct.remove_label_values(&labels);
             let _ = self.query_latency_p95_ms.remove_label_values(&labels);
@@ -472,12 +394,10 @@ impl PrometheusBackend {
             let _ = self.query_last_seen_seconds.remove_label_values(&labels);
             let _ = self.query_drift_score.remove_label_values(&labels);
             let _ = self.query_drift_feature_id.remove_label_values(&labels);
-        }
-        for (database, status) in &evicted.executions {
-            // query_executions_total, label order
-            // [normalized_query_hash, database, status].
-            let labels = [evicted.hash.as_str(), database.as_str(), status.as_str()];
-            let _ = self.query_executions.remove_label_values(&labels);
+            let [hash, database] = labels;
+            let _ = self
+                .query_executions
+                .remove_label_values(&[hash, database, EXECUTION_STATUS]);
         }
     }
 }
@@ -488,170 +408,70 @@ impl MetricsBackend for PrometheusBackend {
         self
     }
 
-    fn record_query_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_duration
-            .with_label_values(&[hash, database])
-            .observe(duration);
-    }
+    fn record_query(&self, query: &QueryMetrics<'_>) {
+        let database = query.labels.database;
+        let labels = [query.labels.hash, database];
+        self.note_query(query.labels.hash, database);
 
-    fn increment_query_executions(&self, labels: &HashMap<&str, String>) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        let status = labels.get("status").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, Some(status));
+        let duration = self.query_duration.with_label_values(&labels);
+        let plan_cost = self.query_plan_cost.with_label_values(&labels);
+        for &secs in query.durations_secs {
+            duration.observe(secs);
+            plan_cost.observe(query.plan_cost);
+        }
         self.query_executions
-            .with_label_values(&[hash, database, status])
-            .inc();
-    }
+            .with_label_values(&[query.labels.hash, database, EXECUTION_STATUS])
+            .inc_by(query.durations_secs.len() as f64);
 
-    fn increment_slow_queries(&self, labels: &HashMap<&str, String>) {
-        self.slow_queries
-            .with_label_values(&[
-                labels.get("database").map(|s| s.as_str()).unwrap_or(""),
-                labels.get("threshold").map(|s| s.as_str()).unwrap_or(""),
-            ])
-            .inc();
-    }
+        for &(threshold, count) in query.slow {
+            self.slow_queries
+                .with_label_values(&[database, threshold])
+                .inc_by(count as f64);
+        }
+        for &(scan_type, count) in query.scans {
+            self.scan_types
+                .with_label_values(&[scan_type, database])
+                .inc_by(count as f64);
+        }
+        for &(join_type, count) in query.joins {
+            self.join_types
+                .with_label_values(&[join_type, database])
+                .inc_by(count as f64);
+        }
 
-    fn increment_slow_queries_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        self.slow_queries
-            .with_label_values(&[
-                labels.get("database").map(|s| s.as_str()).unwrap_or(""),
-                labels.get("threshold").map(|s| s.as_str()).unwrap_or(""),
-            ])
-            .inc_by(count as f64);
-    }
-
-    fn record_query_plan_cost(&self, labels: &HashMap<&str, String>, cost: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_plan_cost
-            .with_label_values(&[hash, database])
-            .observe(cost);
-    }
-
-    fn record_query_rows_examined(&self, labels: &HashMap<&str, String>, rows: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_rows_examined
-            .with_label_values(&[hash, database])
-            .observe(rows);
-    }
-
-    fn record_database_avg_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
-        self.database_avg_duration
-            .with_label_values(&[labels.get("database").map(|s| s.as_str()).unwrap_or("")])
-            .observe(duration);
-    }
-
-    fn record_database_qps(&self, labels: &HashMap<&str, String>, qps: f64) {
-        self.database_queries_per_second
-            .with_label_values(&[labels.get("database").map(|s| s.as_str()).unwrap_or("")])
-            .observe(qps);
-    }
-
-    fn increment_database_unique_queries(&self, labels: &HashMap<&str, String>, count: u64) {
-        self.database_unique_queries
-            .with_label_values(&[labels.get("database").map(|s| s.as_str()).unwrap_or("")])
-            .inc_by(count);
-    }
-
-    fn increment_plan_node_type(&self, labels: &HashMap<&str, String>) {
-        self.plan_node_types
-            .with_label_values(&[
-                labels.get("node_type").map(|s| s.as_str()).unwrap_or(""),
-                labels.get("database").map(|s| s.as_str()).unwrap_or(""),
-            ])
-            .inc();
-    }
-
-    fn increment_scan_type(&self, labels: &HashMap<&str, String>) {
-        self.increment_scan_type_by(labels, 1);
-    }
-
-    fn increment_scan_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        self.scan_types
-            .with_label_values(&[
-                labels.get("scan_type").map(|s| s.as_str()).unwrap_or(""),
-                labels.get("database").map(|s| s.as_str()).unwrap_or(""),
-            ])
-            .inc_by(count as f64);
-    }
-
-    fn increment_join_type(&self, labels: &HashMap<&str, String>) {
-        self.increment_join_type_by(labels, 1);
-    }
-
-    fn increment_join_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        self.join_types
-            .with_label_values(&[
-                labels.get("join_type").map(|s| s.as_str()).unwrap_or(""),
-                labels.get("database").map(|s| s.as_str()).unwrap_or(""),
-            ])
-            .inc_by(count as f64);
+        let set = |gauge: &GaugeVec, value| gauge.with_label_values(&labels).set(value);
+        set(&self.query_latency_cv, query.latency_cv);
+        set(&self.query_total_time_share_pct, query.total_time_share_pct);
+        set(&self.query_latency_p95_ms, query.latency_p95_ms);
+        set(&self.query_latency_p99_ms, query.latency_p99_ms);
+        set(&self.query_first_seen_seconds, query.first_seen_secs);
+        set(&self.query_last_seen_seconds, query.last_seen_secs);
+        if let Some(drift) = query.drift {
+            set(&self.query_drift_score, drift.score);
+            set(&self.query_drift_feature_id, drift.feature_id);
+        }
     }
 
     fn set_exporter_up(&self, up: i64) {
         self.exporter_up.set(up);
     }
 
-    fn increment_logs_parsed(&self, labels: &HashMap<&str, String>) {
+    fn add_logs_parsed(&self, log_path_pattern: &str, count: u64) {
         self.logs_parsed_total
-            .with_label_values(&[
-                labels
-                    .get("log_path_pattern")
-                    .map(|s| s.as_str())
-                    .unwrap_or(""),
-                labels.get("status").map(|s| s.as_str()).unwrap_or(""),
-            ])
-            .inc();
-    }
-
-    fn increment_logs_parsed_by(&self, labels: &HashMap<&str, String>, count: u64) {
-        self.logs_parsed_total
-            .with_label_values(&[
-                labels
-                    .get("log_path_pattern")
-                    .map(|s| s.as_str())
-                    .unwrap_or(""),
-                labels.get("status").map(|s| s.as_str()).unwrap_or(""),
-            ])
+            .with_label_values(&[log_path_pattern, "success"])
             .inc_by(count as f64);
     }
 
-    fn increment_parse_errors(&self, labels: &HashMap<&str, String>) {
+    fn increment_parse_errors(&self, log_path_pattern: &str, error_type: &str) {
         self.parse_errors_total
-            .with_label_values(&[
-                labels
-                    .get("log_path_pattern")
-                    .map(|s| s.as_str())
-                    .unwrap_or(""),
-                labels.get("error_type").map(|s| s.as_str()).unwrap_or(""),
-            ])
+            .with_label_values(&[log_path_pattern, error_type])
             .inc();
     }
 
-    fn record_export_duration(&self, labels: &HashMap<&str, String>, duration: f64) {
+    fn record_export_duration(&self, operation: &str, duration_secs: f64) {
         self.export_duration
-            .with_label_values(&[labels.get("operation").map(|s| s.as_str()).unwrap_or("")])
-            .observe(duration);
+            .with_label_values(&[operation])
+            .observe(duration_secs);
     }
 
     fn set_memory_usage(&self, bytes: i64) {
@@ -662,102 +482,6 @@ impl MetricsBackend for PrometheusBackend {
         self.last_successful_parse.set(timestamp);
     }
 
-    fn set_query_latency_cv(&self, labels: &HashMap<&str, String>, cv: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_latency_cv
-            .with_label_values(&[hash, database])
-            .set(cv);
-    }
-
-    fn set_query_total_time_share_pct(&self, labels: &HashMap<&str, String>, pct: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_total_time_share_pct
-            .with_label_values(&[hash, database])
-            .set(pct);
-    }
-
-    fn set_query_latency_p95_ms(&self, labels: &HashMap<&str, String>, p95_ms: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_latency_p95_ms
-            .with_label_values(&[hash, database])
-            .set(p95_ms);
-    }
-
-    fn set_query_latency_p99_ms(&self, labels: &HashMap<&str, String>, p99_ms: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_latency_p99_ms
-            .with_label_values(&[hash, database])
-            .set(p99_ms);
-    }
-
-    fn set_query_first_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_first_seen_seconds
-            .with_label_values(&[hash, database])
-            .set(secs);
-    }
-
-    fn set_query_last_seen_seconds(&self, labels: &HashMap<&str, String>, secs: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_last_seen_seconds
-            .with_label_values(&[hash, database])
-            .set(secs);
-    }
-
-    fn set_query_drift_score(&self, labels: &HashMap<&str, String>, score: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_drift_score
-            .with_label_values(&[hash, database])
-            .set(score);
-    }
-
-    fn set_query_drift_feature_id(&self, labels: &HashMap<&str, String>, feature_id: f64) {
-        let hash = labels
-            .get("normalized_query_hash")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let database = labels.get("database").map(|s| s.as_str()).unwrap_or("");
-        self.note_query(hash, database, None);
-        self.query_drift_feature_id
-            .with_label_values(&[hash, database])
-            .set(feature_id);
-    }
-
     fn shutdown(&self) -> Result<()> {
         Ok(())
     }
@@ -766,7 +490,7 @@ impl MetricsBackend for PrometheusBackend {
 #[cfg(all(test, feature = "prometheus"))]
 mod cardinality_tests {
     use super::{MetricsBackend, PrometheusBackend};
-    use std::collections::HashMap;
+    use crate::metrics::tests::sample_query;
 
     /// Collect all `normalized_query_hash` label values currently present in the
     /// gathered metric family named `metric_name`.
@@ -787,13 +511,6 @@ mod cardinality_tests {
         hashes
     }
 
-    fn labels_for(hash: &str) -> HashMap<&'static str, String> {
-        let mut labels = HashMap::new();
-        labels.insert("normalized_query_hash", hash.to_string());
-        labels.insert("database", "testdb".to_string());
-        labels
-    }
-
     #[test]
     fn evicts_least_recently_used_query_hash_when_cap_exceeded() {
         // Cap of 2 distinct query hashes.
@@ -801,9 +518,9 @@ mod cardinality_tests {
 
         // Record three distinct hashes in order: a, b, c. Once "c" arrives the
         // cap is exceeded and the LRU hash ("a") must be evicted.
-        backend.record_query_duration(&labels_for("a"), 1.0);
-        backend.record_query_duration(&labels_for("b"), 1.0);
-        backend.record_query_duration(&labels_for("c"), 1.0);
+        backend.record_query(&sample_query("a"));
+        backend.record_query(&sample_query("b"));
+        backend.record_query(&sample_query("c"));
 
         let mut hashes = query_hashes_in_family(&backend, "test_query_duration_seconds");
         hashes.sort();
@@ -818,31 +535,21 @@ mod cardinality_tests {
     fn eviction_removes_series_across_all_per_query_vecs() {
         let backend = PrometheusBackend::new("test", vec![1.0], 1).unwrap();
 
-        // Populate every per-query metric for hash "a".
-        backend.record_query_duration(&labels_for("a"), 1.0);
-        let mut exec_labels = labels_for("a");
-        exec_labels.insert("status", "success".to_string());
-        backend.increment_query_executions(&exec_labels);
-        backend.set_query_latency_p95_ms(&labels_for("a"), 1.0);
-        backend.set_query_drift_score(&labels_for("a"), 0.5);
-        backend.set_query_drift_feature_id(&labels_for("a"), 3.0);
+        // Populates every per-query metric for hash "a".
+        backend.record_query(&sample_query("a"));
 
         // A second hash evicts "a" (cap is 1).
-        backend.record_query_duration(&labels_for("b"), 1.0);
+        backend.record_query(&sample_query("b"));
 
-        for family in [
-            "test_query_duration_seconds",
-            "test_query_executions_total",
-            "test_query_latency_p95_ms",
-            "test_query_drift_score",
-            "test_query_drift_feature_id",
-        ] {
-            let hashes = query_hashes_in_family(&backend, family);
-            assert!(
-                !hashes.contains(&"a".to_string()),
-                "evicted hash 'a' should be gone from {family}, got {hashes:?}"
-            );
+        let mut checked = 0;
+        for family in backend.registry.gather() {
+            let hashes = query_hashes_in_family(&backend, family.name());
+            if !hashes.is_empty() {
+                assert_eq!(hashes, ["b"], "{}", family.name());
+                checked += 1;
+            }
         }
+        assert_eq!(checked, 11, "per-query metric families");
     }
 
     #[test]
@@ -850,7 +557,7 @@ mod cardinality_tests {
         // A cap of 0 disables eviction and preserves the unbounded behavior.
         let backend = PrometheusBackend::new("test", vec![1.0], 0).unwrap();
         for hash in ["a", "b", "c", "d"] {
-            backend.record_query_duration(&labels_for(hash), 1.0);
+            backend.record_query(&sample_query(hash));
         }
         let hashes = query_hashes_in_family(&backend, "test_query_duration_seconds");
         assert_eq!(hashes.len(), 4, "no hashes should be evicted when cap is 0");
@@ -863,10 +570,10 @@ mod cardinality_tests {
         // cap 2: record a, b; touch a again; record c. LRU is now "b", so "b"
         // (not "a") must be evicted even though "a" was inserted first.
         let backend = PrometheusBackend::new("test", vec![1.0], 2).unwrap();
-        backend.record_query_duration(&labels_for("a"), 1.0);
-        backend.record_query_duration(&labels_for("b"), 1.0);
-        backend.record_query_duration(&labels_for("a"), 1.0); // refresh "a"
-        backend.record_query_duration(&labels_for("c"), 1.0); // evicts LRU = "b"
+        backend.record_query(&sample_query("a"));
+        backend.record_query(&sample_query("b"));
+        backend.record_query(&sample_query("a")); // refresh "a"
+        backend.record_query(&sample_query("c")); // evicts LRU = "b"
 
         let mut hashes = query_hashes_in_family(&backend, "test_query_duration_seconds");
         hashes.sort();
@@ -884,9 +591,9 @@ mod cardinality_tests {
         // the documented trade-off of bounded cardinality). Cap 1: a, then b
         // evicts a, then a again evicts b and reappears.
         let backend = PrometheusBackend::new("test", vec![1.0], 1).unwrap();
-        backend.record_query_duration(&labels_for("a"), 1.0);
-        backend.record_query_duration(&labels_for("b"), 1.0);
-        backend.record_query_duration(&labels_for("a"), 1.0);
+        backend.record_query(&sample_query("a"));
+        backend.record_query(&sample_query("b"));
+        backend.record_query(&sample_query("a"));
 
         let hashes = query_hashes_in_family(&backend, "test_query_duration_seconds");
         assert_eq!(

@@ -52,6 +52,11 @@ comparison link at the bottom of this file when you promote a section.
 - Exporter `process` and `process-rest` fail and leave the logs unread when the
   OpenTelemetry collector does not accept the metrics. A run that is killed after it sent a
   part of the metrics sends that part again the next time. (#93)
+- Exporter `process` and `process-rest` leave the state database unchanged when they fail, and
+  need much less memory for logs with many distinct queries. The README describes when log
+  entries can be counted twice or lost. (#105)
+- Library: the exporter's `MetricsBackend` trait takes one typed call per query group.
+  `StateManager::commit_run` is replaced by `staged` and `commit_staged`. (#105)
 - Exporter `check-config` rejects a backend that the build does not include, and an
   `opentelemetry` backend without its section. `daemon` without `--config` logs the
   defaults in use. (#84)
@@ -64,6 +69,8 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- The regression analysis of a query with many executions is much faster: 30,000 executions
+  take 14 ms, before 3.9 s. The results are the same. (#110)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
@@ -84,6 +91,8 @@ comparison link at the bottom of this file when you promote a section.
   data is not converted. (#97)
 - Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
   `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
+- Opening one query of a large `.plansight` bundle reads only the part of the file that holds
+  its executions, not all of it. This also works for existing bundles. (#106)
 - Library: `parse_multiple_files_with_prefix_async` is now
   `parse_multiple_files_with_format_async` and takes a `LogFormat`. (#107)
 - Library: `LiteralInfo.position` is the number of the placeholder, not the count of
@@ -111,6 +120,9 @@ comparison link at the bottom of this file when you promote a section.
   startup costs on healthy plans. The severity of inefficient filters is correct inside loops
   and parallel workers, which can add findings. (#96, #100)
 - Error messages of the CLI include the cause. (#87)
+- The complexity score, the metadata and the Insights tab show the tables, joins and conditions
+  of `INSERT`, `UPDATE` and `DELETE`. Before, they showed 0 tables and a score of 0. The
+  summary names plans such as `Update` instead of `Unknown`. (#108)
 - **One query group per statement on PostgreSQL 16 and later.** The parser added
   the `Query Parameters:` line to the query text, so each set of parameter values
   became its own group. The new group has a different fingerprint, so it does not
