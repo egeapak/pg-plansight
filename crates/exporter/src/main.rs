@@ -4,7 +4,7 @@ use pg_plansight_exporter::{Config, ConfigReloader, LogCollector, Scheduler, Sta
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::signal;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// Environment override for the state database path.
 ///
@@ -59,7 +59,10 @@ enum Commands {
         #[command(subcommand)]
         action: StateAction,
     },
-    /// Process log files once (useful for testing/backfill)
+    /// Process log files once, for example to backfill old logs.
+    ///
+    /// Needs the opentelemetry backend: Prometheus metrics exist only while the
+    /// daemon runs.
     Process {
         #[arg(long, help = "Log file paths or patterns")]
         logs: Vec<String>,
@@ -77,6 +80,8 @@ enum Commands {
         check_db: bool,
     },
     /// Process remaining unread content from last checkpoint to end of files
+    ///
+    /// Needs the opentelemetry backend, like `process`.
     ProcessRest {
         #[arg(
             long,
@@ -114,7 +119,6 @@ async fn main() -> Result<()> {
         Config::load_from_file(path)
             .with_context(|| format!("Failed to load config from {}", path.display()))?
     } else {
-        info!("No config file specified, using defaults");
         Config::default()
     };
 
@@ -152,6 +156,9 @@ async fn main() -> Result<()> {
             );
             #[cfg(feature = "postgres-source")]
             if let Some(postgres) = &config.postgres {
+                findings.extend(
+                    pg_plansight_exporter::postgres_source::check_connection_security(postgres),
+                );
                 if check_db {
                     println!("  postgres:      {}", postgres.poll_interval);
                     findings.extend(pg_plansight_exporter::postgres_source::check(postgres).await);
@@ -189,6 +196,13 @@ async fn run_daemon(
     config_path: Option<PathBuf>,
 ) -> Result<()> {
     info!("Starting pg-plansight-exporter daemon");
+    if config_path.is_none() {
+        warn!(
+            "No --config given; the daemon runs with built-in defaults: log_paths={:?}, \
+             bind_address={}, state database={}. Pass --config <path> to use a file.",
+            config.log_parsing.log_paths, config.server.bind_address, config.state.database_path
+        );
+    }
 
     // Initialize state database
     state_manager
@@ -491,11 +505,29 @@ async fn run_state_command(action: StateAction, state_manager: StateManager) -> 
     Ok(())
 }
 
+/// Send the metrics of a one-shot run, then mark the logs as read.
+///
+/// This order matters: the metrics exist only in this process, so if it fails
+/// or is killed before the collector has them, the logs must stay unread.
+fn finish_one_shot(
+    collector: &mut LogCollector,
+    metrics: &dyn pg_plansight_exporter::metrics::MetricsBackend,
+) -> Result<()> {
+    metrics.shutdown().context(
+        "The metrics were not delivered. The logs are not marked as read, \
+         so you can run the same command again",
+    )?;
+    collector
+        .commit_deferred_state()
+        .context("The metrics were delivered, but the logs could not be marked as read")
+}
+
 async fn run_process_command(
     config: Config,
     state_manager: StateManager,
     log_patterns: Vec<String>,
 ) -> Result<()> {
+    pg_plansight_exporter::metrics::ensure_one_shot_export(&config.metrics, "process")?;
     info!("Processing log files: {:?}", log_patterns);
 
     state_manager.initialize()?;
@@ -508,12 +540,10 @@ async fn run_process_command(
     let mut process_config = config;
     process_config.log_parsing.log_paths = log_patterns;
 
-    let mut collector = LogCollector::new(process_config, state_manager, metrics)?;
+    let mut collector =
+        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state();
     let result = collector.collect_metrics().await;
-
-    if let Err(e) = metrics_for_shutdown.shutdown() {
-        error!("Failed to shut down metrics backends cleanly: {}", e);
-    }
+    finish_one_shot(&mut collector, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing completed successfully");
@@ -526,6 +556,7 @@ async fn run_process_rest_command(
     state_manager: StateManager,
     log_patterns: Option<Vec<String>>,
 ) -> Result<()> {
+    pg_plansight_exporter::metrics::ensure_one_shot_export(&config.metrics, "process-rest")?;
     info!("Processing remaining unread content from files");
 
     state_manager.initialize()?;
@@ -540,14 +571,12 @@ async fn run_process_rest_command(
         process_config.log_parsing.log_paths = patterns;
     }
 
-    let mut collector = LogCollector::new(process_config, state_manager, metrics)?;
+    let mut collector =
+        LogCollector::new(process_config, state_manager, metrics)?.with_deferred_state();
 
     // Process only the remaining content (from last checkpoint to end)
     let result = collector.collect_remaining_metrics().await;
-
-    if let Err(e) = metrics_for_shutdown.shutdown() {
-        error!("Failed to shut down metrics backends cleanly: {}", e);
-    }
+    finish_one_shot(&mut collector, metrics_for_shutdown.as_ref())?;
     result?;
 
     info!("Processing remaining content completed successfully");

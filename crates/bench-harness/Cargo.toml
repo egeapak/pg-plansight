@@ -21,10 +21,17 @@ path = "src/bin/remediation_eval.rs"
 
 [dependencies]
 pg-plansight-core = { path = "../core" }
-testcontainers = { version = "0.28", features = ["blocking"] }
+testcontainers = { workspace = true, features = ["blocking"] }
 postgres = "0.19"
 anyhow = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 clap = { workspace = true }
 chrono = { workspace = true }
+
+# tests/auto_explain_integration.rs: parses the auto_explain output of a real
+# PostgreSQL container. It lives here, not in crates/core, because testcontainers
+# would add more than 150 crates to every build of core's own tests.
+[dev-dependencies]
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }

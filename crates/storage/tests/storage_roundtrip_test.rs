@@ -104,6 +104,7 @@ fn sample_query(
         metadata: None,
         regression_analysis: None,
         plan_analysis: None,
+        imported_fingerprint: None,
     };
     let key = pg_plansight_core::grouping::group_key(&pq.fingerprint(), db);
     (key, pq)
@@ -371,4 +372,76 @@ fn verify_checksums_detects_corrupted_table_file() {
         .verify_checksums()
         .unwrap_err();
     assert!(err.to_string().contains("checksum mismatch"), "{err}");
+}
+
+/// The bundle keeps query metadata, which held the constants of every join
+/// condition, and query text that is only partly normalized.
+#[test]
+fn redacted_bundle_has_no_literals_in_metadata_or_partly_normalized_text() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("redacted.plansight");
+    let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let sql = "SELECT * FROM a JOIN b ON b.id = a.id AND b.email = 'secret@example.com' \
+               WHERE a.d = DATE 'secret' AND a.id = $1";
+
+    let (key, mut query) = sample_query("shop", sql, sql, "a", 42.0, 2, ts);
+    query.metadata = pg_plansight_core::sql_analysis::MetadataExtractor::new()
+        .extract(sql)
+        .ok();
+    query.representative_plan.timestamp = ts + Duration::seconds(10);
+    // Metadata as version 0.3.0 stored it.
+    query.metadata.as_mut().unwrap().table_references[1].join_type =
+        Some("Join(On(Value(\"secret\")))".to_string());
+    let fingerprint = query.fingerprint();
+    let map = HashMap::from_iter([(key.clone(), query)]);
+    let options = BundleWriteOptions {
+        redact: true,
+        ..Default::default()
+    };
+    BundleWriter::write_processed_queries(&path, &map, &options).unwrap();
+
+    let reader = BundleReader::open(&path).unwrap();
+    let records = reader.read_statements().unwrap();
+    let dump = format!("{records:?}");
+    assert!(!dump.contains("secret"), "{dump}");
+    assert!(records[0].metadata_json.is_some(), "metadata itself stays");
+
+    let restored = &reader.to_processed_queries().unwrap()[&key];
+    assert_eq!(restored.fingerprint(), fingerprint);
+    assert_eq!(
+        restored.representative_plan.timestamp,
+        ts + Duration::seconds(10)
+    );
+}
+
+#[test]
+fn manifest_cannot_name_outside_files_or_force_a_huge_allocation() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("shared.plansight");
+    let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let sql = "SELECT * FROM t WHERE id = $1";
+    let (key, query) = sample_query("shop", sql, sql, "t", 1.0, 1, ts);
+    let map = HashMap::from_iter([(key, query)]);
+    BundleWriter::write_processed_queries(&path, &map, &Default::default()).unwrap();
+
+    let manifest_path = path.join("manifest.json");
+    let original = std::fs::read_to_string(&manifest_path).unwrap();
+    let with = |table: &str, field: &str, value: serde_json::Value| {
+        let mut manifest: serde_json::Value = serde_json::from_str(&original).unwrap();
+        manifest["tables"][table][field] = value;
+        std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+        BundleReader::open(&path)
+    };
+
+    for table in ["statements", "histograms", "executions"] {
+        for name in ["/etc/passwd", "../other.parquet", "a/b.parquet", "..", "."] {
+            let error = with(table, "files", serde_json::json!([name])).unwrap_err();
+            assert!(error.to_string().contains("outside the bundle"), "{error}");
+        }
+    }
+    for table in ["statements", "histograms"] {
+        let reader = with(table, "rows", serde_json::json!(u64::MAX)).unwrap();
+        assert_eq!(reader.read_statements().unwrap().len(), 1);
+        assert_eq!(reader.read_histograms().unwrap().len(), 1);
+    }
 }

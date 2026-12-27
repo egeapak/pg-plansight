@@ -1,10 +1,11 @@
 //! Manifest metadata for a `.plansight` Parquet bundle directory.
 
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use pg_plansight_core::{AnalysisPeriod, ExportMetadata, LATENCY_BUCKET_BOUNDS_SECONDS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Current `.plansight` bundle format version.
 ///
@@ -39,6 +40,27 @@ pub struct BundleTables {
     pub executions: Option<TableManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_nodes: Option<TableManifest>,
+}
+
+impl BundleTables {
+    /// Reject a manifest that names a file outside the bundle directory.
+    pub(crate) fn check_file_names(&self) -> Result<()> {
+        let tables = [Some(&self.statements), Some(&self.histograms)]
+            .into_iter()
+            .chain([self.executions.as_ref(), self.plan_nodes.as_ref()])
+            .flatten();
+        for name in tables.flat_map(|t| &t.files) {
+            let mut components = Path::new(name).components();
+            let is_plain = matches!(
+                (components.next(), components.next()),
+                (Some(Component::Normal(only)), None) if only.to_str() == Some(name)
+            );
+            if !is_plain {
+                bail!("bundle manifest names a file outside the bundle: {name:?}");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -27,7 +27,7 @@ below derive from it.
 | `database` | `text` **PK** part | Database the statement ran in: `current_database()` for hook capture; for log ingest the `%d` of the server's `log_line_prefix`, or `unknown` when the prefix has no `%d`. Rows upgraded from 0.1.0 get `current_database()`, or `unknown` when `capture_mode` is `log`. Appears second-to-last in the column list (before `latency_buckets`). |
 | `query_id` | `bigint` | Core `compute_query_id` of the representative execution, to join `pg_stat_statements`. `NULL` on PG12/PG13, when `compute_query_id` is off, or for log-mode ingest. Meaningful only within the DB that produced the representative plan (queryId embeds relation OIDs). |
 | `normalized_query` | `text` | Query with literals parameterized (`id = $1`). |
-| `representative_sql` | `text` | The slowest-seen example query, raw. Pretty form is derived on demand via `plansight_format()`. |
+| `representative_sql` | `text` | The slowest-seen example query, raw. Pretty form is derived on demand via `plansight_format()` (needs `EXECUTE`, which `PUBLIC` does not have). |
 | `representative_plan` | `text` | Raw `EXPLAIN` text of the slowest-seen execution. Empty for stats-only (`capture_plan=off`) captures. |
 | `calls` | `bigint` | Cumulative count of **captured** executions (additive). With `sample_rate<1` this is the sampled count, not the true total. |
 | `total_time_ms` | `double precision` | Sum of captured durations (additive). |
@@ -88,12 +88,36 @@ restarts never double-count.
 | `log_path` | `text` **PK** | Absolute path of the tailed log file. |
 | `byte_offset` | `bigint` | Bytes consumed so far. |
 | `updated_at` | `timestamptz` | Last advance. |
+| `attempt_end` | `bigint` | Set while the worker parses, `NULL` otherwise: the end offset of the chunk it is working on. A worker that starts and finds a value knows that the previous one died there, and reads that chunk again one entry at a time. |
+| `attempt_entry_end` | `bigint` | Set as well while the worker parses a single entry: the end offset of that entry. If the worker dies there, the next one skips the entry and logs a `WARNING`. |
 
 ```
             log_path                  | byte_offset |        updated_at
 --------------------------------------+-------------+------------------------
  /var/log/postgresql/postgresql.log   |    104857600|  2025-06-25 02:00:03+00
 ```
+
+### `plansight.query_drift`
+
+Since 0.3.0. One row per `(fingerprint, database)` with the drift model and its latest
+score. The worker writes it while `plansight.drift_enabled` is `on`. Read it through
+[`plansight.drifting_queries`](#plansightdrifting_queries).
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `fingerprint` | `text` **PK** part | Query group. |
+| `database` | `text` **PK** part | Database of the group. Together with `fingerprint` a foreign key to `statements` (`ON DELETE CASCADE`). |
+| `drift_score` | `double precision` | Latest score, from `0` to `1`. It is `0` during the first 32 updates. A value near `1` means that the query is far from its own baseline. |
+| `top_feature` | `text` | The measurement that moved most (list below). |
+| `n_updates` | `bigint` | How many batches the model has seen. |
+| `model_blob` | `bytea` | Model state (internal format). |
+| `updated_at` | `timestamptz` | Last update. |
+
+`top_feature` is one of `log_mean_ms`, `log_p95_ms`, `latency_cv`, `log_plan_cost`,
+`row_est_log_err` (planner row estimate error), `shared_hit_ratio`, `log_shared_read`,
+`log_temp_blocks`, `log_heap_fetches`, `log_rows_removed_ratio`, `seq_scan_ratio` or
+`plan_flip` (the plan shape changed). A name that starts with `log_` means that the model
+uses the logarithm of the value.
 
 ---
 
@@ -154,6 +178,24 @@ for charting and regression.
  a1b2c3d4    | 2025-06-25 00:00:00+00  |     2 |          31.0 |        15.50 |        10.5 |        20.5
  e5f6a7b8    | 2025-06-25 00:00:00+00  |   800 |       16000.0 |        20.00 |        16.0 |        41.0
  e5f6a7b8    | 2025-06-25 01:00:00+00  |   700 |       14000.0 |        20.00 |        16.5 |        42.0
+```
+
+### `plansight.drifting_queries`
+
+Since 0.3.0. Queries ordered by drift score, highest first. A query appears only after
+the worker has scored it.
+
+| Column | Source |
+|--------|--------|
+| `fingerprint`, `database`, `query_id`, `normalized_query`, `calls`, `mean_time_ms`, `max_time_ms`, `stddev_time_ms`, `cv`, `slo_breach_pct`, `last_seen`, `plan_analysis` | `statements_summary` |
+| `drift_score`, `top_feature`, `n_updates` | `query_drift` |
+| `drift_updated_at` | `query_drift.updated_at` |
+
+```sql
+SELECT normalized_query, mean_time_ms, drift_score, top_feature
+FROM   plansight.drifting_queries
+WHERE  drift_score > 0
+LIMIT  10;
 ```
 
 ### `plansight.statements_with_pgss` (created on demand)
@@ -349,7 +391,7 @@ latency bucket holding the percentile. Backed by `plansight.metrics_window`
 ### `plansight.metrics_capture`
 
 `plansight_capture_stats()` as a view: capture mode, ring counters
-(`captured_total`, `dropped_total`, `ring_pending`) and the extension's own
+(`captured_total`, `dropped_total`, `ring_pending`, `foreign_total`) and the extension's own
 per-query overhead.
 
 ---
@@ -362,8 +404,8 @@ Returns one `(severity, code, category, message)` row per detected issue (or a
 single `ok` row when none); `code` is a stable id such as `database.mismatch`.
 Severity is `error` (capture won't work), `warning` (works, but likely not as
 intended), `info` (a benign interaction), or `ok`. The check also runs at
-`CREATE EXTENSION` and `ALTER EXTENSION UPDATE`: warnings and info become
-`WARNING` / `NOTICE`, and any `error` row aborts the statement.
+`CREATE EXTENSION` and `ALTER EXTENSION UPDATE`: errors and warnings become
+`WARNING`, info becomes `NOTICE`, and the statement continues.
 
 Every check it performs:
 
@@ -383,6 +425,9 @@ Every check it performs:
 | `hook` | **error** | `hook` mode and `auto_explain` is preloaded *before* `pg_plansight` with `auto_explain.log_min_duration >= 0` (`hook.auto_explain_first`) | `auto_explain` claims `queryDesc->totaltime` first, silently disabling hook capture; list `pg_plansight` before `auto_explain` and restart, or set `auto_explain.log_min_duration = -1` |
 | `hook` | info | `hook` mode and `auto_explain` is also active after `pg_plansight` (`hook.auto_explain_also`) | both are instrumenting every matching execution; consider disabling one to halve the overhead |
 | `hook` | warning | `synchronous = on` | inline hot-path UPSERT (tests/debug only) |
+| `hook` | info | `sample_rate` between 0 and 1 (`hook.sampled`) | calls, total times and histograms count only the sampled executions and are not scaled up |
+| `hook` | warning | the server is a standby (`hook.standby`) | hook mode captures nothing until the server is promoted |
+| `ring` | warning | captures from other databases were discarded (`ring.foreign_captures`) | hook mode stores only `plansight.database`; set it to the database you want and create the extension there |
 | `hook` | info | `sample_by=query_id` but no core queryId (PG12/PG13, or `compute_query_id=off`) | sampling falls back to `random` |
 | `hook` | info | `capture_plan=off` and any of `track_io`/`track_settings`/`track_verbose` is on | those render toggles have no effect (no plan is rendered) |
 | `capture` | info | `capture_mode = off` | no automatic capture; only manual ingest |
@@ -419,7 +464,9 @@ Every check it performs:
 
 One row of live observability. Beyond the config (`capture_mode`, `sample_rate`,
 `min_duration_ms`, `synchronous`) and ring counters (`ring_capacity`,
-`ring_pending`, `captured_total`, `dropped_total`, `last_drain_epoch`), it
+`ring_pending`, `captured_total`, `dropped_total`, `last_drain_epoch`, and
+`foreign_total`, the captures from databases other than `plansight.database`,
+which are discarded), it
 reports the extension's **own per-query overhead** — the time it adds in the
 `ExecutorEnd` capture body (EXPLAIN render + ring push / sync persist), **not**
 the per-node execution instrumentation (that's the `track_timing` cost):

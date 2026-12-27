@@ -90,6 +90,10 @@ pub struct ExportedQuery {
     /// plan content on import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_format: Option<ExportedPlanFormat>,
+    /// When the execution that `plan` belongs to ran. Absent in files written
+    /// before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_timestamp: Option<DateTime<Utc>>,
     pub statistics: SerializableStatistics,
 }
 
@@ -126,38 +130,6 @@ pub struct SerializableHourlyMetrics {
     pub mean_duration_ms: f64,
 }
 
-/// Heuristic for "normalisation replaced the literals".
-///
-/// The normaliser emits `$1`-style placeholders. A statement it failed to parse
-/// comes back byte-identical to the input, so the absence of any placeholder is
-/// a reliable signal that nothing was substituted. A genuinely literal-free
-/// statement (`SELECT now()`) also has no placeholder and is dropped — that is
-/// the safe direction to err in.
-pub fn looks_parameterised(normalized: &str) -> bool {
-    let bytes = normalized.as_bytes();
-    let mut i = 0;
-    let mut in_single_quote = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single_quote {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    // Escaped '' inside a single-quoted literal.
-                    i += 2;
-                    continue;
-                }
-                in_single_quote = false;
-            }
-        } else if b == b'\'' {
-            in_single_quote = true;
-        } else if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 impl AnalysisExport {
     /// Create a new export from processed queries
     pub fn from_processed_queries(
@@ -192,6 +164,7 @@ impl AnalysisExport {
                 formatted_query: query.representative_plan.formatted_query.clone(),
                 plan: query.representative_plan.raw_plan().to_string(),
                 plan_format: Some(plan_format),
+                plan_timestamp: Some(query.representative_plan.timestamp),
                 statistics: SerializableStatistics::from_query_statistics(&query.statistics),
             });
         }
@@ -240,15 +213,14 @@ impl AnalysisExport {
     /// attached to tickets, shared with vendors, and committed to repos — while
     /// PostgreSQL query text and plan text both embed literal constants:
     /// `WHERE email = 'a@b.com'`, `Filter: (ssn = '123-45-6789'::text)`,
-    /// `Index Cond: (...)`. Only `normalized_query` is parameterised, and even
-    /// that falls back to raw SQL when sqlparser cannot parse the statement.
+    /// `Index Cond: (...)`.
     ///
     /// After this call each query retains its fingerprint, its statistics, and
-    /// a normalised query *only if* normalisation demonstrably replaced the
-    /// literals. Everything else is dropped rather than pattern-scrubbed —
-    /// there is no regex that reliably finds every literal in an arbitrary
-    /// plan, and a redaction that is 95% effective is worse than none because
-    /// it invites trust.
+    /// the normalised query with every literal removed, if it parses (see
+    /// [`redact_sql`](crate::sql_analysis::redact_sql)). Everything else is
+    /// dropped rather than pattern-scrubbed — there is no regex that reliably
+    /// finds every literal in an arbitrary plan, and a redaction that is 95%
+    /// effective is worse than none because it invites trust.
     ///
     /// Environment metadata (host, user, source file paths, tags) is cleared too.
     pub fn redact(&mut self) {
@@ -258,12 +230,10 @@ impl AnalysisExport {
             query.plan = String::new();
             query.plan_format = None;
 
-            // A normalised query is only safe when normalisation actually ran.
-            // On sqlparser failure the "normalised" text is the raw statement,
-            // literals and all, so drop it unless it contains a placeholder.
-            if !looks_parameterised(&query.normalized_query) {
-                query.normalized_query = String::new();
-            }
+            // The normaliser can leave literals behind, or return the raw
+            // statement when it does not parse.
+            query.normalized_query =
+                crate::sql_analysis::redact_sql(&query.normalized_query).unwrap_or_default();
         }
 
         self.metadata.hostname = None;
@@ -316,6 +286,10 @@ impl AnalysisExport {
         for exported in &self.queries {
             use crate::parsing::plan_builders::TextPlanBuilder;
 
+            let plan_timestamp = exported
+                .plan_timestamp
+                .unwrap_or(exported.statistics.max_timestamp);
+
             // v1 exports have no format marker; infer from the plan content.
             let is_json = match exported.plan_format {
                 Some(format) => format == ExportedPlanFormat::Json,
@@ -327,7 +301,7 @@ impl AnalysisExport {
                 // with the text parser degraded every one of them to an empty
                 // Unknown node.
                 let metadata = crate::parsing::ParseMetadata::new(
-                    exported.statistics.max_timestamp,
+                    plan_timestamp,
                     exported.statistics.max_duration_ms,
                     exported.original_query.clone(),
                 );
@@ -338,7 +312,7 @@ impl AnalysisExport {
                 )
                 .and_then(|parsed| {
                     crate::parsing::PlanFactory::create_query_plan_from_parsed(
-                        exported.statistics.max_timestamp,
+                        plan_timestamp,
                         exported.statistics.max_duration_ms,
                         exported.original_query.clone(),
                         exported.plan.clone(),
@@ -347,7 +321,7 @@ impl AnalysisExport {
                 })
             } else {
                 TextPlanBuilder {
-                    timestamp: exported.statistics.max_timestamp,
+                    timestamp: plan_timestamp,
                     duration_ms: exported.statistics.max_duration_ms,
                     query_text: exported.original_query.clone(),
                     content_lines: exported.plan.lines().map(|s| s.to_string()).collect(),
@@ -402,7 +376,7 @@ impl AnalysisExport {
 
                     QueryPlan {
                         database: exported.database.as_deref().map(std::sync::Arc::from),
-                        timestamp: exported.statistics.max_timestamp,
+                        timestamp: plan_timestamp,
                         duration_ms: exported.statistics.max_duration_ms,
                         query_text: exported.original_query.clone(),
                         normalized_query: exported.normalized_query.clone(),
@@ -426,6 +400,11 @@ impl AnalysisExport {
                     metadata: None,            // Not exported
                     regression_analysis: None, // Not exported
                     plan_analysis: None,       // Not exported
+                    // Redaction always clears the original text.
+                    imported_fingerprint: exported
+                        .original_query
+                        .is_empty()
+                        .then(|| exported.query_hash.clone()),
                 },
             );
         }
@@ -594,6 +573,7 @@ mod tests {
             formatted_query: "SELECT 1".into(),
             plan: "Result".into(),
             plan_format: Some(ExportedPlanFormat::Text),
+            plan_timestamp: None,
             statistics: SerializableStatistics {
                 count: 1,
                 // Deliberately identical, so only the tie-break decides.
@@ -656,6 +636,7 @@ mod tests {
                 formatted_query: original.to_string(),
                 plan: plan.to_string(),
                 plan_format: Some(ExportedPlanFormat::Text),
+                plan_timestamp: None,
                 statistics: SerializableStatistics {
                     count: 1,
                     total_duration_ms: 1.0,
@@ -716,18 +697,28 @@ mod tests {
     /// SQL unchanged, so `normalized_query` carries literals too. Redaction
     /// must not trust the field name.
     #[test]
-    fn redact_drops_normalized_query_when_normalization_did_not_run() {
+    fn redact_drops_normalized_query_that_does_not_parse() {
+        let raw = "SELECT * FROM t WHERE email = 'bob@example.com' FOR NO KEY UPDATE";
+        let mut export = export_with(raw, raw, "Seq Scan on t");
+
+        export.redact();
+
+        assert!(export.queries[0].normalized_query.is_empty());
+        let serialized = serde_json::to_string(&export).unwrap();
+        assert!(!serialized.contains("bob@example.com"));
+    }
+
+    #[test]
+    fn redact_removes_literals_from_raw_sql_in_the_normalized_field() {
         let raw = "SELECT a::text COLLATE \"C\" FROM t WHERE email = 'bob@example.com'";
         let mut export = export_with(raw, raw, "Seq Scan on t");
 
         export.redact();
 
-        assert!(
-            export.queries[0].normalized_query.is_empty(),
-            "un-normalised SQL must be dropped, not exported as if parameterised"
+        assert_eq!(
+            export.queries[0].normalized_query,
+            "SELECT a::text COLLATE \"C\" FROM t WHERE email = '?'"
         );
-        let serialized = serde_json::to_string(&export).unwrap();
-        assert!(!serialized.contains("bob@example.com"));
     }
 
     #[test]
@@ -742,27 +733,6 @@ mod tests {
         assert!(export.metadata.user.is_none());
         assert!(export.metadata.source_files.is_empty());
         assert!(export.metadata.tags.is_empty());
-    }
-
-    #[test]
-    fn looks_parameterised_detects_placeholders() {
-        assert!(looks_parameterised("WHERE a = $1"));
-        assert!(looks_parameterised("IN ($1, $2, $3)"));
-        assert!(!looks_parameterised("WHERE a = 'x'"));
-        assert!(!looks_parameterised("SELECT now()"));
-        assert!(
-            !looks_parameterised("cost $ estimate"),
-            "bare $ is not a placeholder"
-        );
-        assert!(
-            !looks_parameterised("SELECT '$100'"),
-            "$N inside a single-quoted literal is not a placeholder"
-        );
-        assert!(
-            !looks_parameterised("SELECT 'it''s $100'"),
-            "$N after an escaped quote inside a literal is not a placeholder"
-        );
-        assert!(looks_parameterised("SELECT '$100' WHERE id = $1"));
     }
 
     #[cfg(feature = "file-io")]
@@ -848,6 +818,7 @@ mod tests {
                 metadata: None,
                 regression_analysis: None,
                 plan_analysis: None,
+                imported_fingerprint: None,
             },
         );
 
@@ -945,6 +916,7 @@ mod tests {
                 metadata: None,
                 regression_analysis: None,
                 plan_analysis: None,
+                imported_fingerprint: None,
             },
         );
 
@@ -1029,6 +1001,94 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    /// Runs the real pipeline, from the log text to the redacted file, and looks
+    /// for the literals of the input in the output.
+    #[test]
+    fn redacted_export_contains_no_literal_of_the_input() {
+        let rows = (0..3000)
+            .map(|i| format!("({i}, 'secret{i}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let statements = [
+            // Has a placeholder of its own, and sqlparser rejects it.
+            "SELECT * FROM users WHERE id = $1 AND email = 'secret@example.com' \
+             FOR NO KEY UPDATE SKIP LOCKED"
+                .to_string(),
+            // More literals than the normalizer replaces.
+            format!("INSERT INTO t (a, b) VALUES {rows}"),
+            // Literal forms that the normalizer keeps.
+            "SELECT * FROM t WHERE a = 1 AND b = DATE 'secret' AND c = $x$secret$x$ \
+             AND d = X'5EC4E7'"
+                .to_string(),
+        ];
+        let mut grouper = crate::QueryGrouper::new();
+        for sql in &statements {
+            grouper.fold(
+                crate::capture::query_plan_from_capture(
+                    Utc::now(),
+                    2.0,
+                    sql.clone(),
+                    "Seq Scan on t  (cost=0.00..0.01 rows=1 width=4)\n  Filter: (a = 'secret'::text)",
+                )
+                .unwrap(),
+            );
+        }
+        let mut export = AnalysisExport::from_processed_queries(
+            grouper.take_groups().into_iter().collect(),
+            vec!["secret.log".into()],
+        );
+        export.redact();
+
+        let json = serde_json::to_string(&export).unwrap();
+        assert!(!json.contains("secret"), "a string literal was exported");
+        assert!(!json.contains("5EC4E7"), "a hex literal was exported");
+        assert_eq!(
+            export
+                .queries
+                .iter()
+                .filter(|q| q.normalized_query.is_empty())
+                .count(),
+            1,
+            "only the statement that does not parse loses its text"
+        );
+    }
+
+    #[test]
+    fn import_keeps_the_fingerprint_and_the_time_of_the_slowest_execution() {
+        let start = Utc::now();
+        let mut grouper = crate::QueryGrouper::new();
+        for (minute, duration_ms) in [(0, 1.0), (1, 9.0), (2, 1.0)] {
+            grouper.fold(
+                crate::capture::query_plan_from_capture(
+                    start + chrono::Duration::minutes(minute),
+                    duration_ms,
+                    "SELECT * FROM t WHERE d = DATE '2024-01-01' AND id = 1".to_string(),
+                    "Result  (cost=0.00..0.01 rows=1 width=4)",
+                )
+                .unwrap(),
+            );
+        }
+        let mut export = AnalysisExport::from_processed_queries(
+            grouper.take_groups().into_iter().collect(),
+            vec![],
+        );
+        let hash = export.queries[0].query_hash.clone();
+
+        for redacted in [false, true] {
+            if redacted {
+                export.redact();
+            }
+            let restored = export.to_processed_queries();
+            let query = &restored[&hash];
+            assert_eq!(query.fingerprint(), hash, "redacted: {redacted}");
+            assert_eq!(
+                query.representative_plan.timestamp,
+                start + chrono::Duration::minutes(1),
+                "redacted: {redacted}"
+            );
+        }
     }
 
     #[test]

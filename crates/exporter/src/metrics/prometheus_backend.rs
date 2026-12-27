@@ -203,7 +203,7 @@ impl PrometheusBackend {
         let query_plan_cost = HistogramVec::new(
             HistogramOpts::new(
                 format!("{}_query_plan_cost", namespace),
-                "Query plan estimated cost",
+                "Estimated plan cost, observed once per execution",
             )
             .buckets(vec![0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0]),
             &["normalized_query_hash", "database"],
@@ -255,7 +255,7 @@ impl PrometheusBackend {
         let scan_types = CounterVec::new(
             Opts::new(
                 format!("{}_query_scan_types_total", namespace),
-                "Total count of scan types",
+                "Scan nodes by type, counted once per execution",
             ),
             &["scan_type", "database"],
         )?;
@@ -263,7 +263,7 @@ impl PrometheusBackend {
         let join_types = CounterVec::new(
             Opts::new(
                 format!("{}_query_join_types_total", namespace),
-                "Total count of join types",
+                "Join nodes by type, counted once per execution",
             ),
             &["join_type", "database"],
         )?;
@@ -583,21 +583,29 @@ impl MetricsBackend for PrometheusBackend {
     }
 
     fn increment_scan_type(&self, labels: &HashMap<&str, String>) {
+        self.increment_scan_type_by(labels, 1);
+    }
+
+    fn increment_scan_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
         self.scan_types
             .with_label_values(&[
                 labels.get("scan_type").map(|s| s.as_str()).unwrap_or(""),
                 labels.get("database").map(|s| s.as_str()).unwrap_or(""),
             ])
-            .inc();
+            .inc_by(count as f64);
     }
 
     fn increment_join_type(&self, labels: &HashMap<&str, String>) {
+        self.increment_join_type_by(labels, 1);
+    }
+
+    fn increment_join_type_by(&self, labels: &HashMap<&str, String>, count: u64) {
         self.join_types
             .with_label_values(&[
                 labels.get("join_type").map(|s| s.as_str()).unwrap_or(""),
                 labels.get("database").map(|s| s.as_str()).unwrap_or(""),
             ])
-            .inc();
+            .inc_by(count as f64);
     }
 
     fn set_exporter_up(&self, up: i64) {

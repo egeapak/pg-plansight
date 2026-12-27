@@ -3,14 +3,13 @@
 //! This module extracts detailed metadata from SQL queries including
 //! table references, column usage, operations performed, and execution patterns.
 
+use super::guarded_parse::parse_statements;
 use crate::analysis::consolidated_config::MetadataExtractionConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     Expr, Function, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
 };
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 use std::collections::HashMap;
 
 /// Comprehensive query metadata
@@ -329,8 +328,7 @@ impl MetadataExtractor {
 
     /// Extract metadata from SQL query
     pub fn extract(&self, sql: &str) -> Result<QueryMetadata> {
-        let dialect = PostgreSqlDialect {};
-        let statements = Parser::parse_sql(&dialect, sql)
+        let statements = parse_statements(sql)
             .with_context(|| format!("Failed to parse SQL for metadata extraction: {}", sql))?;
 
         if statements.is_empty() {
@@ -598,7 +596,10 @@ impl MetadataExtractor {
                     table: table_name,
                     alias: alias.as_ref().map(|a| a.name.to_string()),
                     access_type: TableAccessType::Joined,
-                    join_type: Some(format!("{:?}", join.join_operator)),
+                    join_type: Some(
+                        super::redaction::join_type_name(&format!("{:?}", join.join_operator))
+                            .to_string(),
+                    ),
                 });
             }
         }

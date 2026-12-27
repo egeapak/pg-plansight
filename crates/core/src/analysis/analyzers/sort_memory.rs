@@ -3,7 +3,7 @@ use super::super::traversal::{NodeVisitor, PlanTraversal};
 use super::super::{
     AnalysisContext, AnalysisReport, Analyzer, Finding, FindingType, NodePath, Severity,
 };
-use crate::{ParsedPlan, PlanNode};
+use crate::{NodeType, ParsedPlan, PlanNode};
 
 /// Analyzer for detecting operations that exceeded `work_mem` and spilled to
 /// disk (sorts, hash joins/aggregates), plus large in-memory sorts that are
@@ -71,13 +71,13 @@ impl Analyzer for SortMemoryAnalyzer {
     }
 }
 
-/// Parse a PostgreSQL kB string such as `"524288 kB"` or `"524288"` into a
+/// Parse a PostgreSQL kB string such as `"524288 kB"`, `"524288kB"` or `"524288"` into a
 /// numeric kB value. Returns `None` if no leading integer can be parsed.
 fn parse_kb(value: &str) -> Option<f64> {
     value
         .split_whitespace()
         .next()
-        .and_then(|tok| tok.parse::<f64>().ok())
+        .and_then(|tok| tok.trim_end_matches("kB").parse::<f64>().ok())
 }
 
 struct SortMemoryVisitor {
@@ -138,10 +138,10 @@ impl SortMemoryVisitor {
                 "Sort spilled to disk".to_string(),
                 format!(
                     "Operation '{}' performed an external (disk-based) sort using {:.0} kB. \
-                     It exceeded work_mem ({} kB) and spilled to disk.",
+                     It exceeded work_mem ({}) and spilled to disk.",
                     node.description(),
                     space_used_kb,
-                    context.work_mem_kb
+                    context.work_mem_label()
                 ),
                 "Raise work_mem to fit the sort in memory, add an index providing the \
                  required sort order, or reduce the number of rows before sorting."
@@ -173,24 +173,35 @@ impl SortMemoryVisitor {
                 Severity::Medium
             };
 
-            let finding = Finding::new(
+            let is_aggregate = matches!(node.node_type, NodeType::Aggregate(_));
+            let mut finding = Finding::new(
                 FindingType::HashJoinMemorySpill,
                 severity,
                 "Hash operation spilled into multiple batches".to_string(),
                 format!(
                     "Operation '{}' used {} hash batches (> 1), indicating the hash table \
-                     did not fit in work_mem ({} kB) and spilled to disk.",
+                     did not fit in work_mem ({}) and spilled to disk.",
                     node.description(),
                     n,
-                    context.work_mem_kb
+                    context.work_mem_label()
                 ),
-                "Raise work_mem so the hash table fits in a single batch, or reduce the \
-                 number of rows on the hashed (build) side."
-                    .to_string(),
+                if is_aggregate {
+                    "Raise work_mem or hash_mem_multiplier so the hash table fits in memory, \
+                     or reduce the number of groups."
+                } else {
+                    "Raise work_mem so the hash table fits in a single batch, or reduce the \
+                     number of rows on the hashed (build) side."
+                }
+                .to_string(),
             )
             .with_node(path.clone())
             .with_evidence("batches", n as f64)
             .with_evidence("work_mem_kb", context.work_mem_kb as f64);
+
+            // Only a hash aggregate reports how much it wrote.
+            if let Some(kb) = props.get("Disk Usage").as_deref().and_then(parse_kb) {
+                finding = finding.with_evidence("disk_usage_kb", kb);
+            }
 
             self.findings.push(finding);
         }
@@ -214,7 +225,7 @@ impl NodeVisitor for SortMemoryVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NodeType, PlanCost, PlanNode, ScanType, TableReference};
+    use crate::{PlanCost, ScanType, TableReference};
 
     fn sort_node() -> PlanNode {
         // A generic node to attach sort/hash properties to. Node type is
@@ -366,6 +377,7 @@ mod tests {
     #[test]
     fn test_kb_parsing() {
         assert_eq!(parse_kb("524288 kB"), Some(524288.0));
+        assert_eq!(parse_kb("524288kB"), Some(524288.0));
         assert_eq!(parse_kb("524288"), Some(524288.0));
         assert_eq!(parse_kb("not-a-number"), None);
         assert_eq!(parse_kb(""), None);
@@ -406,5 +418,20 @@ mod tests {
         );
         assert_eq!(report.metrics.get("nodes_with_sort_spill"), Some(&2.0));
         assert_eq!(report.metrics.get("nodes_analyzed"), Some(&2.0));
+    }
+
+    #[test]
+    fn test_default_work_mem_is_called_assumed() {
+        let mut node = sort_node();
+        node.properties_mut().set("Sort Method", "external merge");
+        let plan = ParsedPlan::new(node);
+        let description = |context: &AnalysisContext| {
+            SortMemoryAnalyzer::new().analyze(&plan, context).findings[0]
+                .description
+                .clone()
+        };
+        assert!(description(&AnalysisContext::new()).contains("work_mem (assumed 4096 kB)"));
+        let known = AnalysisContext::new().with_work_mem_kb(4096);
+        assert!(description(&known).contains("work_mem (4096 kB)"));
     }
 }

@@ -12,16 +12,16 @@
 //! Since these tests require Docker, they are marked with `#[ignore]` by default.
 //! To run them:
 //! ```bash
-//! cargo test --test integration_test -- --ignored
+//! cargo test -p pg-plansight-bench-harness --test auto_explain_integration -- --ignored
 //! ```
 //!
 //! Or to run all tests including these:
 //! ```bash
-//! cargo test --test integration_test -- --include-ignored
+//! cargo test -p pg-plansight-bench-harness --test auto_explain_integration -- --include-ignored
 //! ```
 
 use pg_plansight_core::PostgreSQLLogParser;
-use testcontainers::{GenericImage, ImageExt, core::WaitFor, runners::AsyncRunner};
+use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage, ImageExt};
 use tokio_postgres::{Client, NoTls};
 
 /// Helper struct to manage PostgreSQL container with auto_explain enabled

@@ -315,6 +315,7 @@ pub fn canonical_operator_name(nt: &NodeType) -> &'static str {
         NodeType::Aggregate(AggregateType::HashAggregate { .. }) => "Hash Aggregate",
         NodeType::Utility(UtilityType::Sort { .. }) => "Sort",
         NodeType::Utility(UtilityType::Limit { .. }) => "Limit",
+        NodeType::Utility(UtilityType::Gather { .. }) => "Gather",
         NodeType::Utility(UtilityType::GatherMerge { .. }) => "Gather Merge",
         NodeType::Utility(UtilityType::Materialize) => "Materialize",
         NodeType::Utility(UtilityType::Memoize { .. }) => "Memoize",

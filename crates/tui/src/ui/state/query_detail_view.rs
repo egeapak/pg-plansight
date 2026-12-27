@@ -60,6 +60,14 @@ pub enum AnalysisTab {
     AnalysisInsights,
 }
 
+/// The pane of the detail view that the arrow keys scroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailPane {
+    Analysis,
+    Plan,
+    Query,
+}
+
 /// View-specific state for query detail display.
 /// Holds only lightweight UI state; syntax highlighting and query data are
 /// owned by the parent [`ResultsState`].
@@ -68,9 +76,9 @@ pub struct QueryDetailView {
     pub query_scroll: u16,
     #[allow(dead_code)]
     pub plan_scroll: u16,
-    #[allow(dead_code)]
     pub plan_horizontal_scroll: u16,
     pub ascii_plan_scroll: u16,
+    pub focused_pane: DetailPane,
     pub analysis_scroll: u16,
     pub analysis_max_scroll: Option<u16>,
     pub selected_tab: AnalysisTab,
@@ -96,6 +104,7 @@ impl QueryDetailView {
             plan_scroll: 0,
             plan_horizontal_scroll: 0,
             ascii_plan_scroll: 0,
+            focused_pane: DetailPane::Analysis,
             analysis_scroll: 0,
             analysis_max_scroll: None,
             selected_tab: AnalysisTab::Statistics,
@@ -118,6 +127,34 @@ impl QueryDetailView {
         self.ascii_plan_scroll = 0;
         self.analysis_scroll = 0;
         self.analysis_max_scroll = None;
+    }
+
+    pub fn focus_next_pane(&mut self) {
+        self.focused_pane = match self.focused_pane {
+            DetailPane::Analysis => DetailPane::Plan,
+            DetailPane::Plan => DetailPane::Query,
+            DetailPane::Query => DetailPane::Analysis,
+        };
+    }
+
+    /// Scroll the focused pane. Rendering limits the plan and query offsets to
+    /// the content, because only the renderer knows the pane size.
+    pub fn scroll_by(&mut self, lines: i16) {
+        match self.focused_pane {
+            DetailPane::Analysis => {
+                let next = self.analysis_scroll.saturating_add_signed(lines);
+                self.analysis_scroll = match self.analysis_max_scroll {
+                    Some(max) if lines > 0 => next.min(max),
+                    _ => next,
+                };
+            }
+            DetailPane::Plan => {
+                self.ascii_plan_scroll = self.ascii_plan_scroll.saturating_add_signed(lines);
+            }
+            DetailPane::Query => {
+                self.query_scroll = self.query_scroll.saturating_add_signed(lines);
+            }
+        }
     }
 
     pub fn start_analysis_delay(&mut self) {

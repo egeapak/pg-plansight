@@ -169,7 +169,7 @@ impl PlanProperty {
         match key {
             "Exact Heap Blocks" => "Heap Blocks: exact",
             "Lossy Heap Blocks" => "Heap Blocks: lossy",
-            "Hash Batches" => "Batches",
+            "Hash Batches" | "HashAgg Batches" => "Batches",
             "Original Hash Batches" => "Original Batches",
             "Hash Buckets" => "Buckets",
             "Original Hash Buckets" => "Original Buckets",
@@ -338,13 +338,8 @@ impl PlanProperties {
 
     /// Set a property by key-value pair (for backward compatibility)
     pub fn set(&mut self, key: &str, value: &str) {
-        let property = PlanProperty::from_key_value(key, value);
-
-        // Remove existing property with the same key
-        self.properties.retain(|p| p.key() != key);
-
-        // Add the new property
-        self.properties.push(property);
+        // Replace by the canonical key, which can differ from `key`.
+        self.set_property(PlanProperty::from_key_value(key, value));
     }
 
     /// Set a typed property directly

@@ -254,6 +254,7 @@ fn node_label(node: &PlanNode) -> String {
         .next()
         .unwrap_or("")
         .trim();
+    let head = head.strip_prefix("->").unwrap_or(head).trim_start();
     if head.is_empty() {
         "node".to_string()
     } else {
