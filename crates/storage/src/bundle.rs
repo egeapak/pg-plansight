@@ -1093,58 +1093,15 @@ impl BundleReader {
         let mut out = Vec::new();
         for rel in &exec_manifest.files {
             let path = self.dir.join(rel);
-            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
-                file,
-                ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional),
-            )?;
-            let (row_groups, selection) =
-                select_execution_pages(builder.metadata(), fingerprint, time_window);
-            if row_groups.is_empty() {
-                continue;
-            }
-
-            let reader = builder
-                .with_row_groups(row_groups)
-                .with_row_selection(selection)
-                .build()?;
-            for batch in reader {
-                let batch = batch?;
-                let fp_col = batch.column(0).as_string::<i32>();
-                let db_col = batch.column(1).as_dictionary::<Int32Type>();
-                let db_vals = db_col.values().as_string::<i32>();
-                let ts_col = batch.column(2).as_primitive::<TimestampMicrosecondType>();
-                let dur_col = batch
-                    .column(3)
-                    .as_primitive::<arrow_array::types::Float64Type>();
-
-                for i in 0..batch.num_rows() {
-                    if fp_col.value(i) != fingerprint {
-                        continue;
-                    }
-                    let row_db = if db_col.is_null(i) {
-                        None
-                    } else {
-                        Some(db_vals.value(db_col.keys().value(i) as usize))
-                    };
-                    if row_db != database {
-                        continue;
-                    }
-                    let ts = Utc
-                        .timestamp_micros(ts_col.value(i))
-                        .single()
-                        .unwrap_or_else(Utc::now);
-                    if let Some((start, end)) = time_window
-                        && (ts < start || ts > end)
-                    {
-                        continue;
-                    }
-                    out.push(ExecutionRecord {
-                        timestamp: ts,
-                        duration_ms: dur_col.value(i),
-                    });
-                }
-            }
+            let read = |page_index| {
+                read_executions_file(&path, page_index, fingerprint, database, time_window)
+            };
+            // The page index only saves time, so a damaged one must not hide rows.
+            let rows = read(PageIndexPolicy::Optional).or_else(|error| {
+                warn!(%error, path = %path.display(), "Reading executions without the page index");
+                read(PageIndexPolicy::Skip)
+            })?;
+            out.extend(rows);
         }
         Ok(out)
     }
@@ -1233,6 +1190,69 @@ impl BundleReader {
 // ---------------------------------------------------------------------------
 // Parquet page pruning
 // ---------------------------------------------------------------------------
+
+fn read_executions_file(
+    path: &Path,
+    page_index: PageIndexPolicy,
+    fingerprint: &str,
+    database: Option<&str>,
+    time_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> Result<Vec<ExecutionRecord>> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        file,
+        ArrowReaderOptions::new().with_page_index_policy(page_index),
+    )?;
+    let mut out = Vec::new();
+    let (row_groups, selection) =
+        select_execution_pages(builder.metadata(), fingerprint, time_window);
+    if row_groups.is_empty() {
+        return Ok(out);
+    }
+
+    let reader = builder
+        .with_row_groups(row_groups)
+        .with_row_selection(selection)
+        .build()?;
+    for batch in reader {
+        let batch = batch?;
+        let fp_col = batch.column(0).as_string::<i32>();
+        let db_col = batch.column(1).as_dictionary::<Int32Type>();
+        let db_vals = db_col.values().as_string::<i32>();
+        let ts_col = batch.column(2).as_primitive::<TimestampMicrosecondType>();
+        let dur_col = batch
+            .column(3)
+            .as_primitive::<arrow_array::types::Float64Type>();
+
+        for i in 0..batch.num_rows() {
+            if fp_col.value(i) != fingerprint {
+                continue;
+            }
+            let row_db = if db_col.is_null(i) {
+                None
+            } else {
+                Some(db_vals.value(db_col.keys().value(i) as usize))
+            };
+            if row_db != database {
+                continue;
+            }
+            let ts = Utc
+                .timestamp_micros(ts_col.value(i))
+                .single()
+                .unwrap_or_else(Utc::now);
+            if let Some((start, end)) = time_window
+                && (ts < start || ts > end)
+            {
+                continue;
+            }
+            out.push(ExecutionRecord {
+                timestamp: ts,
+                duration_ms: dur_col.value(i),
+            });
+        }
+    }
+    Ok(out)
+}
 
 /// Row groups of `executions.parquet` that can hold rows of `fingerprint` inside
 /// `time_window`, and the rows to read in them. A row group without a usable page
@@ -2084,6 +2104,30 @@ mod tests {
         writer.close().unwrap();
 
         assert_reads_every_execution(&bundle, 1_000);
+    }
+
+    #[test]
+    fn executions_are_read_from_a_file_with_a_damaged_page_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = write_bundle(dir.path(), 1_000);
+        let path = bundle.dir().join("executions.parquet");
+        let original = fs::read(&path).unwrap();
+        let meta = execution_metadata(&bundle);
+        let column = meta.row_group(0).column(EXECUTIONS_FINGERPRINT_COL);
+
+        for range in [column.offset_index_range(), column.column_index_range()] {
+            let range = range.unwrap();
+            let mut bytes = original.clone();
+            bytes[range.start as usize..range.end as usize].fill(0xFF);
+            fs::write(&path, bytes).unwrap();
+
+            let with_index = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                File::open(&path).unwrap(),
+                ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional),
+            );
+            assert!(with_index.is_err(), "the damage must be visible");
+            assert_reads_every_execution(&bundle, 1_000);
+        }
     }
 
     #[test]
