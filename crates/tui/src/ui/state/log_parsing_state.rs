@@ -20,7 +20,7 @@ use crate::ui::app::{App, AppState, LlmConfig, StateChange};
 use crate::ui::state::results_state::ResultsState;
 use hashbrown::HashMap;
 use pg_plansight_core::{
-    DateFilter, GroupedPlans, LogLinePrefix, ParseProgress, PostgreSQLLogParser, ProcessedQuery,
+    DateFilter, GroupedPlans, LogFormat, ParseProgress, PostgreSQLLogParser, ProcessedQuery,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +70,7 @@ pub struct LogParsingState {
     /// Set when parsing finished without a single plan.
     no_plans: Option<NoPlansReason>,
     date_filter: DateFilter,
-    log_line_prefix: LogLinePrefix,
+    log_format: LogFormat,
     llm_config: LlmConfig,
     parsing_task: Option<JoinHandle<()>>,
     progress_receiver: Option<mpsc::Receiver<ParseProgress>>,
@@ -105,7 +105,7 @@ impl LogParsingState {
     pub fn from_inputs(
         inputs: LogInputs,
         date_filter: DateFilter,
-        log_line_prefix: LogLinePrefix,
+        log_format: LogFormat,
         llm_config: LlmConfig,
         warnings: Vec<String>,
     ) -> Self {
@@ -127,7 +127,7 @@ impl LogParsingState {
             warnings,
             no_plans: None,
             date_filter,
-            log_line_prefix,
+            log_format,
             llm_config,
             parsing_task: None,
             progress_receiver: None,
@@ -172,10 +172,10 @@ impl LogParsingState {
         self.parsing_start_time = Some(Instant::now());
 
         // Get the receiver from the new async parsing function
-        let progress_receiver = PostgreSQLLogParser::parse_multiple_files_with_prefix_async(
+        let progress_receiver = PostgreSQLLogParser::parse_multiple_files_with_format_async(
             file_paths,
             self.date_filter.clone(),
-            self.log_line_prefix.clone(),
+            self.log_format.clone(),
         );
         self.progress_receiver = Some(progress_receiver);
 
@@ -1127,7 +1127,7 @@ mod tests {
             warnings: vec![],
             no_plans: None,
             date_filter: DateFilter::new(None, None),
-            log_line_prefix: LogLinePrefix::default(),
+            log_format: LogFormat::default(),
             llm_config: LlmConfig::default(),
             parsing_task: None,
             progress_receiver: None,
