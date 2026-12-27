@@ -163,7 +163,8 @@ systemctl enable pg-plansight-exporter
 `opentelemetry` backend. With only the `prometheus` backend they stop with an error
 and read nothing, because Prometheus metrics exist only while the daemon runs.
 The logs are marked as read only after the collector accepts the metrics. If the command
-fails or is stopped before that, then you can run it again.
+fails or is stopped before that, then it leaves the state database unchanged and you can
+run it again. See [Delivery guarantees](#delivery-guarantees) for what a second run sends.
 
 ```bash
 # Process specific log files once
@@ -181,6 +182,41 @@ in the log.
 
 If an earlier version of `process` marked your logs as read, stop the daemon, run
 `state reset`, and start the daemon again. It then reads all matching logs again.
+
+### Delivery guarantees
+
+`process-rest` reads each file to its end. `process` can leave a part of a file unread:
+
+- It does not read the last entry of an uncompressed file, because PostgreSQL may still be
+  writing that entry.
+- It reads at most `log_parsing.max_read_bytes_per_cycle` (64 MiB by default) of each
+  uncompressed file.
+
+To send what `process` left unread, run `process-rest`.
+
+`process` and `process-rest` deliver each entry that they mark as read **at least once**.
+The collector can count an entry twice in these cases:
+
+- The command is stopped after the collector accepted some metrics and before the logs are
+  marked as read. A long run sends metrics several times before it ends.
+- The collector accepts the metrics, but its answer does not arrive. The command then
+  fails, although the metrics were delivered.
+- The collector accepts the metrics, but the command cannot save the state, for example
+  because another process locks the state database for more than 5 seconds.
+
+In these cases, the next run reads the same entries and sends them again. The exporter
+cannot detect this. If exact counts matter, then check the collector before you run a
+failed command again.
+
+The daemon records the metrics of a read in memory first, and marks the content as read
+directly after that:
+
+- If the daemon is killed between these two steps, then the next start reads that content
+  again. Entries that were already scraped or pushed are then counted twice.
+- If the daemon is killed later, then the metrics that were not yet scraped or pushed are
+  lost, because the content is already marked as read. On `SIGTERM` or `SIGINT`, the daemon
+  sends the last metrics to the OpenTelemetry collector before it exits. Prometheus does
+  not get the values that were recorded after its last scrape.
 
 ### State Management
 
@@ -220,11 +256,6 @@ pg-plansight-exporter --config config.toml state reset
 These three metrics count executions: a query that ran 100 times with one sequential
 scan adds 100 to `seq_scan`. The exporter keeps one plan per query for each read of a
 log file (the plan of the slowest execution) and uses it for all executions in that read.
-
-The exporter also registers `query_rows_examined`, `database_avg_query_duration_seconds`,
-`database_queries_per_second`, `database_unique_queries_total`, and
-`query_plan_node_types_total`. It does not record values for them yet, so they do
-not appear in `/metrics`.
 
 ### Exporter Health
 - `pg_plansight_exporter_up` - Whether the exporter is running
