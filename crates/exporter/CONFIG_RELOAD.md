@@ -58,6 +58,7 @@ INFO Configuration reloaded successfully
 - `log_parsing.poll_interval` - Change collection frequency
 - `log_parsing.max_read_bytes_per_cycle` - Tune per-cycle read budget
 - `log_parsing.log_line_prefix` - Rebuilds the log parser
+- `log_parsing.log_timezone` - Rebuilds the log parser
 
 ### Metrics
 - `metrics.slow_query_thresholds` - Update threshold tracking
