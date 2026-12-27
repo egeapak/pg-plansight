@@ -121,6 +121,21 @@ impl TimezoneResolver {
         self
     }
 
+    /// Names of UTC itself (`UTC`, `GMT`, ...) that are overridden with another
+    /// offset, sorted.
+    pub(crate) fn shifted_utc_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .overrides
+            .iter()
+            .filter(|&(name, &seconds)| {
+                seconds != 0 && matches!(name.as_str(), "UTC" | "GMT" | "UT" | "ZULU")
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     /// Resolve a non-numeric abbreviation to seconds east of UTC: overrides win
     /// over the fixed offset, which wins over the built-in Default-tznames
     /// table. `None` means the token is unrecognized everywhere.
