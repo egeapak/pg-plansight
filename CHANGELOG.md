@@ -63,6 +63,7 @@ comparison link at the bottom of this file when you promote a section.
   results are the same.
 - **Large uncompressed log files are read on all CPU cores.** Before, one file used one
   core.
+  results are the same. (#112)
 - Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
   `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
   `FingerprintCache`, `PlanSource::Text::plan_lines`, `QueryPlan::plan_text`, `plan_lines` and
@@ -72,6 +73,7 @@ comparison link at the bottom of this file when you promote a section.
   `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. They replace
   `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`, which are
   removed.
+  `QueryPlan::raw_plan` for the plan text. (#112)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
@@ -112,7 +114,7 @@ comparison link at the bottom of this file when you promote a section.
 - On a standby server, `hook` mode does no capture work and `plansight_check()` no longer fails.
   `plansight_check()` reports `auto_explain` as active only when the library is loaded. (#101)
 - A log with only auto_explain entries no longer loses one entry per 256 MiB. The size limit
-  for one entry counted the entries before it too.
+  for one entry counted the entries before it too. (#112)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
