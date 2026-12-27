@@ -8,7 +8,8 @@ use crate::analysis::consolidated_config::ComplexityAnalysisConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
-    Expr, Function, InTarget, JoinOperator, Query, Select, SelectItem, SetExpr, Statement,
+    Expr, FromTable, Function, InTarget, JoinOperator, Query, Select, SelectItem, SetExpr,
+    Statement, TableWithJoins, UpdateTableFromKind,
 };
 use std::collections::BTreeSet;
 
@@ -186,51 +187,80 @@ impl ComplexityAnalyzer {
     fn analyze_statement(&self, statement: &Statement) -> Result<ComplexityBreakdown> {
         match statement {
             Statement::Query(query) => self.analyze_query(query),
-            _ => Ok(self.create_simple_breakdown()),
+            _ => {
+                let mut breakdown = self.create_simple_breakdown();
+                self.analyze_modification(statement, &mut breakdown, 1)?;
+                Ok(breakdown)
+            }
         }
+    }
+
+    /// Analyze INSERT, UPDATE and DELETE. The written table counts as a table;
+    /// `FROM` and `USING` tables count like those of a SELECT.
+    fn analyze_modification(
+        &self,
+        statement: &Statement,
+        breakdown: &mut ComplexityBreakdown,
+        depth: usize,
+    ) -> Result<()> {
+        let filter = match statement {
+            Statement::Insert(insert) => {
+                breakdown.table_count += 1;
+                if let Some(source) = &insert.source {
+                    self.analyze_with(source.with.as_ref(), breakdown, depth)?;
+                    self.analyze_query_body(&source.body, breakdown, depth)?;
+                }
+                return Ok(());
+            }
+            Statement::Update(update) => {
+                self.analyze_tables(std::slice::from_ref(&update.table), breakdown)?;
+                if let Some(
+                    UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
+                ) = &update.from
+                {
+                    self.analyze_tables(from, breakdown)?;
+                }
+                for assignment in &update.assignments {
+                    self.analyze_expression(&assignment.value, breakdown, depth)?;
+                }
+                &update.selection
+            }
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                    &delete.from;
+                self.analyze_tables(from, breakdown)?;
+                self.analyze_tables(delete.using.as_deref().unwrap_or_default(), breakdown)?;
+                &delete.selection
+            }
+            _ => return Ok(()),
+        };
+        breakdown.subquery_info.max_nesting_level =
+            breakdown.subquery_info.max_nesting_level.max(depth);
+        if let Some(filter) = filter {
+            breakdown.condition_info.where_conditions += self.count_conditions(filter);
+            self.analyze_expression(filter, breakdown, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn analyze_tables(
+        &self,
+        tables: &[TableWithJoins],
+        breakdown: &mut ComplexityBreakdown,
+    ) -> Result<()> {
+        for table_with_joins in tables {
+            breakdown.table_count += 1; // Count the main table
+            breakdown.table_count += table_with_joins.joins.len(); // Count joined tables
+
+            // Analyze joins
+            self.analyze_table_joins(table_with_joins, breakdown)?;
+        }
+        Ok(())
     }
 
     /// Analyze a query for complexity
     fn analyze_query(&self, query: &Query) -> Result<ComplexityBreakdown> {
-        let mut breakdown = ComplexityBreakdown {
-            table_count: 0,
-            join_info: JoinInfo {
-                total_joins: 0,
-                inner_joins: 0,
-                outer_joins: 0,
-                cross_joins: 0,
-                self_joins: 0,
-                max_join_depth: 0,
-            },
-            subquery_info: SubqueryInfo {
-                total_subqueries: 0,
-                correlated_subqueries: 0,
-                max_nesting_level: 0,
-                exists_subqueries: 0,
-                in_subqueries: 0,
-            },
-            function_info: FunctionInfo {
-                total_functions: 0,
-                aggregate_functions: 0,
-                window_functions: 0,
-                scalar_functions: 0,
-                unique_functions: BTreeSet::new(),
-            },
-            condition_info: ConditionInfo {
-                where_conditions: 0,
-                having_conditions: 0,
-                join_conditions: 0,
-                complex_expressions: 0,
-                case_statements: 0,
-            },
-            aggregation_info: AggregationInfo {
-                group_by_columns: 0,
-                aggregate_functions: 0,
-                having_clause: false,
-                distinct_aggregates: 0,
-            },
-        };
-
+        let mut breakdown = self.create_simple_breakdown();
         self.analyze_with(query.with.as_ref(), &mut breakdown, 1)?;
         self.analyze_query_body(&query.body, &mut breakdown, 1)?;
         Ok(breakdown)
@@ -277,6 +307,11 @@ impl ComplexityAnalyzer {
                 self.analyze_query_body(left, breakdown, depth)?;
                 self.analyze_query_body(right, breakdown, depth)?;
             }
+            SetExpr::Insert(statement)
+            | SetExpr::Update(statement)
+            | SetExpr::Delete(statement) => {
+                self.analyze_modification(statement, breakdown, depth)?;
+            }
             _ => {}
         }
         Ok(())
@@ -290,13 +325,7 @@ impl ComplexityAnalyzer {
         depth: usize,
     ) -> Result<()> {
         // Count tables and analyze joins
-        for table_with_joins in &select.from {
-            breakdown.table_count += 1; // Count the main table
-            breakdown.table_count += table_with_joins.joins.len(); // Count joined tables
-
-            // Analyze joins
-            self.analyze_table_joins(table_with_joins, breakdown)?;
-        }
+        self.analyze_tables(&select.from, breakdown)?;
 
         // Analyze projections
         for item in &select.projection {

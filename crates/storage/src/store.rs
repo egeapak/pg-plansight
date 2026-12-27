@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tracing::warn;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryFilter {
@@ -1086,7 +1087,10 @@ impl QueryStore for IndexedParquetStore {
         let executions = self
             .bundle
             .read_executions_for(&fp, db_opt, time_window)
-            .unwrap_or_default();
+            .unwrap_or_else(|e| {
+                warn!(error = %e, fingerprint = %fp, "Failed to read executions from the bundle");
+                Vec::new()
+            });
 
         Ok(Arc::new(
             stmt_rec.to_processed_query(&histograms, executions),

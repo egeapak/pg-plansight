@@ -8,7 +8,7 @@ mod prometheus_backend;
 mod tests;
 mod traits;
 
-pub use traits::MetricsBackend;
+pub use traits::{DriftMetrics, MetricsBackend, QueryLabels, QueryMetrics};
 
 pub use composite_backend::CompositeBackend;
 #[cfg(feature = "opentelemetry")]

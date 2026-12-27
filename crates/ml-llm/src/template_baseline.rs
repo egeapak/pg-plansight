@@ -10,13 +10,14 @@ use pg_plansight_core::{
     CombinedAnalysisResult, Finding, FindingType, NodePath, NodeType, ParsedPlan, PlanNode,
     ScanType,
 };
+use std::borrow::Cow;
 
 /// Produce a deterministic, grounded causal-chain root-cause summary from a
 /// parsed plan and its combined analysis findings.
 pub fn summarize_template(plan: &ParsedPlan, analysis: &CombinedAnalysisResult) -> String {
     let findings: Vec<&Finding> = analysis.ranked_findings();
     if findings.is_empty() {
-        let root_op = canonical_operator_name(&plan.root.node_type);
+        let root_op = operator_name(&plan.root.node_type);
         return if let Some(ms) = plan.execution_time_ms {
             format!(
                 "No significant performance issues detected for {root_op} plan (execution time {ms:.2} ms, total cost {:.2}).",
@@ -99,6 +100,22 @@ pub fn summarize_template(plan: &ParsedPlan, analysis: &CombinedAnalysisResult) 
     summary
 }
 
+/// Like [`canonical_operator_name`], but with PostgreSQL's own name for an
+/// operator without a node type of its own, such as `Update` or `Result`.
+fn operator_name(node_type: &NodeType) -> Cow<'_, str> {
+    let NodeType::Unknown(name) = node_type else {
+        return Cow::Borrowed(canonical_operator_name(node_type));
+    };
+    if let Some(scan) = name.strip_prefix("UNKNOWN_SCAN: ") {
+        return Cow::Owned(format!("{scan} Scan"));
+    }
+    // Placeholders such as "(plan not captured)" are not operator names.
+    let is_operator = name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ')
+        && !name.starts_with("Failed ");
+    Cow::Borrowed(if is_operator { name } else { "Unknown" })
+}
+
 fn is_root_cause(ft: &FindingType) -> bool {
     matches!(
         ft,
@@ -179,7 +196,7 @@ fn describe_finding_node(plan: &ParsedPlan, finding: &Finding) -> String {
         return label.to_string();
     };
 
-    let op = canonical_operator_name(&node.node_type);
+    let op = operator_name(&node.node_type);
     let target = match &node.node_type {
         NodeType::Scan(ScanType::SeqScan { table })
         | NodeType::Scan(ScanType::BitmapHeapScan { table, .. })
@@ -271,5 +288,28 @@ fn pick_actionable_fix(primary: &Finding, secondary: Option<&Finding>) -> Option
         Some(first_sentence.to_string())
     } else {
         Some(format!("{first_sentence}."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operators_without_a_node_type_keep_their_postgresql_name() {
+        for (name, expected) in [
+            ("Update", "Update"),
+            ("ModifyTable", "ModifyTable"),
+            ("UNKNOWN_SCAN: Function", "Function Scan"),
+            ("Unknown", "Unknown"),
+            ("(plan not captured)", "Unknown"),
+            ("Failed to parse during import", "Unknown"),
+            ("", "Unknown"),
+        ] {
+            assert_eq!(
+                operator_name(&NodeType::Unknown(name.to_string())),
+                expected
+            );
+        }
     }
 }
