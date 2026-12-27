@@ -318,3 +318,33 @@ fn text_plan_error(error: crate::plan_parser::ParseError) -> ParseError {
         context: format!("{error:?}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_plan_that_cannot_be_read_is_an_error() {
+        let stored = |format, plan: &str| {
+            PlanEntry::from_stored(Utc::now(), 1.0, "SELECT 1".into(), format, plan.into())
+                .expect_err("the plan is not readable")
+        };
+        use ParseError::{EmptyInput, InvalidJsonFormat, MissingJsonPlanData};
+        let text = PlanSourceFormat::Text;
+        let json = PlanSourceFormat::Json;
+        assert!(matches!(stored(text.clone(), " \n"), EmptyInput { .. }));
+        stored(text, "no plan here");
+        assert!(matches!(
+            stored(json.clone(), "[]"),
+            MissingJsonPlanData { .. }
+        ));
+        assert!(matches!(
+            stored(json.clone(), "not json"),
+            InvalidJsonFormat { .. }
+        ));
+        assert!(matches!(
+            stored(json, r#"{"Plan": 1}"#),
+            InvalidJsonFormat { .. }
+        ));
+    }
+}

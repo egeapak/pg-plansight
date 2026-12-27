@@ -73,7 +73,7 @@ comparison link at the bottom of this file when you promote a section.
   times, and a plan tree is built only for the execution that represents its group. The
   results are the same. (#112)
 - **Large uncompressed log files are read on all CPU cores.** Before, one file used one
-  core. (#117)
+  core. This applies to files of 32 MiB or more. (#117)
 - Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
   `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
   `FingerprintCache`, `MAX_FINGERPRINT_CACHE_ENTRIES`, `PlanSource::Text::plan_lines`,
@@ -88,16 +88,28 @@ comparison link at the bottom of this file when you promote a section.
   `normalized_query` you changed goes into another group than before.
   `QueryGrouper::fold_and_identify` also returns the fingerprint. (#112)
 - Library: `ParsedPlan::from_text_plan` and `from_json_plan` parse a plan, and
-  `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. They replace
-  `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`, which are
-  removed. (#119)
+  `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. Use
+  `PlanEntry::build` if you already have the normalized and formatted query, and
+  `JsonPlan::from_text` for a JSON plan document. These items are removed (#119):
+  - `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`.
+  - In `parsing`: `PlanFormat`, `ParseMetadata`, `ParsedPlanResult`, `PlanParserCore`, the
+    trait `PlanParser`, and the modules `factory`, `json_parser`, `parser_trait` and
+    `text_parser`. `PlanSourceFormat` is now only in `models`.
+  - `PlanParser::parse_plan_from_lines` and `parse_query_plan`, and the fields
+    `PostgreSQLLogParser::plan_parser` and `RegexPatterns::placeholder_regex`.
+  - In the TUI library: `PlanNodeRenderer::extract_table_from_description` and
+    `extract_index_from_description`.
+- Library: `PlanParser::parse_plan` and `ParsedPlan::from_text_plan` accept lines that are
+  indented with tabs or no-break spaces, as in a log. (#119)
+- Import reads a JSON plan that is one object (`{"Plan": ...}`). Before, only the array form
+  worked, and the plan was replaced by "Failed to parse during import". (#119)
 - **Drift detection sees a switch to another table or index as a plan change** (`plan_flip`).
   Before, only the node types and the tree shape counted. Stored drift models keep their
   training after the upgrade and learn the usual plan again from the next execution. An
   older version cannot read a model that this version saved, and starts that model again.
   A query that reads another partition on each run can report plan changes more often.
   The comparison covers sequential, index and bitmap scans. It does not cover the target of
-  foreign, TID, CTE and function scans, or of data-changing statements. (#111)
+  other scans, such as foreign or function scans, or of data-changing statements. (#111)
 - `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
   in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. In
   bundles, the plan hash of such plans changes once. (#111)
@@ -149,8 +161,9 @@ comparison link at the bottom of this file when you promote a section.
 - A log with only auto_explain entries no longer loses one entry per 256 MiB. The size limit
   for one entry counted the entries before it too. (#112)
 - Text plans: a node marked `(never executed)` has zero time, rows and loops, as in JSON
-  plans. So the plan analyzers no longer report a large scan for a node that never ran.
-  (#118)
+  plans. So the scan analyzer no longer reports a large sequential scan for a node that
+  never ran. Findings that use only the planner's estimates can still name such a node. New
+  bundles store 0 and not NULL for the measured values of these nodes. (#118)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and

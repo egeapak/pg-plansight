@@ -303,6 +303,18 @@ fn next_entry_start(file: &mut File, from: u64, until: u64) -> std::io::Result<O
     Ok(None)
 }
 
+/// Read an uncompressed file from `start` to `end`, or to its end at the time of reading.
+///
+/// The file may have changed since it was split. Without an `end`, lines that the server
+/// added are included. If the file is now shorter than `start`, the range is empty.
+#[cfg(all(feature = "parallel", feature = "file-io"))]
+fn open_range(file_path: &Path, start: u64, end: Option<u64>) -> std::io::Result<impl BufRead> {
+    let mut file = File::open(file_path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let length = end.map_or(u64::MAX, |end| end - start);
+    Ok(BufReader::with_capacity(64 * 1024, file.take(length)))
+}
+
 #[derive(Debug)]
 pub struct PostgreSQLLogParser {
     pub regex_patterns: RegexPatterns,
@@ -843,10 +855,9 @@ impl PostgreSQLLogParser {
             .par_iter()
             .enumerate()
             .map(|(index, &start)| {
-                // The last range has no end, so it includes lines that the
-                // server adds in the meantime.
                 let end = starts.get(index + 1).copied();
-                let (reader, range_size) = Self::create_reader_with_range(file_path, start, end)?;
+                let reader = open_range(file_path, start, end)?;
+                let range_size = end.unwrap_or(file_size) - start;
                 let mut grouper = new_grouper();
                 let mut reported = 0;
                 let counts = new_parser().read_entries(
@@ -1434,6 +1445,30 @@ mod tests {
             2,
             "both gzip members must be decoded (single-member decoder stops at the first)"
         );
+    }
+
+    #[cfg(all(feature = "parallel", feature = "file-io"))]
+    #[test]
+    fn a_range_follows_a_file_that_changes_after_the_split() {
+        let read = |file: &tempfile::NamedTempFile, start, end| {
+            let mut text = String::new();
+            open_range(file.path(), start, end)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            text
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "one\ntwo\n").unwrap();
+        assert_eq!(read(&file, 0, Some(4)), "one\n");
+        assert_eq!(read(&file, 4, None), "two\n");
+
+        std::fs::write(file.path(), "one\ntwo\nthree\n").unwrap();
+        assert_eq!(read(&file, 4, None), "two\nthree\n");
+
+        std::fs::write(file.path(), "on").unwrap();
+        assert_eq!(read(&file, 0, Some(4)), "on");
+        assert_eq!(read(&file, 4, None), "");
     }
 
     #[cfg(all(feature = "parallel", feature = "file-io"))]

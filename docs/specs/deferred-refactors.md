@@ -5,6 +5,9 @@ the review and deliberately deferred from the bug-fix pass because they are
 refactors, not defects. Each preserves behavior (the full test suite is the
 acceptance gate) and removes a duplication, sawtooth, or wasted pass.
 
+This is a record of the design at that time. Version 0.3.0 later removed `LogEntryParser`,
+`PlanFactory`, `JsonPlanParser` and `detect_plan_format`, and replaced the cache of section C.
+
 ## A — Unify the two parsing state machines
 **Problem.** `log_parser.rs` (streaming file parser) and
 `log_entry_parser.rs` (`LogEntryParser`, used by the pg extension) each carried

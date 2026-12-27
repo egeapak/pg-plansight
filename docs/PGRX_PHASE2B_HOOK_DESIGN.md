@@ -17,7 +17,7 @@ analyzers → `UPSERT_SQL` / `HISTOGRAM_UPSERT_SQL`. The only new core API neede
 is a wrapper-free constructor:
 
 ```rust
-// crates/core — reuses PlanParser::parse_plan + PlanFactory::create_query_plan_from_parsed
+// crates/core — builds a PlanEntry and calls PlanEntry::into_query_plan
 pub fn query_plan_from_capture(
     timestamp: DateTime<Utc>, duration_ms: f64,
     query_text: String, plan_text: String,   // EXPLAIN (FORMAT TEXT) output
