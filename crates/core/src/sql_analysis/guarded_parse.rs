@@ -223,7 +223,33 @@ fn starts_condition(before: Before) -> bool {
             | Keyword::TRUE
             | Keyword::FALSE
             | Keyword::END
-            | Keyword::NOTNULL => true,
+            | Keyword::NOTNULL
+            | Keyword::UNKNOWN
+            | Keyword::JSON
+            | Keyword::CURRENT_DATE
+            | Keyword::CURRENT_TIME
+            | Keyword::CURRENT_TIMESTAMP
+            | Keyword::LOCALTIME
+            | Keyword::LOCALTIMESTAMP
+            | Keyword::CURRENT_USER
+            | Keyword::SESSION_USER
+            | Keyword::USER
+            // `double precision`, `character varying`
+            | Keyword::PRECISION
+            | Keyword::VARYING
+            // Common column names.
+            | Keyword::NAME
+            | Keyword::VALUE
+            | Keyword::TYPE
+            | Keyword::STATUS
+            | Keyword::KEY
+            | Keyword::DATE
+            | Keyword::TIME
+            | Keyword::TIMESTAMP
+            | Keyword::YEAR
+            | Keyword::MONTH
+            | Keyword::DAY
+            | Keyword::VERSION => true,
             // `t.type`, `x::date`
             _ if matches!(before.second_last, Some(Token::Period | Token::DoubleColon)) => true,
             // Many keywords can name a table: `JOIN zone ON ...`.
@@ -232,8 +258,11 @@ fn starts_condition(before: Before) -> bool {
             | Keyword::ONLY
             | Keyword::LATERAL
             | Keyword::OF
-            | Keyword::ON => false,
-            _ => before.in_table,
+            | Keyword::ON
+            | Keyword::NOT
+            | Keyword::OFFSET
+            | Keyword::TABLESAMPLE => false,
+            _ => before.in_table && keyword(before.second_last) != Some(Keyword::TABLESAMPLE),
         },
         _ => false,
     }
@@ -350,6 +379,15 @@ mod tests {
                 "{link}: {error}"
             );
         }
+        for table in [
+            "t TABLESAMPLE on",
+            "t TABLESAMPLE BERNOULLI on",
+            "t TABLESAMPLE NOT on",
+            "UNNEST(a) WITH OFFSET on",
+        ] {
+            let sql = format!("SELECT * FROM t{}", format!(" JOIN {table}").repeat(40));
+            assert!(parse_statements(&sql).is_err(), "must be refused: {table}");
+        }
         // Every keyword that the parser takes as an operator. At a stray `END` the
         // parser stops, so it never reads the joins behind it.
         for word in sqlparser::keywords::ALL_KEYWORDS {
@@ -381,6 +419,11 @@ mod tests {
             "t.a::date",
             "(b)",
             "c[1]",
+            "CURRENT_DATE",
+            "name",
+            "value",
+            "b::double precision",
+            "b::character varying",
         ] {
             let sql = format!(
                 "SELECT * FROM t{}",
