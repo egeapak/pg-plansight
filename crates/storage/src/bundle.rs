@@ -14,6 +14,7 @@ use arrow_array::builder::{
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_schema::Schema;
 use chrono::{DateTime, TimeZone, Timelike, Utc};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{
@@ -30,7 +31,9 @@ use pg_plansight_core::models::PlanSourceFormat;
 use pg_plansight_core::parsing::{
     JsonPlanParser, ParseMetadata, PlanFactory, PlanParserCore, TextPlanBuilder,
 };
-use pg_plansight_core::sql_analysis::{QueryMetadata, redact_metadata, redact_sql};
+use pg_plansight_core::sql_analysis::{
+    QueryMetadata, database_aliases, redact_metadata, redact_normalized_sql,
+};
 use pg_plansight_core::{
     AnalysisExport, AnalysisPeriod, ExecutionRecord, ExportedPlanFormat, HourlyMetrics,
     LATENCY_BUCKET_COUNT, NodeType, ParsedPlan, PerformancePercentiles, PlanCost, PlanNode,
@@ -331,13 +334,25 @@ impl StatementRecord {
 
     /// Remove everything that can carry literal values. The fingerprint, the
     /// statistics and the normalized query without its literals stay.
+    ///
+    /// The database name stays too: [`BundleWriter::write_records`] replaces it in
+    /// all tables together.
     pub fn redact(&mut self) {
-        self.original_query = None;
+        let original = self.original_query.take().unwrap_or_default();
+        let had_text = self.normalized_query.is_some();
+        self.normalized_query = self
+            .normalized_query
+            .as_deref()
+            .and_then(|normalized| redact_normalized_sql(normalized, &original));
+        if had_text && self.normalized_query.is_none() {
+            // The names in these two come from the same text.
+            self.metadata_json = None;
+            self.complexity_json = None;
+        }
         self.formatted_query = None;
         self.plan = None;
         self.plan_format = None;
         self.plan_analysis_json = None;
-        self.normalized_query = self.normalized_query.as_deref().and_then(redact_sql);
         self.metadata_json = self.metadata_json.take().and_then(|json| {
             let mut metadata: QueryMetadata = serde_json::from_str(&json).ok()?;
             redact_metadata(&mut metadata);
@@ -715,6 +730,24 @@ impl BundleWriter {
             }
         }
 
+        if options.redact {
+            let aliases = database_aliases(
+                (statements.iter().map(|s| &s.database))
+                    .chain(histograms.iter().map(|h| &h.database))
+                    .chain(executions.iter().map(|e| &e.database))
+                    .filter_map(|database| database.as_deref()),
+            );
+            for database in (statements.iter_mut().map(|s| &mut s.database))
+                .chain(histograms.iter_mut().map(|h| &mut h.database))
+                .chain(executions.iter_mut().map(|e| &mut e.database))
+                .flatten()
+            {
+                if let Some(alias) = aliases.get(database) {
+                    database.clone_from(alias);
+                }
+            }
+        }
+
         // Deterministic sort orders for reproducible diffs & optimal row-group pruning.
         statements.sort_by(|a, b| {
             a.database
@@ -996,13 +1029,13 @@ impl BundleReader {
         for rel in &self.manifest.tables.statements.files {
             let path = self.dir.join(rel);
             let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+            let builder = open_table(file, &statements_schema())?;
             let num_row_groups = builder.metadata().num_row_groups();
             drop(builder);
 
             for rg in 0..num_row_groups {
                 let file = File::open(&path)?;
-                let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
+                let reader = open_table(file, &statements_schema())?
                     .with_row_groups(vec![rg])
                     .build()?;
                 let mut offset_in_rg = 0usize;
@@ -1044,7 +1077,7 @@ impl BundleReader {
             .context("bundle has no statements.parquet file")?;
         let path = self.dir.join(rel);
         let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
+        let reader = open_table(file, &statements_schema())?
             .with_row_groups(vec![row_group])
             .with_offset(row_offset)
             .with_limit(1)
@@ -1068,7 +1101,7 @@ impl BundleReader {
         for rel in &self.manifest.tables.histograms.files {
             let path = self.dir.join(rel);
             let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+            let reader = open_table(file, &histograms_schema())?.build()?;
             for batch in reader {
                 let batch = batch?;
                 out.extend(decode_histograms_batch(&batch)?);
@@ -1127,7 +1160,7 @@ impl BundleReader {
             for rel in &exec_manifest.files {
                 let path = self.dir.join(rel);
                 let file = File::open(&path)?;
-                let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+                let reader = open_executions(file, ArrowReaderOptions::new())?.build()?;
                 for batch in reader {
                     let batch = batch?;
                     let fp_col = batch.column(0).as_string::<i32>();
@@ -1199,7 +1232,7 @@ fn read_executions_file(
     time_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
 ) -> Result<Vec<ExecutionRecord>> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+    let builder = open_executions(
         file,
         ArrowReaderOptions::new().with_page_index_policy(page_index),
     )?;
@@ -1747,6 +1780,50 @@ fn write_plan_nodes_parquet(
 // ---------------------------------------------------------------------------
 // Parquet decoding helpers (resolve columns by name for schema evolution)
 // ---------------------------------------------------------------------------
+
+/// Open a Parquet table, and refuse a column that has another type than `expected`.
+/// The helpers below would panic on it. A missing column is accepted here, because
+/// older versions wrote fewer columns.
+fn open_table(file: File, expected: &Schema) -> Result<ParquetRecordBatchReaderBuilder<File>> {
+    open_table_with(file, expected, ArrowReaderOptions::new())
+}
+
+fn open_table_with(
+    file: File,
+    expected: &Schema,
+    options: ArrowReaderOptions,
+) -> Result<ParquetRecordBatchReaderBuilder<File>> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options)?;
+    for field in expected.fields() {
+        if let Some((_, found)) = builder.schema().column_with_name(field.name())
+            && !found.data_type().equals_datatype(field.data_type())
+        {
+            bail!(
+                "bundle column {:?} has type {}, expected {}",
+                field.name(),
+                found.data_type(),
+                field.data_type()
+            );
+        }
+    }
+    Ok(builder)
+}
+
+/// Like [`open_table`] for `executions.parquet`, whose columns are read by position.
+fn open_executions(
+    file: File,
+    options: ArrowReaderOptions,
+) -> Result<ParquetRecordBatchReaderBuilder<File>> {
+    let expected = executions_schema();
+    let builder = open_table_with(file, &expected, options)?;
+    let found = builder.schema().fields();
+    for (index, field) in expected.fields().iter().enumerate() {
+        if found.get(index).map(|f| f.name()) != Some(field.name()) {
+            bail!("bundle column {:?} is missing or misplaced", field.name());
+        }
+    }
+    Ok(builder)
+}
 
 fn opt_str_col(batch: &RecordBatch, name: &str, row: usize) -> Option<String> {
     let col = batch.column_by_name(name)?;
