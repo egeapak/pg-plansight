@@ -57,7 +57,7 @@ use crate::ui::state::query_detail_view::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use pg_plansight_core::analysis::{
-    AnalysisContext, Severity, WorkloadImpactContext,
+    AnalysisContext, Severity,
     engine::{AnalysisEngineBuilder, EngineResult},
 };
 use pg_plansight_core::{ProcessedQuery, UNKNOWN_DATABASE};
@@ -1885,25 +1885,6 @@ impl ResultsState {
         }
     }
 
-    fn build_workload_context(
-        query: &ProcessedQuery,
-        total_db_time_ms: f64,
-    ) -> WorkloadImpactContext {
-        let query_total = query.statistics.total_duration_ms;
-        let total_time_share =
-            if total_db_time_ms.is_finite() && total_db_time_ms > 0.0 && query_total.is_finite() {
-                (query_total / total_db_time_ms).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-        WorkloadImpactContext {
-            execution_count: query.statistics.count as u64,
-            mean_duration_ms: query.statistics.mean_duration_ms,
-            p95_duration_ms: query.statistics.percentiles.p95,
-            total_time_share,
-        }
-    }
-
     fn update_analysis_static(
         detail_view: &mut QueryDetailView,
         query_fingerprint: &str,
@@ -1998,16 +1979,12 @@ impl ResultsState {
         }
 
         let parsed_plan = query.representative_plan.parsed.clone();
-        let duration_ms = query.representative_plan.duration_ms;
-        let workload_ctx = Self::build_workload_context(query, total_db_time_ms);
+        let context = AnalysisContext::for_query(query, total_db_time_ms);
 
         let run_engine = move || {
             let engine = AnalysisEngineBuilder::new()
                 .with_default_analyzers()
                 .build();
-            let context = AnalysisContext::new()
-                .with_query_duration(duration_ms)
-                .with_workload_context(workload_ctx);
             engine.analyze(&parsed_plan, &context)
         };
 
