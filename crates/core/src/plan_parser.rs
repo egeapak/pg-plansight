@@ -932,8 +932,17 @@ impl ParsedPlan {
 
     /// Parse a plan in PostgreSQL's JSON format.
     pub fn from_json_plan(json: &str) -> Result<Self, ParseError> {
-        let json_plan = crate::JsonPlan::from_text(json)
-            .map_err(|e| ParseError::InvalidJsonFormat(e.to_string()))?;
+        use crate::parsing::ParseError as DocumentError;
+        let json_plan = crate::JsonPlan::from_text(json).map_err(|e| match e {
+            DocumentError::InvalidJsonFormat {
+                message,
+                json_error,
+            } => ParseError::InvalidJsonFormat(format!("{message}: {json_error}")),
+            DocumentError::MissingJsonPlanData { message, .. } => {
+                ParseError::MissingJsonPlanData(message)
+            }
+            other => ParseError::InvalidJsonFormat(other.to_string()),
+        })?;
         Self::from_json_plan_struct(&json_plan)
     }
 
@@ -1169,10 +1178,6 @@ struct InternalPlanLine<'a> {
     /// Indentation level (number of tabs)
     indent: usize,
     /// The text content of the line, borrowed from the caller's buffer.
-    ///
-    /// This used to own a `String`, which meant `parse_plan_from_lines` cloned
-    /// every `PlanLine::query` it was handed — a second copy of text the
-    /// caller already had resident, once per plan line.
     content: &'a str,
     /// Whether this line represents a plan node (has cost info)
     is_node: bool,
@@ -1793,6 +1798,29 @@ impl Default for PlanParser {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_json_plan_that_cannot_be_read_says_why() {
+        let error = |json: &str| ParsedPlan::from_json_plan(json).unwrap_err();
+        assert!(matches!(error("[]"), ParseError::MissingJsonPlanData(_)));
+        for json in ["", "not json", r#"{"Plan": 1}"#, r#"[{"Query Text": "x"}]"#] {
+            let error = error(json);
+            assert!(matches!(error, ParseError::InvalidJsonFormat(_)));
+            let message = error.to_string();
+            assert_eq!(
+                message.matches("Invalid JSON format").count(),
+                1,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_plan_without_a_node_is_an_error() {
+        for text in ["", " \n", "no plan here"] {
+            assert!(ParsedPlan::from_text_plan(text).is_err(), "{text:?}");
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Multi-field text property lines
     // -------------------------------------------------------------------------

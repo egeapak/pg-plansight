@@ -521,10 +521,10 @@ fn nested_loop_only_amplifies_inner_child_not_outer_child() {
 #[test]
 fn actual_loops_zero_yields_zero_time_and_rows() {
     let mut plan = make_two_leaf_plan();
-    // Mark child[1] as never executed (loops = Some(0)).
+    // Mark child[1] as never executed (loops = Some(0)). Its estimate is 500 rows.
     plan.root.children[1].set_actuals(PlanActuals {
         actual_time_ms: Some(20.0),
-        actual_rows: Some(500),
+        actual_rows: Some(0),
         actual_loops: Some(0),
     });
 

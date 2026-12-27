@@ -172,8 +172,9 @@ pub fn extract_features_from_parts(
 /// scan/join kinds, table and index names, and tree shape), ignoring costs, row counts,
 /// and timings.
 ///
-/// The names come only from sequential, index and bitmap scans. Foreign, TID, CTE and
-/// function scans and data-changing nodes count with their node type, not their target.
+/// The names come only from sequential, index and bitmap scans. All other scans (such as
+/// foreign, TID, sample, CTE, subquery, function and values scans) and data-changing nodes
+/// count with their node type, not their target.
 ///
 /// Stored drift models hold this hash. When you change what it covers, raise the format
 /// version in `codec.rs`, so that old models drop the old hash.
