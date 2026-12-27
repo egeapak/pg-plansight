@@ -41,6 +41,11 @@ hourly histograms, first/last-seen gauges, and temporal regression analysis.
 
 Builder: `new()`, `with_override(abbrev, secs)`, `with_fixed_offset_seconds(secs)`.
 
+User settings: `--log-timezone` in the CLI and `log_parsing.log_timezone` in the exporter
+take `NAME=OFFSET` entries (`TimezoneResolver::from_str`) and fill `overrides`. There is no
+setting for `fixed_offset_seconds`: it would also shift lines marked `UTC` and ignore
+daylight saving time. `LogFormat` carries the resolver and the `log_line_prefix` together.
+
 Resolution order for a token (`parse_timestamp_with_tz`):
 
 1. **Numeric** offset (`+HH`, `±HHMM`, `±HH:MM`) → used directly, config ignored.
