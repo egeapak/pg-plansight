@@ -87,6 +87,50 @@ fn decompressing_reader(file: File, compression: Compression) -> Box<dyn BufRead
 }
 
 #[cfg(feature = "file-io")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    None,
+    Gzip,
+    Bzip2,
+}
+
+/// Read the compression from the first bytes, and leave `file` at its start.
+#[cfg(feature = "file-io")]
+fn detect_compression(file: &mut File) -> std::io::Result<Compression> {
+    let mut magic_bytes = [0u8; 3];
+    file.seek(SeekFrom::Start(0))?;
+    let compression = match file.read_exact(&mut magic_bytes) {
+        Ok(()) if magic_bytes[..2] == magic_number::GZIP => Compression::Gzip,
+        Ok(()) if magic_bytes == magic_number::BZIP2 => Compression::Bzip2,
+        _ => Compression::None,
+    };
+    file.seek(SeekFrom::Start(0))?;
+    Ok(compression)
+}
+
+/// Read a whole file from its start, decompressed.
+#[cfg(feature = "file-io")]
+fn decompressing_reader(file: File, compression: Compression) -> Box<dyn BufRead> {
+    // Multi* decoders handle concatenated members (cat a.gz b.gz, pigz,
+    // bgzip); the single-member decoders silently stop at the first
+    // member boundary. Cap decompressed output to defend against
+    // decompression bombs: a tiny compressed file can otherwise expand
+    // without bound.
+    const BUFFER: usize = 64 * 1024;
+    match compression {
+        Compression::None => Box::new(BufReader::with_capacity(BUFFER, file)),
+        Compression::Gzip => Box::new(BufReader::with_capacity(
+            BUFFER,
+            MultiGzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES),
+        )),
+        Compression::Bzip2 => Box::new(BufReader::with_capacity(
+            BUFFER,
+            MultiBzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES),
+        )),
+    }
+}
+
+#[cfg(feature = "file-io")]
 mod magic_number {
     pub const GZIP: [u8; 2] = [0x1f, 0x8b];
     pub const BZIP2: [u8; 3] = [0x42, 0x5a, 0x68]; // "BZh"

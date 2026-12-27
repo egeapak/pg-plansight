@@ -54,7 +54,8 @@ pub struct PlanActuals {
     pub actual_time_ms: Option<f64>,
     /// Actual number of rows returned
     pub actual_rows: Option<u64>,
-    /// Number of times this node was executed
+    /// Number of times this node was executed. It is `Some(0)`, with zero time and rows,
+    /// for a node that never ran in an executed plan.
     pub actual_loops: Option<u32>,
 }
 
@@ -1423,6 +1424,13 @@ impl PlanParser {
                 actual_loops: captures.name("loops").and_then(|m| m.as_str().parse().ok()),
             };
             node.set_actuals(actuals);
+        } else if line.trim_end().ends_with("(never executed)") {
+            // The same values that JSON output has for such a node.
+            node.set_actuals(PlanActuals {
+                actual_time_ms: Some(0.0),
+                actual_rows: Some(0),
+                actual_loops: Some(0),
+            });
         }
 
         Ok(node)

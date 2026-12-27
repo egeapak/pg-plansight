@@ -312,11 +312,14 @@ impl<'a> FeatureExtractor<'a> {
                 if let Some(act_rows_per_loop) = actuals.actual_rows {
                     let total_act = (act_rows_per_loop as f64) * loops;
                     f[RankerFeature::LogActualRows as usize] = f64_to_nonneg_f32(total_act).ln_1p();
-                    let a = (act_rows_per_loop as f64).max(1.0);
-                    let e = est_rows.max(1.0);
-                    let q = (a / e).max(e / a).max(1.0);
-                    f[RankerFeature::LogQError as usize] =
-                        f64_to_nonneg_f32(q.ln()).clamp(0.0, 20.0);
+                    // A node that never ran does not show whether its estimate was wrong.
+                    if loops > 0.0 {
+                        let a = (act_rows_per_loop as f64).max(1.0);
+                        let e = est_rows.max(1.0);
+                        let q = (a / e).max(e / a).max(1.0);
+                        f[RankerFeature::LogQError as usize] =
+                            f64_to_nonneg_f32(q.ln()).clamp(0.0, 20.0);
+                    }
                 }
             }
 
