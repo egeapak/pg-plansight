@@ -157,12 +157,16 @@ impl PlanEntry {
 
     /// Normalize the query and build the plan tree.
     pub fn into_query_plan(self) -> ParseResult<QueryPlan> {
-        self.build(None)
+        self.build(None, None)
     }
 
-    /// Build the plan tree. `normalized_query` is the normalized query text, if
-    /// the caller has it.
-    pub(crate) fn build(self, normalized_query: Option<String>) -> ParseResult<QueryPlan> {
+    /// Build the plan tree. The caller passes the forms of the query text that it
+    /// already has, so that they are not computed again.
+    pub(crate) fn build(
+        self,
+        normalized_query: Option<String>,
+        formatted_query: Option<String>,
+    ) -> ParseResult<QueryPlan> {
         let raw = match self.0 {
             Entry::Raw(raw) => raw,
             Entry::Built(plan) => return Ok(*plan),
@@ -182,7 +186,7 @@ impl PlanEntry {
             database: raw.database,
             timestamp: raw.timestamp,
             duration_ms: raw.duration_ms,
-            formatted_query: format_sql_query(&raw.query_text),
+            formatted_query: formatted_query.unwrap_or_else(|| format_sql_query(&raw.query_text)),
             normalized_query,
             query_text: raw.query_text,
             source,
