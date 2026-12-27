@@ -251,7 +251,7 @@ fn starts_condition(before: Before) -> bool {
             | Keyword::USING
             | Keyword::WHEN => false,
             // `AT TIME ZONE on`, but `JOIN zone ON ...`
-            Keyword::ZONE => before.in_table || is_name_position(before.second_last),
+            Keyword::ZONE => before.in_table || is_name_position(before),
             // Operators, but also names: `JOIN member ON ...`, `a = b.x AND c = match`.
             Keyword::DIV
             | Keyword::MATCH
@@ -259,9 +259,9 @@ fn starts_condition(before: Before) -> bool {
             | Keyword::OF
             | Keyword::REGEXP
             | Keyword::RLIKE
-            | Keyword::XOR => is_name_position(before.second_last),
+            | Keyword::XOR => is_name_position(before),
             // `t SAMPLE on`, but `JOIN sample ON ...`
-            Keyword::SAMPLE if before.in_table => is_name_position(before.second_last),
+            Keyword::SAMPLE if before.in_table => is_name_position(before),
             // Any other keyword can name a table or a column, or end an expression.
             _ => keyword(before.second_last) != Some(Keyword::TABLESAMPLE),
         },
@@ -269,12 +269,17 @@ fn starts_condition(before: Before) -> bool {
     }
 }
 
-/// Whether a word after `token` must be a table or a value, not an operator.
-fn is_name_position(token: Option<&Token>) -> bool {
-    matches!(
-        token,
-        Some(Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq)
-    ) || matches!(keyword(token), Some(Keyword::JOIN | Keyword::AS))
+/// Whether the last word before the `ON`/`USING` is a table or a value, not an operator.
+fn is_name_position(before: Before) -> bool {
+    match before.second_last {
+        Some(Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq) => true,
+        token => match keyword(token) {
+            Some(Keyword::JOIN) => true,
+            // In a condition, `as` is a column: `ON as xor on`.
+            Some(Keyword::AS) => before.in_table,
+            _ => false,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +392,23 @@ mod tests {
                 error.to_string().contains("joins without a condition"),
                 "{link}: {error}"
             );
+        }
+        for word in ["xor", "regexp", "rlike"] {
+            for condition in [
+                format!("as {word} on"),
+                format!("a = as {word} on"),
+                format!("x.as {word} on"),
+                format!("t.a = 1 AND as {word} on"),
+                format!("as {word} using"),
+            ] {
+                let joins = format!(" JOIN t JOIN t ON {condition}").repeat(20);
+                assert!(!accepted(&format!("SELECT * FROM t{joins}")), "{condition}");
+            }
+            let sql = format!(
+                "SELECT * FROM t{}",
+                block(&format!("{word} as {word} on")).repeat(2)
+            );
+            assert!(!accepted(&sql), "{word}");
         }
         for table in [
             "t TABLESAMPLE on",
