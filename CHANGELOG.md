@@ -40,7 +40,7 @@ comparison link at the bottom of this file when you promote a section.
 - `--log-timezone CST=+08:00` in the CLI, and `log_parsing.log_timezone` in the exporter, set
   the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
   Time and `IST` always India, so times from other zones were wrong by hours. An offset other
-  than `+00:00` for `UTC` or `GMT` gives a warning. (#107, #114)
+  than `+00:00` for `UTC` or `GMT` gives a warning. (#107, #114, #115)
 
 ### Changed
 
@@ -69,6 +69,14 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
+- **Drift detection sees a switch to another table or index as a plan change** (`plan_flip`).
+  Before, only the node types and the tree shape counted. Stored drift models keep their
+  training after the upgrade and learn the usual plan again from the next execution. An
+  older version cannot read a model that this version saved, and starts that model again.
+  A query that reads another partition on each run can report plan changes more often. (#111)
+- `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
+  in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. In
+  bundles, the plan hash of such plans changes once. (#111)
 - The regression analysis of a query with many executions is much faster: 30,000 executions
   take 14 ms, before 3.9 s. The results are the same. (#110)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
@@ -122,7 +130,7 @@ comparison link at the bottom of this file when you promote a section.
 - Error messages of the CLI include the cause. (#87)
 - The complexity score, the metadata and the Insights tab show the tables, joins and conditions
   of `INSERT`, `UPDATE` and `DELETE`. Before, they showed 0 tables and a score of 0. The
-  summary names plans such as `Update` instead of `Unknown`. (#108)
+  summary names plans such as `Update` instead of `Unknown`. (#108, #115)
 - **One query group per statement on PostgreSQL 16 and later.** The parser added
   the `Query Parameters:` line to the query text, so each set of parameter values
   became its own group. The new group has a different fingerprint, so it does not
