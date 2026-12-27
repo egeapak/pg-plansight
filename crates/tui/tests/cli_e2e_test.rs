@@ -191,7 +191,7 @@ fn log_timezone_sets_the_meaning_of_an_abbreviation() {
 
     // `GMT=+00:00` in the documented example is correct, `UTC=+03:00` rarely is.
     let output = run(&["--log-timezone", "GMT=+00:00,IST=+01:00"]);
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("shifted"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("times marked"));
     let output = run(&["--log-timezone", "UTC=+03:00"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("times marked UTC"));
