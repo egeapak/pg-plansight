@@ -229,7 +229,6 @@ fn starts_condition(before: Before) -> bool {
             | Keyword::CASE
             | Keyword::COLLATE
             | Keyword::DISTINCT
-            | Keyword::DIV
             | Keyword::ELSE
             | Keyword::FROM
             | Keyword::ILIKE
@@ -239,33 +238,43 @@ fn starts_condition(before: Before) -> bool {
             | Keyword::JOIN
             | Keyword::LATERAL
             | Keyword::LIKE
-            | Keyword::MATCH
-            | Keyword::MEMBER
             | Keyword::NOT
-            | Keyword::OF
             | Keyword::OFFSET
             | Keyword::ON
             | Keyword::ONLY
             | Keyword::OR
             | Keyword::OVERLAPS
-            | Keyword::REGEXP
-            | Keyword::RLIKE
             | Keyword::SOME
             | Keyword::TABLESAMPLE
             | Keyword::THEN
             | Keyword::TO
             | Keyword::USING
-            | Keyword::WHEN
-            | Keyword::XOR => false,
-            // Also a table: `JOIN zone ON ...`.
-            Keyword::ZONE => before.in_table,
-            // `t SAMPLE on`, `t TABLESAMPLE BERNOULLI on`
-            Keyword::SAMPLE if before.in_table => false,
+            | Keyword::WHEN => false,
+            // `AT TIME ZONE on`, but `JOIN zone ON ...`
+            Keyword::ZONE => before.in_table || is_name_position(before.second_last),
+            // Operators, but also names: `JOIN member ON ...`, `a = b.x AND c = match`.
+            Keyword::DIV
+            | Keyword::MATCH
+            | Keyword::MEMBER
+            | Keyword::OF
+            | Keyword::REGEXP
+            | Keyword::RLIKE
+            | Keyword::XOR => is_name_position(before.second_last),
+            // `t SAMPLE on`, but `JOIN sample ON ...`
+            Keyword::SAMPLE if before.in_table => is_name_position(before.second_last),
             // Any other keyword can name a table or a column, or end an expression.
             _ => keyword(before.second_last) != Some(Keyword::TABLESAMPLE),
         },
         _ => false,
     }
+}
+
+/// Whether a word after `token` must be a table or a value, not an operator.
+fn is_name_position(token: Option<&Token>) -> bool {
+    matches!(
+        token,
+        Some(Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq)
+    ) || matches!(keyword(token), Some(Keyword::JOIN | Keyword::AS))
 }
 
 #[cfg(test)]
@@ -409,6 +418,9 @@ mod tests {
             " JOIN escape ON escape.a = 1",
             " JOIN s.type AS by ON by.type = t.type",
             " JOIN u date ON date.a = $1",
+            " JOIN member ON member.a = t.a",
+            " JOIN sample ON sample.a = t.a",
+            " JOIN u AS match ON match.a = t.a",
         ] {
             let sql = format!("SELECT * FROM t{}", join.repeat(MAX_JOINS));
             assert!(accepted(&sql), "{join}");
@@ -437,6 +449,9 @@ mod tests {
             "a - INTERVAL '1' HOUR",
             "b::interval day to second",
             "CURRENT_SCHEMA",
+            "zone",
+            "member",
+            "match",
         ] {
             let sql = format!(
                 "SELECT * FROM t{}",
