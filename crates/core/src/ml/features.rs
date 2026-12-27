@@ -169,7 +169,11 @@ pub fn extract_features_from_parts(
 }
 
 /// Compute a deterministic structural hash of a plan's operator topology (node types,
-/// scan/join kinds, and tree shape), ignoring costs, row counts, and timings.
+/// scan/join kinds, table and index names, and tree shape), ignoring costs, row counts,
+/// and timings.
+///
+/// Stored drift models hold this hash. When you change what it covers, raise the format
+/// version in `codec.rs`, so that old models drop the old hash.
 pub fn compute_plan_topology_hash(plan: &ParsedPlan) -> u64 {
     let mut hasher = Xxh3::new();
     hash_node_topology(&plan.root, &mut hasher);
@@ -205,8 +209,34 @@ fn hash_node_topology(node: &PlanNode, hasher: &mut Xxh3) {
         }
     };
     hasher.update(&[tag, node.children.len().min(255) as u8]);
+    let (table, index) = match &node.node_type {
+        NodeType::Scan(scan) => scan_target(scan),
+        _ => (None, None),
+    };
+    // The marker and the length keep `table a, index b` apart from `table ab`.
+    for (marker, name) in [(b'@', table), (b'#', index)] {
+        if let Some(name) = name {
+            hasher.update(&[marker]);
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+        }
+    }
     for child in &node.children {
         hash_node_topology(child, hasher);
+    }
+}
+
+/// The table and the index that a scan reads. The schema is left out, because text output
+/// has it only with `VERBOSE`.
+fn scan_target(scan: &ScanType) -> (Option<&str>, Option<&str>) {
+    match scan {
+        ScanType::SeqScan { table }
+        | ScanType::BitmapHeapScan { table, .. }
+        | ScanType::ParallelBitmapHeapScan { table, .. } => (Some(&table.name), None),
+        ScanType::IndexScan { table, index, .. } => {
+            (Some(&table.name), index.as_ref().map(|i| i.name.as_str()))
+        }
+        ScanType::BitmapIndexScan { index } => (None, index.as_ref().map(|i| i.name.as_str())),
     }
 }
 
