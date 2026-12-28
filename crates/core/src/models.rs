@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -142,9 +143,10 @@ pub struct JsonPlanNode {
     #[serde(rename = "Plans")]
     pub plans: Option<Vec<JsonPlanNode>>,
 
-    // All other properties (Index Cond, Filter, etc.)
+    // All other properties (Index Cond, Filter, etc.), in the order of the
+    // document, so that the plan tree shows them the same way on every run.
     #[serde(flatten)]
-    pub properties: HashMap<String, serde_json::Value>,
+    pub properties: IndexMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

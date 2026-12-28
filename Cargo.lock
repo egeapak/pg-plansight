@@ -3156,6 +3156,7 @@ dependencies = [
  "flate2",
  "hashbrown 0.17.2",
  "hostname",
+ "indexmap 2.14.2",
  "memchr",
  "once_cell",
  "rayon",
