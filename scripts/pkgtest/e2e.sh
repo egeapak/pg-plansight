@@ -138,7 +138,9 @@ exporter_pid=$!
 # fingerprint, so the two ids cannot be joined. The probe is the one series whose
 # count is exactly $WORKLOAD (every other statement ran a different number of
 # times); require that to be unambiguous and to match the duration histogram too.
-probe_series() { grep '^pg_plansight_query_executions_total' /tmp/exp/metrics.txt | awk -v w=$WORKLOAD '$NF==w' ; }
+# Background worker statements have no database in the log (label "unknown") and
+# can also reach that count by chance, depending on the time the test takes.
+probe_series() { grep '^pg_plansight_query_executions_total' /tmp/exp/metrics.txt | grep -v 'database="unknown"' | awk -v w=$WORKLOAD '$NF==w' ; }
 for _ in $(seq 1 40); do
     curl -fs http://127.0.0.1:19090/metrics >/tmp/exp/metrics.txt 2>/dev/null && [ "$(probe_series | wc -l)" -eq 1 ] && break
     sleep 1
