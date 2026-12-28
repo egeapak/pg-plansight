@@ -67,7 +67,7 @@ cluster.
 sudo dpkg -i postgresql-16-plansight_<version>-1_amd64.deb
 # RHEL/Rocky/Alma with PGDG (installs under /usr/pgsql-16, not the distro
 # postgresql's /usr/lib64/pgsql):
-sudo rpm -Uvh plansight_16-<version>-1.x86_64.rpm
+sudo dnf install ./plansight_16-<version>-1.x86_64.rpm
 ```
 
 Then enable it. First look at the libraries that are already preloaded:

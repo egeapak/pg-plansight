@@ -238,7 +238,7 @@ image with the extension baked in (handy for trying it), see
 
 **Or build a deb/rpm to ship to a server** — `just ext-package 16` produces
 versioned packages (`postgresql-16-plansight_<version>-1_<arch>.deb` /
-`plansight_16-<version>-1.<arch>.rpm`) you copy and `dpkg -i` / `rpm -Uvh`. See
+`plansight_16-<version>-1.<arch>.rpm`) you copy and `dpkg -i` / `dnf install`. See
 [PACKAGING.md](PACKAGING.md) (including cross-arch and how updates work).
 
 ### Enable

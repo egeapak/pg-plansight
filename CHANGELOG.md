@@ -29,12 +29,15 @@ that stayed in redacted files. It reads logs several times faster.
   "Upgrading the extension" below.
 - **Extension:** update soon if you use it. In 0.2.0, any role could restart the server with
   one long SQL statement, and `hook` mode made parallel queries fail.
+- **Extension:** in 0.2.0, `hook` mode captured nothing when `pg_stat_statements` or an
+  active `auto_explain` was listed before `pg_plansight` in `shared_preload_libraries`. After
+  the upgrade it captures, so its load starts then. See "Fixed".
 - **Exporter:** the scan type, join type and plan cost metrics now count executions and not
   poll cycles, so their values go up. Check your alerts and dashboards.
-- **Redacted files:** `--redact` in 0.2.0 left some literal values and the database names in
-  the file. Check the redacted files that you shared.
+- **Redacted files:** `--redact` in 0.2.0 left some literal values, and with `%d` in
+  `log_line_prefix` the database names, in the file. Check the redacted files that you shared.
 - **Fingerprints:** some queries get a new fingerprint, so their history starts again. The
-  entries under "Changed" and "Fixed" name the affected statements.
+  entries under "Changed", "Fixed" and "Security" name the affected statements.
 
 ### Added
 
@@ -150,6 +153,13 @@ that stayed in redacted files. It reads logs several times faster.
 
 - Extension `hook` mode no longer makes parallel queries fail with
   `could not find key ... in shm TOC`. (#83)
+- **Extension `hook` mode captures queries in every load order.** Before, it captured nothing
+  when `pg_stat_statements` or an active `auto_explain` was listed before `pg_plansight` in
+  `shared_preload_libraries`, and `plansight_check()` reported only the `auto_explain` case.
+  The code `hook.auto_explain_first` of `plansight_check()` is removed. (#126)
+- `pg_stat_statements` counts buffers and WAL again when it is listed after `pg_plansight`.
+  Before, these columns stayed at 0 for the queries that the extension captured on
+  PostgreSQL 12 to 18. (#126)
 - The extension's background worker no longer restarts the server again and again when a log
   entry crashes it: it skips that entry. An SQL error no longer ends the worker, and it reads
   at most 8 MiB of the log at a time. (#92)

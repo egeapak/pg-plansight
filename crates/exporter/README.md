@@ -34,7 +34,7 @@ cargo build --release --features "prometheus,opentelemetry"
 dpkg -i pg-plansight-exporter_*.deb
 
 # RHEL/CentOS/Fedora
-rpm -i pg-plansight-exporter-*.rpm
+dnf install ./pg-plansight-exporter-*.rpm
 ```
 
 ## Configuration

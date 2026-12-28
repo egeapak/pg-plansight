@@ -1054,51 +1054,16 @@ fn plansight_check() -> TableIterator<
                      is promoted."
                 );
             }
-            // Co-loading auto_explain ahead of pg_plansight silently disables
-            // hook capture: auto_explain's ExecutorStart allocates
-            // queryDesc->totaltime first, so we never take ownership of the
-            // instrumentation and never record a sample. There is no error and
-            // no warning at runtime — capture just returns nothing — so surface
-            // it here. Preload order is what matters, not mere co-existence.
             if auto_explain_loaded
                 && get("auto_explain.log_min_duration").is_some_and(|v| v.trim() != "-1")
             {
-                let position_of = |needle: &str| {
-                    preload_list
-                        .split(',')
-                        .map(normalize_preload_entry)
-                        .position(|entry| entry == needle)
-                };
-                // Only an explicit "auto_explain before pg_plansight" ordering
-                // is a problem; anything else (either absent from the list) is
-                // reported as informational rather than an error.
-                let ours_first = match (position_of("pg_plansight"), position_of("auto_explain")) {
-                    (Some(us), Some(them)) => us < them,
-                    _ => true,
-                };
-
-                if !ours_first {
-                    add!(
-                        "error",
-                        "hook.auto_explain_first",
-                        "hook",
-                        "auto_explain is preloaded BEFORE pg_plansight and is actively \
-                         instrumenting queries (auto_explain.log_min_duration >= 0). It \
-                         claims queryDesc->totaltime first, so hook mode captures nothing \
-                         at all. Reorder shared_preload_libraries to list pg_plansight \
-                         before auto_explain and restart, or set \
-                         auto_explain.log_min_duration = -1."
-                    );
-                } else {
-                    add!(
-                        "info",
-                        "hook.auto_explain_also",
-                        "hook",
-                        "auto_explain is also active. pg_plansight is preloaded first so \
-                         hook capture works, but both are instrumenting every matching \
-                         execution — consider disabling one to halve the overhead."
-                    );
-                }
+                add!(
+                    "info",
+                    "hook.auto_explain_also",
+                    "hook",
+                    "auto_explain is also active. Both extensions instrument every \
+                     matching execution — consider disabling one to halve the overhead."
+                );
             }
             if GUC_SYNCHRONOUS.get() {
                 add!(
@@ -1813,8 +1778,8 @@ mod tests {
     fn hook_captures_interleaved_cursors() {
         // Cursor portals pair ExecutorStart (DECLARE) with ExecutorEnd (CLOSE)
         // in arbitrary order. With LIFO bookkeeping, closing c1 before c2
-        // consumed c2's entry, losing captures and misattributing
-        // instrumentation ownership; the QueryDesc-keyed map pairs correctly.
+        // consumed c2's entry, losing captures and using the
+        // wrong decision; the QueryDesc-keyed map pairs correctly.
         Spi::run("SET plansight.capture_mode = 'hook'").unwrap();
         // Pin the sample rate: the default is < 1.0, so leaving it unset
         // makes any capture assertion below randomly flaky.

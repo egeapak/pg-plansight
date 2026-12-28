@@ -68,8 +68,7 @@ double-counting one execution from two sources):
 ### `hook` mode
 
 ```ini
-# postgresql.conf. Keep the libraries that are already listed, and put
-# pg_plansight before auto_explain.
+# postgresql.conf. Keep the libraries that are already listed.
 shared_preload_libraries = 'pg_plansight'
 plansight.capture_mode = 'hook'
 plansight.database = 'myapp'      # default 'postgres'; the database your application uses
