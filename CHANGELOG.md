@@ -156,10 +156,10 @@ that stayed in redacted files. It reads logs several times faster.
 - **Extension `hook` mode captures queries in every load order.** Before, it captured nothing
   when `pg_stat_statements` or an active `auto_explain` was listed before `pg_plansight` in
   `shared_preload_libraries`, and `plansight_check()` reported only the `auto_explain` case.
-  The code `hook.auto_explain_first` of `plansight_check()` is removed. (@PR@)
+  The code `hook.auto_explain_first` of `plansight_check()` is removed. (#126)
 - `pg_stat_statements` counts buffers and WAL again when it is listed after `pg_plansight`.
   Before, these columns stayed at 0 for the queries that the extension captured on
-  PostgreSQL 12 to 18. (@PR@)
+  PostgreSQL 12 to 18. (#126)
 - The extension's background worker no longer restarts the server again and again when a log
   entry crashes it: it skips that entry. An SQL error no longer ends the worker, and it reads
   at most 8 MiB of the log at a time. (#92)
