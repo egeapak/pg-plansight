@@ -460,9 +460,14 @@ When modifying package metadata:
    the extension's declared glibc floor. Both run in the release workflow, but finding out locally is
    cheaper than finding out from a tag.
 5. **Commit changes**: `git commit -m "chore(release): X.Y.Z"`
-6. **Create tag**: `git tag -a vX.Y.Z -m "Release vX.Y.Z"`
-7. **Push tag**: `git push origin vX.Y.Z`
-8. **GitHub Actions** will build, install-test on x86_64 and arm64, and publish
+6. **Test the packages and the signing** (optional): push a candidate tag such as
+   `vX.Y.Z-rc.1`. It runs the full release workflow, with the crate versions at `X.Y.Z`,
+   and creates a draft release that only maintainers can see. The signing record in the
+   public Sigstore log is permanent. Afterwards delete the draft and the tag. To test only
+   the packages, run the "Release Packages" workflow by hand.
+7. **Create tag**: `git tag -a vX.Y.Z -m "Release vX.Y.Z"`
+8. **Push tag**: `git push origin vX.Y.Z`
+9. **GitHub Actions** will build, install-test on x86_64 and arm64, and publish
    the release. The `verify` job runs fmt, clippy, tests and `cargo-deny`, so a
    RUSTSEC advisory published since the last push to master blocks the tag.
 
@@ -474,7 +479,7 @@ Each release includes:
 - Source code archives
 - Checksums (`SHA256SUMS`)
 - Signed build provenance for every package (see Supply chain below)
-- Release notes
+- Release notes, which `scripts/release-notes.sh` copies from the CHANGELOG section
 
 ## Resources
 
