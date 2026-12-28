@@ -28,7 +28,8 @@ fi
 
 # ---------------------------------------------------------------- cluster
 step "start PostgreSQL $PG with the extension preloaded and auto_explain logging"
-start_cluster 'pg_plansight,auto_explain,pg_stat_statements' && pass "cluster starts with the module preloaded" || { fail "cluster start"; cat "$PGLOGDIR/ctl.log"; exit 1; }
+# One library before the extension and one after it: they share the query timer.
+start_cluster 'pg_stat_statements,pg_plansight,auto_explain' && pass "cluster starts with the module preloaded" || { fail "cluster start"; cat "$PGLOGDIR/ctl.log"; exit 1; }
 
 # ---------------------------------------------------------------- extension
 step "extension: create, check"
@@ -58,6 +59,8 @@ check "plansight_format() pretty-prints SQL" sh -c "[ -n \"\$(su postgres -c \"$
 check "plansight_capture_stats() reports hook mode" sh -c "$(declare -f sql); PGBIN=$PGBIN; sql 'SELECT * FROM plansight_capture_stats()' | grep -q '^hook|'"
 sql "CREATE EXTENSION pg_stat_statements" >/dev/null && pass "pg_stat_statements created alongside" || fail "pg_stat_statements"
 check "plansight_pgss_view() creates the join view" test "$(sql "SELECT plansight_pgss_view()")" = t
+pgss_hits="$(sql "SELECT coalesce(sum(shared_blks_hit + shared_blks_read),0) FROM pg_stat_statements WHERE query ILIKE 'select count(*)%e2e_t%'")"
+[ "${pgss_hits:-0}" -gt 0 ] && pass "pg_stat_statements still counts buffers next to the extension" || fail "pg_stat_statements buffers = '$pgss_hits'"
 check "plansight.statements_with_pgss is selectable" sql "SELECT count(*) FROM plansight.statements_with_pgss"
 sql "CREATE ROLE e2e_plain LOGIN" >/dev/null
 as_plain() { su postgres -c "$PGBIN/psql -X -At -d postgres -U e2e_plain -c \"$1\"" 2>&1; }
@@ -187,10 +190,10 @@ step "agreement across extension, CLI and exporter"
 step "extension: install-time configuration check"
 su postgres -c "$PGBIN/psql -X -At -d postgres -c 'CREATE DATABASE elsewhere'" >/dev/null
 out="$(su postgres -c "$PGBIN/psql -X -At -d elsewhere -c 'CREATE EXTENSION pg_plansight'" 2>&1)"
-grep -q "configuration errors" <<<"$out" && grep -q "plansight.database" <<<"$out" \
-    && pass "CREATE EXTENSION fails when capture is on but plansight.database points elsewhere" \
-    || fail "install-time check did not reject a mismatched plansight.database: $out"
-check "the failed install left no extension behind" test "$(su postgres -c "$PGBIN/psql -X -At -d elsewhere -c \"SELECT count(*) FROM pg_extension WHERE extname='pg_plansight'\"")" = 0
+grep -q "WARNING:  pg_plansight: database:" <<<"$out" \
+    && pass "CREATE EXTENSION warns when capture is on but plansight.database points elsewhere" \
+    || fail "install-time check did not warn about a mismatched plansight.database: $out"
+check "the extension is created despite the warning" test "$(su postgres -c "$PGBIN/psql -X -At -d elsewhere -c \"SELECT count(*) FROM pg_extension WHERE extname='pg_plansight'\"")" = 1
 su postgres -c "$PGBIN/psql -X -At -d postgres -c 'DROP DATABASE elsewhere'" >/dev/null
 
 step "extension: reset, drop, uninstall"

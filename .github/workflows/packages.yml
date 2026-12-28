@@ -32,6 +32,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Fail here and not after the builds and the signing.
+      - name: Release notes exist for the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: scripts/release-notes.sh "$GITHUB_REF_NAME" > /dev/null
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -775,10 +780,8 @@ jobs:
           # Install packages. This must NOT be `|| true`: swallowing the exit
           # code is what hid the fact that the RPM's maintainer scriptlets were
           # never wired into [package.metadata.generate-rpm] at all.
-          for rpm in packages/*.rpm; do
-            echo "Installing $rpm..."
-            rpm -i "$rpm"
-          done
+          # dnf, as documented: rpm 6 (Fedora) refuses a package without a signature.
+          dnf install -y ./packages/*.rpm
 
           # Test binaries
           echo "Testing installed binaries..."
@@ -830,7 +833,8 @@ jobs:
           EOF
 
           # --force so the scriptlets re-run for the version already installed.
-          rpm -U --force packages/pg-plansight-exporter*.rpm
+          # --nosignature: see the install step above.
+          rpm -U --force --nosignature packages/pg-plansight-exporter*.rpm
 
           echo "--- config after reinstall ---"
           cat /etc/pg-plansight-exporter/config.toml
@@ -921,7 +925,7 @@ jobs:
           echo "### RHEL/Fedora/CentOS:" >> $GITHUB_STEP_SUMMARY
           echo '```bash' >> $GITHUB_STEP_SUMMARY
           echo 'wget <rpm-package-url>' >> $GITHUB_STEP_SUMMARY
-          echo 'sudo rpm -i pg-plansight*.rpm' >> $GITHUB_STEP_SUMMARY
+          echo 'sudo dnf install ./pg-plansight*.rpm' >> $GITHUB_STEP_SUMMARY
           echo '# or' >> $GITHUB_STEP_SUMMARY
           echo 'sudo dnf install pg-plansight*.rpm' >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY

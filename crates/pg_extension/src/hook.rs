@@ -7,13 +7,13 @@
 //! inline for deterministic tests.
 //!
 //! Capture is best-effort and isolated:
-//! - **Sampling & ownership:** `sample_rate` is decided in `ExecutorStart`,
-//!   *before* timing instrumentation is requested, so unsampled queries pay
-//!   nothing. The decision (and whether *we* allocated the query's `totaltime`)
+//! - **Sampling:** `sample_rate` is decided in `ExecutorStart`, *before* timing
+//!   instrumentation is requested, so unsampled queries pay nothing. The decision
 //!   is recorded per QueryDesc (keyed, so interleaved cursor portals pair
-//!   correctly) and consumed at `ExecutorEnd`, so we only ever finalize
-//!   instrumentation we own — never another extension's (e.g. auto_explain
-//!   co-loaded).
+//!   correctly) and consumed at `ExecutorEnd`.
+//! - **Shared timer:** the whole-query timer is shared with other extensions, such
+//!   as pg_stat_statements and auto_explain, whatever the preload order is. Every
+//!   extension may call `InstrEndLoop` on it.
 //! - **Top-level only:** queries nested in functions/triggers are skipped by
 //!   default (like pg_stat_statements); `track_nested` opts in. Nesting is
 //!   tracked around ExecutorRun/Finish (pg_stat_statements-style) rather than
@@ -121,7 +121,7 @@ thread_local! {
     /// rather than a LIFO stack: cursor portals pair Start/End in arbitrary
     /// order (`DECLARE c1; DECLARE c2; CLOSE c1; CLOSE c2` is FIFO), and a
     /// plain stack mispairs the entries — losing captures and attributing
-    /// instrumentation ownership to the wrong query.
+    /// a sampling decision to the wrong query.
     static SAMPLE_MAP: RefCell<Vec<(usize, SampleEntry)>> = const { RefCell::new(Vec::new()) };
     /// Length of the last rendered plan, to pre-size the next render's StringInfo
     /// in one shot (avoids repalloc/memcpy doubling mid-render for large plans).
@@ -160,8 +160,7 @@ unsafe extern "C-unwind" fn xact_callback(
 }
 
 /// Per-in-flight-query state captured at ExecutorStart and consumed at End.
-/// An entry exists only for queries whose `totaltime` instrumentation we
-/// allocated (i.e. we own them).
+/// An entry exists only for queries that will be captured.
 #[derive(Clone, Copy)]
 struct SampleEntry {
     /// `track_io` as read at ExecutorStart — reused at render so a mid-query GUC
@@ -203,9 +202,8 @@ impl Drop for ActiveSnapshotGuard {
     }
 }
 
-/// `InstrAlloc` takes 2 args in PG12/13, 3 args (`async_mode`) in PG14–18,
-/// and 1 arg (`instrument_options`) in PG19+ (where per-node instrumentation
-/// split into `InstrAllocNode`).
+/// `InstrAlloc` takes 2 args in PG12/13 and 3 args (`async_mode`) in PG14–18.
+/// From PG19 on, PostgreSQL makes the allocation itself: see `ensure_query_timer`.
 #[cfg(any(feature = "pg12", feature = "pg13"))]
 unsafe fn instr_alloc(n: i32, opts: i32) -> *mut pg_sys::Instrumentation {
     pg_sys::InstrAlloc(n, opts)
@@ -214,40 +212,42 @@ unsafe fn instr_alloc(n: i32, opts: i32) -> *mut pg_sys::Instrumentation {
 unsafe fn instr_alloc(n: i32, opts: i32) -> *mut pg_sys::Instrumentation {
     pg_sys::InstrAlloc(n, opts, false)
 }
-#[cfg(feature = "pg19")]
-unsafe fn instr_alloc(_n: i32, opts: i32) -> *mut pg_sys::Instrumentation {
-    pg_sys::InstrAlloc(opts)
-}
 
 #[cfg(feature = "pg19")]
 extern "C" {
     fn plansight_query_instr_ms(query_desc: *const pg_sys::QueryDesc) -> f64;
 }
 
-/// Allocate whole-query timer instrumentation if no other extension already did.
-/// Returns `true` when we allocated it (and therefore own capture at ExecutorEnd).
+/// Make sure that the query has a whole-query timer. Returns `false` when it has
+/// none, so the query cannot be captured.
+///
+/// Extensions share this timer: pg_stat_statements and auto_explain also use the
+/// one they find, and allocate it only when there is none. So the order in
+/// `shared_preload_libraries` does not matter.
+#[cfg(not(feature = "pg19"))]
 unsafe fn ensure_query_timer(qd: &mut pg_sys::QueryDesc) -> bool {
-    if qd.estate.is_null() {
-        return false;
+    if !qd.totaltime.is_null() {
+        return (*qd.totaltime).need_timer;
     }
-    #[cfg(not(feature = "pg19"))]
-    let slot = &mut qd.totaltime;
-    #[cfg(feature = "pg19")]
-    let slot = &mut qd.query_instr;
-
-    if !slot.is_null() {
+    if qd.estate.is_null() {
         return false;
     }
     let t = prof_start();
     let cxt = (*qd.estate).es_query_cxt;
     let old = pg_sys::MemoryContextSwitchTo(cxt);
-    // The whole-query timer is independent of per-node instrumentation,
-    // so always allocate it with a timer — the `min_duration_ms` gate
-    // needs total duration even when track_timing drops per-node timing.
-    *slot = instr_alloc(1, pg_sys::InstrumentOption::INSTRUMENT_TIMER as i32);
+    // INSTRUMENT_ALL, because an extension that starts after us uses this
+    // allocation, and pg_stat_statements reads buffer and WAL usage from it.
+    qd.totaltime = instr_alloc(1, pg_sys::InstrumentOption::INSTRUMENT_ALL as i32);
     pg_sys::MemoryContextSwitchTo(old);
     prof_add(&PROF_START_NS, t);
     true
+}
+
+/// PG19 allocates the timer in `standard_ExecutorStart` when an extension asked
+/// for it in `query_instr_options`, which `start_before` does.
+#[cfg(feature = "pg19")]
+unsafe fn ensure_query_timer(qd: &mut pg_sys::QueryDesc) -> bool {
+    !qd.query_instr.is_null()
 }
 
 /// Finalize and read whole-query duration in milliseconds, or `None` if no
@@ -476,6 +476,11 @@ unsafe extern "C-unwind" fn start_before(query_desc: *mut pg_sys::QueryDesc, efl
     if !want {
         return 0;
     }
+    // PG19 allocates the whole-query timer for the extensions that ask for it here.
+    #[cfg(feature = "pg19")]
+    {
+        (*query_desc).query_instr_options |= pg_sys::InstrumentOption::INSTRUMENT_TIMER as i32;
+    }
     let flag = |on: bool, bit: u32| if on { bit } else { 0 };
     WANT | flag(track_io, TRACK_IO)
         | flag(track_timing, TRACK_TIMING)
@@ -486,28 +491,19 @@ unsafe extern "C-unwind" fn start_before(query_desc: *mut pg_sys::QueryDesc, efl
 /// Runs after the plan is started: time the query and remember the decision.
 #[pg_guard]
 unsafe extern "C-unwind" fn start_after(query_desc: *mut pg_sys::QueryDesc, decision: u32) {
-    // standard_ExecutorStart instruments the plan nodes but does not allocate a
-    // whole-query Instrumentation; do it ourselves (as auto_explain does) so
-    // `totaltime` is finalized at ExecutorEnd. We own (and will capture) the
-    // query only if WE allocated it — never finalize instrumentation another
-    // extension (e.g. auto_explain) already allocated.
-    let mut we_own = false;
-    if decision & WANT != 0 && !query_desc.is_null() {
-        let qd = &mut *query_desc;
-        we_own = ensure_query_timer(qd);
-    }
+    let capture =
+        decision & WANT != 0 && !query_desc.is_null() && ensure_query_timer(&mut *query_desc);
     // Keying by QueryDesc address pairs Start/End correctly for interleaved
     // cursor portals (see SAMPLE_MAP). A fresh QueryDesc at a previously-seen
     // address means the old entry is stale (its query errored before
     // ExecutorEnd and the allocation was reused) — drop it unconditionally so
-    // it cannot shadow the new query, then record ours only when we own the
-    // instrumentation.
+    // it cannot shadow the new query, then record ours only when it is captured.
     SAMPLE_MAP.with(|s| {
         let mut map = s.borrow_mut();
         if let Some(stale) = map.iter().position(|(key, _)| *key == query_desc as usize) {
             map.swap_remove(stale);
         }
-        if we_own {
+        if capture {
             if map.len() >= SAMPLE_MAP_CAP {
                 // Bound leak accumulation without discarding all live state:
                 // evict the oldest single entry (most likely the stale one).
@@ -540,8 +536,8 @@ unsafe extern "C-unwind" fn end_before(query_desc: *mut pg_sys::QueryDesc) {
     }
 }
 
-/// Capture the just-finished query. Only called when we own its instrumentation
-/// (sampled + we allocated `totaltime`).
+/// Capture the just-finished query. Only called when it was sampled and has a
+/// whole-query timer.
 unsafe fn maybe_capture(
     query_desc: *mut pg_sys::QueryDesc,
     SampleEntry {

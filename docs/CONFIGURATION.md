@@ -160,8 +160,6 @@ Examples it catches:
 
 - `capture_mode` set but `pg_plansight` isn't in `shared_preload_libraries`
   (worker + hooks not running) — **error**.
-- `hook` mode with `auto_explain` preloaded *before* `pg_plansight`
-  (`hook.auto_explain_first`, silently disables hook capture) — **error**.
 - `log` mode without `auto_explain` loaded, or with `log_min_duration=-1`,
   `log_analyze=off`, or `log_format != text` — **error/warning**.
 - `log` mode with a `log_line_prefix` missing `%d` (every query is attributed to

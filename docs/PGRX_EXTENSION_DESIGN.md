@@ -170,8 +170,8 @@ and **regression detection** (runs off the `query_histogram` time series).
 
   **Hardening (post full-team review — see `PGRX_HARDENING_PLAN.md`):** the hook
   is top-level-only by default (executor-nesting depth, reset at transaction end;
-  `track_nested` opts in), records per-query sampling *ownership* so it only ever
-  finalizes instrumentation it allocated (safe to co-load with auto_explain),
+  `track_nested` opts in), shares the whole-query timer with auto_explain and
+  pg_stat_statements (any preload order works),
   skips bare `EXPLAIN` and aborting transactions, sets the re-entrancy guard on
   both paths, balances the active snapshot via RAII, and snapshots `track_io` at
   ExecutorStart. The worker isolates the analysis in `PgTryBuilder` (a malformed

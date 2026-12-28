@@ -422,8 +422,7 @@ Every check it performs:
 | `log` | warning | `auto_explain.log_analyze = off` | logged plans lack actual times |
 | `log` | warning | `auto_explain.log_format ≠ text` | plansight parses text plans |
 | `hook` | warning | `sample_rate = 0` | hook mode captures nothing |
-| `hook` | **error** | `hook` mode and `auto_explain` is preloaded *before* `pg_plansight` with `auto_explain.log_min_duration >= 0` (`hook.auto_explain_first`) | `auto_explain` claims `queryDesc->totaltime` first, silently disabling hook capture; list `pg_plansight` before `auto_explain` and restart, or set `auto_explain.log_min_duration = -1` |
-| `hook` | info | `hook` mode and `auto_explain` is also active after `pg_plansight` (`hook.auto_explain_also`) | both are instrumenting every matching execution; consider disabling one to halve the overhead |
+| `hook` | info | `hook` mode and `auto_explain` is also active (`hook.auto_explain_also`) | both are instrumenting every matching execution; consider disabling one to halve the overhead |
 | `hook` | warning | `synchronous = on` | inline hot-path UPSERT (tests/debug only) |
 | `hook` | info | `sample_rate` between 0 and 1 (`hook.sampled`) | calls, total times and histograms count only the sampled executions and are not scaled up |
 | `hook` | warning | the server is a standby (`hook.standby`) | hook mode captures nothing until the server is promoted |
