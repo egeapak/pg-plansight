@@ -83,11 +83,14 @@ else
         dnf -qy install "https://download.postgresql.org/pub/repos/yum/reporpms/EL-$major-$arch/pgdg-redhat-repo-latest.noarch.rpm" >/dev/null
         dnf -qy module disable postgresql >/dev/null 2>&1 || true
         if ! dnf -qy install "postgresql$PG-server" "postgresql$PG-contrib" >/dev/null; then
-            # PGDG's live yum repo drops EOL majors (PG12, and PG14 in December 2026);
-            # they remain in the archive as bare rpms without repodata.
+            # PGDG's live yum repo drops EOL majors (PG12, and PG14 in December 2026).
+            # The archive keeps them, under rhel-8 for PG12 and rhel-9.9 for PG14.
             echo "   PostgreSQL $PG is not in the live repo, trying the archive"
-            base="https://yum-archive.postgresql.org/$PG/redhat/rhel-$major-$arch"
-            ver="$(curl -fsSL "$base/" | grep -o "postgresql$PG-server-[0-9][^\"]*\.rpm" | sort -V | tail -1 | sed "s/postgresql$PG-server-//; s/\.rpm//")"
+            for release in "$major" "$VERSION_ID"; do
+                base="https://yum-archive.postgresql.org/$PG/redhat/rhel-$release-$arch"
+                ver="$(curl -fsSL "$base/" | grep -o "postgresql$PG-server-[0-9][^\"]*\.rpm" | sort -V | tail -1 | sed "s/postgresql$PG-server-//; s/\.rpm//")"
+                [ -n "$ver" ] && break
+            done
             dnf -qy install $(for n in "" -libs -server -contrib; do printf '%s ' "$base/postgresql$PG$n-$ver.rpm"; done) >/dev/null
         fi
     fi
