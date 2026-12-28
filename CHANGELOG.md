@@ -183,7 +183,7 @@ that stayed in redacted files. It reads logs several times faster.
   plans. So the scan analyzer no longer reports a large sequential scan for a node that
   never ran. Findings that use only the planner's estimates can still name such a node. (#118)
 - For JSON logs, the plan tree shows the details of a node in the order of the log. Before,
-  the order of some lines changed each time the TUI started. (@PR@)
+  the order of some lines changed each time the TUI started. (#125)
 - Regression detection no longer reports regressions in stable latencies. It needs a
   statistically significant slowdown. (#90, #100)
 - Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
@@ -258,7 +258,7 @@ These changes matter only if you use the crates in your own code.
     `extract_index_from_description`.
 - `PlanParser::parse_plan` and `ParsedPlan::from_text_plan` accept lines that are
   indented with tabs or no-break spaces, as in a log. (#119)
-- `JsonPlanNode::properties` is an `indexmap::IndexMap` and not a `HashMap`. (@PR@)
+- `JsonPlanNode::properties` is an `indexmap::IndexMap` and not a `HashMap`. (#125)
 - `parse_multiple_files_with_prefix_async` is now `parse_multiple_files_with_format_async`
   and takes a `LogFormat`. (#107)
 - `LiteralInfo.position` is the number of the placeholder, not the count of literals. (#97)
