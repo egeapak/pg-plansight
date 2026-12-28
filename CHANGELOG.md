@@ -16,37 +16,87 @@ comparison link at the bottom of this file when you promote a section.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+0.3.0 adds searchable bundles, drift detection, a live view of a PostgreSQL server and
+PostgreSQL 19 packages. It also fixes crashes, data loss in the exporter, and literal values
+that stayed in redacted files. It reads logs several times faster.
+
+**Read these points before you upgrade:**
+
+- **Extension:** the new version deletes stored statistics above 10,000 statements or older
+  than 90 days. To keep all data, change two settings before the restart. See
+  "Upgrading the extension" below.
+- **Extension:** update soon if you use it. In 0.2.0, any role could restart the server with
+  one long SQL statement, and `hook` mode made parallel queries fail.
+- **Exporter:** the scan type, join type and plan cost metrics now count executions and not
+  poll cycles, so their values go up. Check your alerts and dashboards.
+- **Redacted files:** `--redact` in 0.2.0 left some literal values and the database names in
+  the file. Check the redacted files that you shared.
+- **Fingerprints:** some queries get a new fingerprint, so their history starts again. The
+  entries under "Changed" and "Fixed" name the affected statements.
+
 ### Added
 
+- **Parquet bundles and a searchable index.** The new `pg-plansight-storage` crate writes
+  compressed `.plansight` bundles with an SQLite FTS5 index. The CLI gains the subcommands
+  `query` (alias `search`), `diff`, `index`, `pull` and `archive`. Export picks the format
+  from the path (`.json` stays JSON format 3). Opening one query of a large bundle reads
+  only the part of the file that holds its executions. Bundles from other people are
+  checked: a `manifest.json` cannot name a file outside the bundle, and a damaged bundle
+  gives an error. (#69, #91, #106, #109)
+- **Live TUI mode** with `--pg-dsn`, which can also come from the `PG_PLANSIGHT_DSN`
+  environment variable. The TUI also gains `/` search and hourly time-window slicing.
+  (#69, #87)
+- **Online drift detection.** A small per-query autoencoder scores how far each
+  statement's latency, row and plan profile moves from its own baseline, and names
+  the feature that moved most. The extension stores it in `plansight.query_drift`
+  and ranks it in the `plansight.drifting_queries` view (`plansight.drift_enabled`
+  GUC). The exporter publishes `<namespace>_query_drift_score` and
+  `<namespace>_query_drift_feature_id` (new `[drift]` config section; its SQLite
+  state moves to schema v3). A switch to another table or index in a sequential, index or
+  bitmap scan counts as a plan change (`plan_flip`), so a query that reads another partition
+  on each run can report plan changes often. (#70, #111)
+- **Finding impact ranker.** Plan findings carry `impact_score` and `impact_rank`,
+  and `top_issues` is sorted by impact in the TUI and in the extension's
+  `plan_analysis` JSON. (#70)
+- **Root-cause summaries** in the TUI Insights tab from the new
+  `pg-plansight-ml-llm` crate: a template summary works with no model files, and
+  `--model-path` / `--lora-path` load a local model. `pg-plansight train` trains a
+  LoRA adapter on saved queries. (#70)
+- **PostgreSQL 19 support** for the extension and its packages. (#62)
 - **Signed build provenance** for release packages. Check a download with
   `gh attestation verify <file> --repo egeapak/pg-plansight`. (#85)
 - The CLI and exporter packages include their README. (#85)
 - PostgreSQL connections of the CLI and the exporter accept `sslrootcert` for a private CA
   and `sslmode=verify-ca` / `verify-full`, and read `PGPASSWORD` when the DSN has no
   password. With `sslrootcert=system`, `sslmode` defaults to `require`. (#84, #93)
-- The CLI and the exporter warn when a remote PostgreSQL connection can be unencrypted. (#84, #94)
+- The CLI and the exporter warn when a remote PostgreSQL connection can be unencrypted.
+  (#84, #94)
 - TUI: `?` opens a help screen, `w` saves the SQL and the plan to a file, and `Tab` selects
   the pane to scroll in the detail view. Copying works over SSH in terminals that support
   OSC 52. (#87)
 - Extension settings `plansight.max_statements` and `plansight.histogram_retention_days` limit
   the stored statistics. The defaults are 10,000 statements and 90 days of hourly history,
-  and `0` means no limit. An upgrade deletes existing data above the limits: see
-  "Upgrading the extension" below. (#98, #104)
+  and `0` means no limit. (#98, #104)
 - `plansight_capture_stats()` and `plansight.metrics_capture` have a new counter,
   `foreign_total`: captures from databases other than `plansight.database`, which are
   discarded. `plansight_check()` reports them, and also reports a standby server and
   sampled totals. (#101)
-- `--pg-dsn` can come from the `PG_PLANSIGHT_DSN` environment variable. (#87)
 - `--log-timezone CST=+08:00` in the CLI, and `log_parsing.log_timezone` in the exporter, set
   the meaning of a time zone abbreviation in the log. Before, `CST` was always US Central
   Time and `IST` always India, so times from other zones were wrong by hours. An offset other
   than `+00:00` for `UTC` or `GMT` gives a warning. (#107, #114, #115)
-- Library: `AnalysisEngine::analyze_query`, `AnalysisContext::for_query`,
-  `WorkloadImpactContext::for_query` and `total_db_time_ms` analyze the plan of a query group
-  with its workload statistics. (#122)
+- Documentation: a command-line reference (`docs/CLI.md`), a rewritten export guide, and
+  corrected setup steps for the extension. (#85)
 
 ### Changed
 
+- **Log parsing is several times faster.** Each query text is parsed once and not three
+  times, and a plan tree is built only for the execution that represents its group. An
+  uncompressed file of 32 MiB or more is read on all CPU cores. Example: the export of a
+  100 MiB text log with 23 different queries on 4 cores takes 0.2 s, and took 1.6 s with
+  0.2.0. (#112, #117)
 - **Exporter scan type, join type and plan cost metrics count executions.** They counted
   poll cycles before, so the values changed with `poll_interval`. The values go up after
   the upgrade: check the alerts and dashboards that use them. (#84)
@@ -58,11 +108,10 @@ comparison link at the bottom of this file when you promote a section.
 - Exporter `process` and `process-rest` leave the state database unchanged when they fail, and
   need much less memory for logs with many distinct queries. The README describes when log
   entries can be counted twice or lost. (#105)
-- Library: the exporter's `MetricsBackend` trait takes one typed call per query group.
-  `StateManager::commit_run` is replaced by `staged` and `commit_staged`. (#105)
-- Exporter `check-config` rejects a backend that the build does not include, and an
-  `opentelemetry` backend without its section. `daemon` without `--config` logs the
-  defaults in use. (#84)
+- Exporter `check-config` runs offline by default; pass `--check-db` to probe PostgreSQL. It
+  rejects a backend that the build does not include, and an `opentelemetry` backend without
+  its section. `daemon` without `--config` logs the defaults in use. (#56, #84)
+- RPM upgrades restart a running exporter, as deb upgrades already did. (#56)
 - **`--export` exits non-zero when it cannot read a path.** It still exports the files that
   it can read. It writes nothing when no file looks like a PostgreSQL log. A log without
   plans gives a warning and exit code 0. (#87)
@@ -72,52 +121,12 @@ comparison link at the bottom of this file when you promote a section.
   and continue. Before, they failed, which also broke a restore into a database with
   another name. (#92)
 - Groups with fewer than about 8 executions no longer report a regression. (#90, #100)
-- **Log parsing is about 3 to 4 times faster.** Each query text is parsed once and not three
-  times, and a plan tree is built only for the execution that represents its group. The
-  results are the same. (#112)
-- **Large uncompressed log files are read on all CPU cores.** Before, one file used one
-  core. This applies to files of 32 MiB or more. (#117)
-- Library: the parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
-  `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
-  `FingerprintCache`, `MAX_FINGERPRINT_CACHE_ENTRIES`, `PlanSource::Text::plan_lines`,
-  `QueryPlan::plan_text`, `plan_lines` and `as_text_plan`, the fingerprint cache of
-  `PostgreSQLLogParser`, `impl PlanSink for Vec<QueryPlan>`,
-  `PlanFactory::create_json_query_plan_from_struct` and `ContinuationOutcome::error` are
-  removed. Use `QueryPlan::raw_plan` for the plan text. In `TextPlanBuilder` and
-  `JsonPlanBuilder`, `finalize` is now `finish`; in `TextPlanBuilder`, `add_line` is now
-  `push_line` and `content_lines` is now `plan_text`. (#112)
-- Library: `QueryGrouper::fold` with a `QueryPlan`, and `get_processed_queries`, group by the
-  `normalized_query` of the plan. Before, they normalized `query_text` again. A plan whose
-  `normalized_query` you changed goes into another group than before.
-  `QueryGrouper::fold_and_identify` also returns the fingerprint. (#112)
-- Library: `ParsedPlan::from_text_plan` and `from_json_plan` parse a plan, and
-  `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. Use
-  `PlanEntry::build` if you already have the normalized and formatted query, and
-  `JsonPlan::from_text` for a JSON plan document. These items are removed (#119):
-  - `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`.
-  - In `parsing`: `PlanFormat`, `ParseMetadata`, `ParsedPlanResult`, `PlanParserCore`, the
-    trait `PlanParser`, and the modules `factory`, `json_parser`, `parser_trait` and
-    `text_parser`. `PlanSourceFormat` is now only in `models`.
-  - `PlanParser::parse_plan_from_lines` and `parse_query_plan`, and the fields
-    `PostgreSQLLogParser::plan_parser` and `RegexPatterns::placeholder_regex`.
-  - In the TUI library: `PlanNodeRenderer::extract_table_from_description` and
-    `extract_index_from_description`.
-- Library: `PlanParser::parse_plan` and `ParsedPlan::from_text_plan` accept lines that are
-  indented with tabs or no-break spaces, as in a log. (#119)
-- Import reads a JSON plan that is one object (`{"Plan": ...}`). Before, only the array form
-  worked, and the plan was replaced by "Failed to parse during import". (#119)
-- **Drift detection sees a switch to another table or index as a plan change** (`plan_flip`).
-  Before, only the node types and the tree shape counted. Stored drift models keep their
-  training after the upgrade and learn the usual plan again from the next execution. An
-  older version cannot read a model that this version saved, and starts that model again.
-  A query that reads another partition on each run can report plan changes more often.
-  The comparison covers sequential, index and bitmap scans. It does not cover the target of
-  other scans, such as foreign or function scans, or of data-changing statements. (#111)
-- `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
-  in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. In
-  bundles, the plan hash of such plans changes once. (#111)
 - The regression analysis of a query with many executions is much faster: 30,000 executions
   take 14 ms, before 3.9 s. The results are the same. (#110)
+- Import reads a JSON plan that is one object (`{"Plan": ...}`). Before, only the array form
+  worked, and the plan was replaced by "Failed to parse during import". (#119)
+- `Tid Range Scan` and the foreign `Insert`, `Update` and `Delete` nodes have their own names
+  in the plan data. Before, they shared one name with `Tid Scan` or `Foreign Scan`. (#111)
 - **Some query fingerprints change.** Normalization grouped some statements wrongly:
   - Every typed literal is replaced and keeps its type: `DATE '...'` becomes
     `$1::DATE`, and `inet '...'`, `json '...'` or `uuid '...'` work the same way.
@@ -136,16 +145,6 @@ comparison link at the bottom of this file when you promote a section.
   extension tables and the exporter start a new row or series next to the old one,
   and a `diff` against an older file shows one removed and one new query. Existing
   data is not converted. (#97)
-- Library: `looks_parameterised` is removed. Use `sql_analysis::redact_sql`.
-  `ProcessedQuery`, `ExportedQuery` and `StatementRecord` have one new field each. (#91)
-- Opening one query of a large `.plansight` bundle reads only the part of the file that holds
-  its executions, not all of it. This also works for existing bundles. (#106)
-- Library: `parse_multiple_files_with_prefix_async` is now
-  `parse_multiple_files_with_format_async` and takes a `LogFormat`. (#107)
-- Library: `LiteralInfo.position` is the number of the placeholder, not the count of
-  literals. (#97)
-- Documentation: new command-line reference (`docs/CLI.md`), a rewritten export guide, and
-  corrected setup steps for the extension. (#85)
 
 ### Fixed
 
@@ -161,21 +160,8 @@ comparison link at the bottom of this file when you promote a section.
   constraint name. (#101)
 - On a standby server, `hook` mode does no capture work and `plansight_check()` no longer fails.
   `plansight_check()` reports `auto_explain` as active only when the library is loaded. (#101)
-- A log with only auto_explain entries no longer loses one entry per 256 MiB. The size limit
-  for one entry counted the entries before it too. (#112)
-- Text plans: a node marked `(never executed)` has zero time, rows and loops, as in JSON
-  plans. So the scan analyzer no longer reports a large sequential scan for a node that
-  never ran. Findings that use only the planner's estimates can still name such a node. New
-  bundles store 0 and not NULL for the measured values of these nodes. (#118)
-- Regression detection no longer reports regressions in stable latencies. It needs a
-  statistically significant slowdown. (#90, #100)
-- Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
-  startup costs on healthy plans. The severity of inefficient filters is correct inside loops
-  and parallel workers, which can add findings. (#96, #100)
-- Error messages of the CLI include the cause. (#87)
-- The complexity score, the metadata and the Insights tab show the tables, joins and conditions
-  of `INSERT`, `UPDATE` and `DELETE`. Before, they showed 0 tables and a score of 0. The
-  summary names plans such as `Update` instead of `Unknown`. (#108, #115)
+- `plansight_check()` reads `compute_query_id` and quoted `shared_preload_libraries` entries
+  correctly. (#56)
 - **One query group per statement on PostgreSQL 16 and later.** The parser added
   the `Query Parameters:` line to the query text, so each set of parameter values
   became its own group. The new group has a different fingerprint, so it does not
@@ -186,21 +172,34 @@ comparison link at the bottom of this file when you promote a section.
   lines, and for a multi-line query that does not parse. (#95, #99)
 - **Entries no longer disappear** when a line of a multi-line query opens a `[` or
   `{` without closing it. The parser now logs a warning when it drops entries. (#95, #99)
+- A log with only auto_explain entries no longer loses one entry per 256 MiB. The size limit
+  for one entry counted the entries before it too. (#112)
 - **Text and JSON plans give the same node types and findings.** Outer, semi and
   anti joins, `HashAggregate`, `GroupAggregate` and `Gather` were not recognised in
   text plans, and JSON plans had no buffer, WAL or sort findings. Hash aggregates
   that spill to disk are now reported. The plan shape of affected queries changes,
-  so each of them can report one plan change and one drift plan flip after the
-  upgrade, and stored node-type names can differ from new ones. (#89)
+  so each of them can report one plan change after the upgrade. (#89)
+- Text plans: a node marked `(never executed)` has zero time, rows and loops, as in JSON
+  plans. So the scan analyzer no longer reports a large sequential scan for a node that
+  never ran. Findings that use only the planner's estimates can still name such a node. (#118)
+- For JSON logs, the plan tree shows the details of a node in the order of the log. Before,
+  the order of some lines changed each time the TUI started. (#125)
+- Regression detection no longer reports regressions in stable latencies. It needs a
+  statistically significant slowdown. (#90, #100)
+- Plan analyzers no longer report cartesian products, wrong row estimates, dominant nodes and
+  startup costs on healthy plans. The severity of inefficient filters is correct inside loops
+  and parallel workers, which can add findings. (#96, #100)
+- The complexity score, the metadata and the Insights tab show the tables, joins and conditions
+  of `INSERT`, `UPDATE` and `DELETE`. Before, they showed 0 tables and a score of 0. (#108, #115)
+- Error messages of the CLI include the cause. (#87)
 - Importing a redacted file keeps the original query fingerprints. Before, every
   query without text got the same one. (#91)
 - Exports store when the slowest execution ran (`plan_timestamp`). Before, an
   imported plan showed the time of the last execution. (#91)
+- The exporter rejects invalid configuration values at the start. (#56)
 
 ### Security
 
-- `PUBLIC` can no longer execute `plansight_format` and `plansight_fingerprint`. Roles that
-  are not superusers and call them need `GRANT EXECUTE`. (#92)
 - **Long SQL no longer crashes the process.** A long operator chain, a long
   `UNION` chain, or many joins without a condition overflowed the stack. In the
   extension, any role could restart the whole server this way, and one such query
@@ -210,84 +209,79 @@ comparison link at the bottom of this file when you promote a section.
   The fingerprint of such a statement can change. (#86)
 - **`--redact` no longer leaves literal values in the output.** It kept values from
   statements that do not parse, from statements with more literals than the
-  parameter limit, and from forms such as `DATE '...'`. Parquet bundles also kept
-  the constants of join conditions in the query metadata. Check redacted files that
+  parameter limit, and from forms such as `DATE '...'`. Check redacted files that
   you shared before. Redaction now checks every token: a remaining string becomes
-  `'?'`, a remaining number becomes `0`, and text that does not parse is dropped. (#91)
+  `'?'`, a remaining number becomes `0`, and text that does not parse is dropped. The
+  normalized SQL is left out when PostgreSQL can read a string or a comment in another way
+  than the parser. (#91, #109, #116, #121)
 - `--redact` renames the databases to `database_1`, `database_2` and so on. Before, a
   redacted file contained their names when `log_line_prefix` has `%d`. Each file has its own
   numbers, so `diff` compares redacted files correctly only when both contain the same
-  databases, and prints a warning when they do not have the same number of them. The search
-  index of a redacted bundle no longer contains the path of the bundle. (#109, #116)
-- `--redact` leaves out the normalized SQL of a query in which a backslash before a quote
-  allows two readings. With `standard_conforming_strings = off`, a part of such a string
-  could stay in the output. (#109, #116)
-- `--redact` leaves out the normalized SQL of a query in which PostgreSQL finds a string or a
-  comment where the parser reads names. Before, a comment directly after an operator
-  (`a ||-- text`) or a string directly after `&>` could stay in the output.
-- **Bundles from other people are checked.** A `manifest.json` can no longer name a
-  file outside the bundle, or abort the CLI with a wrong row count. (#91)
-- A bundle with a column of the wrong type gives an error instead of a crash. (#109)
+  databases, and prints a warning when they do not have the same number of them. (#109, #116)
+- `PUBLIC` can no longer execute `plansight_format` and `plansight_fingerprint`. Roles that
+  are not superusers and call them need `GRANT EXECUTE`. (#92)
+- The exporter does not connect again without encryption after a TLS or authentication error
+  under `sslmode=prefer`, and its debug output does not contain the password of the DSN. (#56)
+
+### Library changes
+
+These changes matter only if you use the crates in your own code.
+
+- New: `AnalysisEngine::analyze_query`, `AnalysisContext::for_query`,
+  `WorkloadImpactContext::for_query` and `total_db_time_ms` analyze the plan of a query group
+  with its workload statistics. (#122)
+- The shared PostgreSQL client is in the new `pg-plansight-pg-client` crate. (#69)
+- The parser delivers a `PlanEntry` instead of a finished `QueryPlan` to a
+  `PlanSink`; `PlanEntry::into_query_plan` builds the plan. `LogEntryParser`,
+  `FingerprintCache`, `MAX_FINGERPRINT_CACHE_ENTRIES`, `PlanSource::Text::plan_lines`,
+  `QueryPlan::plan_text`, `plan_lines` and `as_text_plan`, the fingerprint cache of
+  `PostgreSQLLogParser`, `impl PlanSink for Vec<QueryPlan>`,
+  `PlanFactory::create_json_query_plan_from_struct` and `ContinuationOutcome::error` are
+  removed. Use `QueryPlan::raw_plan` for the plan text. In `TextPlanBuilder` and
+  `JsonPlanBuilder`, `finalize` is now `finish`; in `TextPlanBuilder`, `add_line` is now
+  `push_line` and `content_lines` is now `plan_text`. (#112)
+- `QueryGrouper::fold` with a `QueryPlan`, and `get_processed_queries`, group by the
+  `normalized_query` of the plan. Before, they normalized `query_text` again. A plan whose
+  `normalized_query` you changed goes into another group than before.
+  `QueryGrouper::fold_and_identify` also returns the fingerprint. (#112)
+- `ParsedPlan::from_text_plan` and `from_json_plan` parse a plan, and
+  `PlanEntry::from_stored` followed by `into_query_plan` builds a `QueryPlan`. Use
+  `PlanEntry::build` if you already have the normalized and formatted query, and
+  `JsonPlan::from_text` for a JSON plan document. These items are removed (#119):
+  - `TextPlanParser`, `JsonPlanParser`, `PlanFactory` and `detect_plan_format`.
+  - In `parsing`: `PlanFormat`, `ParseMetadata`, `ParsedPlanResult`, `PlanParserCore`, the
+    trait `PlanParser`, and the modules `factory`, `json_parser`, `parser_trait` and
+    `text_parser`. `PlanSourceFormat` is now only in `models`.
+  - `PlanParser::parse_plan_from_lines` and `parse_query_plan`, and the fields
+    `PostgreSQLLogParser::plan_parser` and `RegexPatterns::placeholder_regex`.
+  - In the TUI library: `PlanNodeRenderer::extract_table_from_description` and
+    `extract_index_from_description`.
+- `PlanParser::parse_plan` and `ParsedPlan::from_text_plan` accept lines that are
+  indented with tabs or no-break spaces, as in a log. (#119)
+- `JsonPlanNode::properties` is an `indexmap::IndexMap` and not a `HashMap`. (#125)
+- `parse_multiple_files_with_prefix_async` is now `parse_multiple_files_with_format_async`
+  and takes a `LogFormat`. (#107)
+- `LiteralInfo.position` is the number of the placeholder, not the count of literals. (#97)
+- `looks_parameterised` is removed. Use `sql_analysis::redact_sql`. `ProcessedQuery` and
+  `ExportedQuery` have one new field each. (#91)
+- The exporter's `MetricsBackend` trait takes one typed call per query group. (#105)
 
 ### Upgrading the extension
 
 - **The new version deletes stored statistics above the default limits.** It keeps the 10,000
   most recently seen statements and 90 days of hourly history, and deletes the rest soon
-  after the restart that loads it. From 0.2.0 this happens even before you run
-  `ALTER EXTENSION`. To keep all data, set `plansight.max_statements = 0` and
+  after the restart that loads it. This happens even before you run `ALTER EXTENSION`. To
+  keep all data, set `plansight.max_statements = 0` and
   `plansight.histogram_retention_days = 0` in `postgresql.conf` before that restart. (#104)
-- `ALTER EXTENSION pg_plansight UPDATE` from 0.2.0 drops `plansight.metrics_capture` and
+- Run `ALTER EXTENSION pg_plansight UPDATE` in each database after restarting onto
+  0.3.0. The update adds `plansight.query_drift` and `plansight.drifting_queries` and runs
+  the configuration check. Until the update runs, the new module captures statistics as
+  before and skips drift scoring.
+- The update from 0.2.0 drops `plansight.metrics_capture` and
   `plansight_capture_stats()` and creates them again. If one of your views uses them, the
   update fails with `cannot drop view plansight.metrics_capture because other objects depend
   on it`, and 0.2.0 stays as it was. Drop your view, run the update, and create your view
   again. Privileges that you granted on these two objects are lost: grant them again. (#101)
-
-## [0.3.0] - 2026-12-20
-
-### Added
-
-- **Online drift detection.** A small per-query autoencoder scores how far each
-  statement's latency, row and plan profile moves from its own baseline, and names
-  the feature that moved most. The extension stores it in `plansight.query_drift`
-  and ranks it in the `plansight.drifting_queries` view (`plansight.drift_enabled`
-  GUC). The exporter publishes `<namespace>_query_drift_score` and
-  `<namespace>_query_drift_feature_id` (new `[drift]` config section; its SQLite
-  state moves to schema v3).
-- **Finding impact ranker.** Plan findings carry `impact_score` and `impact_rank`,
-  and `top_issues` is sorted by impact in the TUI and in the extension's
-  `plan_analysis` JSON.
-- **Root-cause summaries** in the TUI Insights tab from the new
-  `pg-plansight-ml-llm` crate: a template summary works with no model files, and
-  `--model-path` / `--lora-path` load a local model. `pg-plansight train` trains a
-  LoRA adapter on saved queries.
-- **Parquet bundles and a searchable index.** The new `pg-plansight-storage` crate
-  writes compressed `.plansight` bundles with an SQLite FTS5 index. The CLI gains
-  `query` (alias `search`), `diff`, `index`, `pull` and `archive` subcommands and a
-  `--pg-dsn` live TUI mode; the TUI gains `/` search and hourly time-window slicing.
-  Export picks the format from the path (`.json` stays JSON format 3).
-- **PostgreSQL 19 support** for the extension and its packages.
-- The shared PostgreSQL client moved into the new `pg-plansight-pg-client` crate.
-
-### Changed
-
-- `pg-plansight-exporter check-config` runs offline by default; pass `--check-db`
-  to probe PostgreSQL.
-- RPM upgrades restart a running exporter, as deb upgrades already did.
-
-### Fixed
-
-- Publish-readiness hardening across the exporter, core, TUI and extension: no
-  cleartext retry after a TLS or authentication error under `sslmode=prefer`, the
-  DSN is redacted from debug output, config values are validated, and
-  `plansight_check()` reads `compute_query_id` and quoted `shared_preload_libraries`
-  entries correctly.
-
-### Upgrading the extension
-
-- Run `ALTER EXTENSION pg_plansight UPDATE` in each database after restarting onto
-  0.3.0. `sql/pg_plansight--0.2.0--0.3.0.sql` adds `plansight.query_drift` and
-  `plansight.drifting_queries` and runs the configuration check. Until the update
-  runs, the new module captures statistics as before and skips drift scoring.
 
 ## [0.2.0] - 2026-10-18
 

@@ -1,3 +1,4 @@
+use indexmap::IndexMap;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1676,7 +1677,7 @@ fn is_io_counter(key: &str) -> bool {
 /// zero is left out, as in text output. Returns whether there was any.
 fn append_counters(
     line: &mut String,
-    properties: &HashMap<String, serde_json::Value>,
+    properties: &IndexMap<String, serde_json::Value>,
     counters: &[(&str, &str)],
 ) -> bool {
     let mut any = false;
@@ -1694,7 +1695,7 @@ fn append_counters(
 /// Build the text `Buffers:` value from JSON block counters, so that every
 /// consumer reads one property whatever the log format is:
 /// `shared hit=3 read=350, temp read=483 written=525`.
-fn buffers_line(properties: &HashMap<String, serde_json::Value>) -> Option<String> {
+fn buffers_line(properties: &IndexMap<String, serde_json::Value>) -> Option<String> {
     let mut line = String::new();
     for (group, counters) in BUFFER_GROUPS {
         let start = line.len();
@@ -1712,7 +1713,7 @@ fn buffers_line(properties: &HashMap<String, serde_json::Value>) -> Option<Strin
 
 /// Build the text `WAL:` value from JSON counters:
 /// `records=525 fpi=3 bytes=98765`.
-fn wal_line(properties: &HashMap<String, serde_json::Value>) -> Option<String> {
+fn wal_line(properties: &IndexMap<String, serde_json::Value>) -> Option<String> {
     let mut line = String::new();
     append_counters(&mut line, properties, WAL_COUNTERS).then_some(line)
 }
@@ -1853,6 +1854,49 @@ mod tests {
         assert_eq!(props.get("Sort Method").as_deref(), Some("quicksort"));
         assert_eq!(props.get("Sort Space Type").as_deref(), Some("Memory"));
         assert_eq!(props.get("Sort Space Used").as_deref(), Some("25"));
+    }
+
+    /// A hash map here gave the plan tree another order on every run.
+    #[test]
+    fn json_properties_keep_the_order_of_the_document() {
+        let plan: crate::JsonPlan = serde_json::from_str(
+            r#"{"Plan": {
+                "Node Type": "Bitmap Heap Scan", "Relation Name": "t",
+                "Startup Cost": 1.0, "Total Cost": 2.0, "Plan Rows": 10, "Plan Width": 8,
+                "Recheck Cond": "(a > 1)", "Rows Removed by Index Recheck": 3,
+                "Filter": "(b > 2)", "Rows Removed by Filter": 4,
+                "Exact Heap Blocks": 5, "Lossy Heap Blocks": 6,
+                "Zeta": "z", "Alpha": "a", "Mid": "m"
+            }}"#,
+        )
+        .expect("valid plan");
+        let keys: Vec<&str> = plan.plan.properties.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "Recheck Cond",
+                "Rows Removed by Index Recheck",
+                "Filter",
+                "Rows Removed by Filter",
+                "Exact Heap Blocks",
+                "Lossy Heap Blocks",
+                "Zeta",
+                "Alpha",
+                "Mid",
+            ]
+        );
+
+        let node = PlanParser::new()
+            .unwrap()
+            .convert_json_node_to_plan_node(&plan.plan)
+            .expect("converts");
+        let custom: Vec<_> = node
+            .properties()
+            .iter()
+            .map(|property| property.key().to_string())
+            .filter(|key| ["Zeta", "Alpha", "Mid"].contains(&key.as_str()))
+            .collect();
+        assert_eq!(custom, ["Zeta", "Alpha", "Mid"]);
     }
 
     /// `Heap Blocks: exact=100 lossy=900` is two properties, not one.
