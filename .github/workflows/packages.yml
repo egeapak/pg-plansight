@@ -926,6 +926,4 @@ jobs:
           echo '```bash' >> $GITHUB_STEP_SUMMARY
           echo 'wget <rpm-package-url>' >> $GITHUB_STEP_SUMMARY
           echo 'sudo dnf install ./pg-plansight*.rpm' >> $GITHUB_STEP_SUMMARY
-          echo '# or' >> $GITHUB_STEP_SUMMARY
-          echo 'sudo dnf install pg-plansight*.rpm' >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY

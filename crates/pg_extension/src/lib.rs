@@ -1061,7 +1061,8 @@ fn plansight_check() -> TableIterator<
                     "info",
                     "hook.auto_explain_also",
                     "hook",
-                    "auto_explain is also active. Both extensions instrument every                      matching execution — consider disabling one to halve the overhead."
+                    "auto_explain is also active. Both extensions instrument every \
+                     matching execution — consider disabling one to halve the overhead."
                 );
             }
             if GUC_SYNCHRONOUS.get() {
@@ -1777,8 +1778,8 @@ mod tests {
     fn hook_captures_interleaved_cursors() {
         // Cursor portals pair ExecutorStart (DECLARE) with ExecutorEnd (CLOSE)
         // in arbitrary order. With LIFO bookkeeping, closing c1 before c2
-        // consumed c2's entry, losing captures and misattributing
-        // instrumentation ownership; the QueryDesc-keyed map pairs correctly.
+        // consumed c2's entry, losing captures and using the
+        // wrong decision; the QueryDesc-keyed map pairs correctly.
         Spi::run("SET plansight.capture_mode = 'hook'").unwrap();
         // Pin the sample rate: the default is < 1.0, so leaving it unset
         // makes any capture assertion below randomly flaky.
