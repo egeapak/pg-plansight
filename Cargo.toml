@@ -32,7 +32,7 @@ tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Global allocator for the static musl release binaries; musl's own malloc made
 # log parsing about 30% slower than glibc.
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 
 # Columnar archive & searchable index dependencies (never pulled into pg_extension)
 arrow-array = { version = "60", default-features = false }
